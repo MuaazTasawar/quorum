@@ -1,6 +1,8 @@
 use node::{
     cluster::{Cluster, PeerConnector},
-    config::{auth_from_env, parse_max_value_bytes, request_timeout_from_env, NodeConfig},
+    config::{
+        auth_from_env, parse_max_value_bytes, request_timeout_from_env, tls_from_env, NodeConfig,
+    },
     metrics_api, network,
 };
 use std::collections::HashMap;
@@ -108,6 +110,17 @@ async fn main() -> anyhow::Result<()> {
              write and reconfigure it (set QUORUM_TOKENS_FILE to turn it on)"
         );
     }
+    // Also read before serving: a certificate or key that cannot be used stops the node here, it
+    // never falls back to plain HTTP.
+    let tls = tls_from_env()?;
+    match (&tls, auth.enabled()) {
+        (Some(_), _) => tracing::info!("HTTPS is on for the HTTP API (TLS 1.2 and 1.3, HTTP/1.1)"),
+        (None, true) => tracing::warn!(
+            "API tokens are on but the HTTP API is plain HTTP: tokens and data cross the network \
+             in clear text (set QUORUM_TLS_CERT_FILE and QUORUM_TLS_KEY_FILE)"
+        ),
+        (None, false) => {}
+    }
     let app_state = metrics_api::AppState::from_handle(handle, request_timeout)
         .with_max_value_bytes(max_value_bytes)
         .with_auth(auth);
@@ -121,7 +134,20 @@ async fn main() -> anyhow::Result<()> {
             }
         };
         tracing::info!(%metrics_addr, "metrics API listening");
-        if let Err(e) = axum::serve(listener, router).await {
+        let served = match tls {
+            Some(config) => {
+                match node::tls::TlsListener::new(
+                    listener,
+                    config,
+                    node::tls::DEFAULT_HANDSHAKE_TIMEOUT,
+                ) {
+                    Ok(listener) => axum::serve(listener, router).await,
+                    Err(e) => Err(e),
+                }
+            }
+            None => axum::serve(listener, router).await,
+        };
+        if let Err(e) = served {
             tracing::error!(error = %e, "metrics API server error");
         }
     });

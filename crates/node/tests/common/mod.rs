@@ -490,6 +490,38 @@ impl TestCluster {
         max_value_bytes: usize,
         auth: node::auth::Auth,
     ) -> SocketAddr {
+        self.serve_core(id, request_timeout, max_value_bytes, auth, None)
+            .await
+    }
+
+    /// Serves the HTTP API over TLS with `tls`, giving each client `handshake_timeout` to finish
+    /// the handshake.
+    pub async fn serve_https(
+        &self,
+        id: NodeId,
+        request_timeout: Duration,
+        auth: node::auth::Auth,
+        tls: Arc<rustls::ServerConfig>,
+        handshake_timeout: Duration,
+    ) -> SocketAddr {
+        self.serve_core(
+            id,
+            request_timeout,
+            node::config::DEFAULT_MAX_VALUE_BYTES,
+            auth,
+            Some((tls, handshake_timeout)),
+        )
+        .await
+    }
+
+    async fn serve_core(
+        &self,
+        id: NodeId,
+        request_timeout: Duration,
+        max_value_bytes: usize,
+        auth: node::auth::Auth,
+        tls: Option<(Arc<rustls::ServerConfig>, Duration)>,
+    ) -> SocketAddr {
         let handle = &self.nodes[&id].handle;
         let state = AppState {
             command_tx: handle.command_tx.clone(),
@@ -506,9 +538,20 @@ impl TestCluster {
             .await
             .expect("local port should be bindable");
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router(state)).await;
-        });
+        match tls {
+            None => {
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, router(state)).await;
+                });
+            }
+            Some((config, handshake_timeout)) => {
+                let listener = node::tls::TlsListener::new(listener, config, handshake_timeout)
+                    .expect("TLS listener starts");
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, router(state)).await;
+                });
+            }
+        }
         addr
     }
 

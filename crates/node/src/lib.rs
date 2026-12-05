@@ -6,3 +6,4 @@ pub mod errors;
 pub mod metrics;
 pub mod metrics_api;
 pub mod network;
+pub mod tls;

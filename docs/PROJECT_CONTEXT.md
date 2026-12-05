@@ -16,7 +16,7 @@ Repo: github.com/MuaazTasawar/quorum. Windows + PowerShell workflow. Rust worksp
 15 request lifecycle: 503/504 + outcome_unknown (ed57b76) | 16 pre-vote + check-quorum (2615889) + fix 5232505
 17 linearizable reads / ReadIndex (138eae5) | 18 backpressure + group commit + torn-WAL recovery (7a0af30)
 State at 7a0af30: 189 tests, 0 warnings (259 after Phase 19). HTTP: PUT/GET/DELETE /kv/{key}, GET /health, GET /ws.
-Settings: QUORUM_NODE_ID, LISTEN_ADDR, METRICS_ADDR, PEERS, STORAGE_DIR, REQUEST_TIMEOUT_MS, LOCAL_READS, CHANNEL_CAPACITY, MAX_BATCH, JOIN, CATCH_UP_TIMEOUT_MS, SNAPSHOT_THRESHOLD, SNAPSHOT_RETAIN, ELECTION_TIMEOUT_MS (default 1000; see Phase 24.1), TOKENS_FILE, AUTH_PROTECT_OBSERVABILITY (Phase 25a).
+Settings: QUORUM_NODE_ID, LISTEN_ADDR, METRICS_ADDR, PEERS, STORAGE_DIR, REQUEST_TIMEOUT_MS, LOCAL_READS, CHANNEL_CAPACITY, MAX_BATCH, JOIN, CATCH_UP_TIMEOUT_MS, SNAPSHOT_THRESHOLD, SNAPSHOT_RETAIN, ELECTION_TIMEOUT_MS (default 1000; see Phase 24.1), TOKENS_FILE, AUTH_PROTECT_OBSERVABILITY (Phase 25a), TLS_CERT_FILE, TLS_KEY_FILE (Phase 25b).
 
 ## Phase 19 (done): membership changes
 Single-server changes through the log. Effective on APPEND, undone if truncated. One change in flight at a time. A new
@@ -163,7 +163,7 @@ Full catalog, scrape config, alert rules and dashboard notes: docs/observability
 - Not done: no jitter beyond the 1:2 spread, no separate heartbeat setting (always min/4), no election-timing gauge in /metrics.
 
 ## Phase 25 (in progress): security, in four slices
-25a API token authentication - DONE. 25b TLS for the HTTP API | 25c mutual TLS on the peer port | 25d certgen (CA + node certs).
+25a API token authentication - DONE. 25b TLS for the HTTP API - DONE. 25c mutual TLS on the peer port | 25d certgen (CA + node certs).
 Details, limits and token generation: docs/security.md.
 - node/src/auth.rs: roles read < write < admin; `Auth::check(route, method, token)` is pure and table-tested; tokens in a file
   (`<role> <token>` lines, BOM and CRLF tolerated, 16..256 printable ASCII, unique); compared in constant time against every token;
@@ -182,8 +182,40 @@ Details, limits and token generation: docs/security.md.
 - NOT done / known: tokens cross the network in clear until 25b; the peer port is unauthenticated until 25c; no rotation without a
   rolling restart, no rate limit, no per-key ACL, no audit log. The dashboard cannot read a protected /health.
 
+### Phase 25b (done): TLS for the HTTP API
+- node/src/tls.rs: `load_server_config(cert, key)` (PEM via rustls-pki-types, key/cert consistency checked, ALPN http/1.1, TLS 1.2+1.3,
+  `ring` provider on purpose: aws-lc-rs needs CMake/NASM on Windows) and `TlsListener`, an `axum::serve::Listener` that does handshakes in
+  spawned tasks (no head-of-line blocking), caps pending handshakes at 256 (dropped, not queued) and times each out (10 s default). main.rs
+  wraps the listener only when QUORUM_TLS_CERT_FILE and QUORUM_TLS_KEY_FILE are both set; every misconfiguration stops the node (never
+  falls back to plain HTTP); warns when tokens are on without TLS. config::parse_tls_paths = both-or-neither, empty is an error.
+- SDK: `QuorumClient::with_tls(Option<&[u8]>)` (https scheme, optional private CA, https_only), ClientError::InvalidCertificate.
+- Dashboard: asks the other nodes with the page's own protocol (mixed content otherwise).
+- Dependencies added (Cargo.lock changed; CI is --locked): rustls 0.23 + tokio-rustls 0.26 (ring), dev: rcgen 0.13 (ring, no aws-lc).
+  ring was in Cargo.lock but NOT in the build graph before: on Windows it needs a C compiler (cl.exe); ring 0.17 ships pregenerated
+  assembly objects, so NASM/Perl are not needed (read from its build.rs).
+- Tests (workspace total 546): 5 unit (tls.rs), 2 config, 3 SDK unit; node/tests/tls_test.rs (8: whole API over TLS by IP and by name, plain HTTP gets nothing,
+  untrusted CA / wrong name / no trust refused, tokens over TLS, stalled clients, handshake cap exact, WebSocket upgrade over TLS, SDK
+  https); startup_config_test.rs (+3: unusable TLS settings stop the node, a running node serves HTTPS and not HTTP, warning for tokens
+  over plain HTTP); dashboard +1. Shared throwaway PKI in node/tests/pki/. 13 mutation checks killed (+7 on the client certificate check). Real 3-process run with an
+  OpenSSL-made CA: curl by name and IP, no-CA refused (exit 60), plain http refused, wrong name refused, tokens over TLS, TLS 1.2/1.3
+  negotiate, ALPN http/1.1, nothing secret in logs.
+- FOUND ON WINDOWS (first user run): `reqwest::Certificate::from_pem` on input that is not a certificate (empty / non-PEM text) CRASHES the
+  process with STATUS_ACCESS_VIOLATION under native-tls/SChannel; on Linux (OpenSSL) it returns an error, so the Linux suite could not see it.
+  Fix: `with_tls` now reads the PEM in pure Rust (rustls-pki-types, `certificate_ders`) and requires each certificate to be one complete DER
+  sequence (`is_der_sequence`) BEFORE the platform library sees it; then `Certificate::from_der`. The pure part is unit-tested on every
+  platform (7 mutations killed, incl. skipping the framing check and skipping a corrupt block). Residual: a bundle that is well-framed but
+  not a real certificate still reaches the native library, and a regression back to from_pem is only detectable on a Windows run.
+  The same Windows run also showed: ring builds fine with MSVC (clippy ran its build script), the SDK-over-HTTPS-with-private-CA test PASSES on SChannel,
+  `link.exe` error 1207 (LNK1207, stale PDB) is cured by `Stop-Process mspdbsrv` + `cargo clean -p node`, and four timing-sensitive tests
+  (read_index_test x2, request_lifecycle_test x2) fail right after a big rebuild but pass 3/3 on a quiet machine.
+- NOT verified: a browser over HTTPS. The openssl recipe in
+  docs/security.md was run on Linux only; `-subj` quoting under Git for Windows is untested. TLS 1.0/1.1 refusal rests on rustls not
+  implementing them (my OpenSSL client could not even try).
+- Known: no certificate reload or expiry warning; no client-certificate auth on the HTTP port; chaos CLI is plain HTTP; peer port still
+  clear and unauthenticated (25c).
+
 ## Remaining plan
-25b-25d (see above) | 26 chaos CLI v2 + Docker volumes
+25c-25d (see above) | 26 chaos CLI v2 + Docker volumes
 27 deterministic simulation + linearizability checker | then regenerate the README.
 
 ## How we work
@@ -226,6 +258,9 @@ Details, limits and token generation: docs/security.md.
   QUORUM_STORAGE_DIR under %TEMP%. Measure first: a 4 KB write+flush loop shows the disk in seconds (25 ms HDD vs 2 ms SSD here).
 - `sh` (dash) executes the commands it has already parsed BEFORE reporting a later syntax error: a failed multi-line script can have
   half-run (it applied a mutation once). Check the state after a syntax error; `time (...)` is not valid in dash.
+- Sandbox disk fills up (252G device, ~18 GB quota): `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` (kept
+  in /home/claude/env.sh) keeps target/ near 1.5 GB instead of 6+; "No space left on device" shows up as an lld crash. The sandbox also
+  resets without warning: commit-sized checkpoints (zips in /mnt/user-data/outputs) are the only safe copy.
 - Sandbox: test binaries linking reqwest need LD_LIBRARY_PATH=<conda env>/lib (exit status 127 = loader error, not a test failure).
   Without it ~28 SDK-linked tests (client lib, sdk_test, behaviour_test) silently did not run in the sandbox: a binary that fails to
   launch prints no `test result` line, so summing those lines still said "0 failed" (sandbox totals were 28 short of the user's Windows

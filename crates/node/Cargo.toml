@@ -16,6 +16,12 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
+# TLS for the HTTP API. `ring` is the crypto backend on purpose: the default (aws-lc-rs) needs CMake
+# and NASM on Windows, ring does not.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
 client = { path = "../client" }
+# Test certificates (the same crate the certificate generator will use).
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

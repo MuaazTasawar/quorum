@@ -53,6 +53,13 @@ test("parseNodes: accepts a bare hostname and IPv4", () => eq(D.parseNodes("loca
 test("nodeUrl: own host is asked relatively, others absolutely", () => {
   assert.strictEqual(D.nodeUrl("h:1", "h:1"), "/health");
   assert.strictEqual(D.nodeUrl("o:2", "h:1"), "http://o:2/health");
+  assert.strictEqual(D.nodeUrl("o:2", "h:1", "http:"), "http://o:2/health");
+});
+test("nodeUrl: a page loaded over HTTPS asks the other nodes over HTTPS", () => {
+  assert.strictEqual(D.nodeUrl("o:2", "h:1", "https:"), "https://o:2/health");
+  assert.strictEqual(D.nodeUrl("h:1", "h:1", "https:"), "/health");
+  // Anything else is treated as plain HTTP, never as an unknown scheme.
+  assert.strictEqual(D.nodeUrl("o:2", "h:1", "file:"), "http://o:2/health");
 });
 
 // ---- commitRate ----

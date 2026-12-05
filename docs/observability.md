@@ -11,6 +11,9 @@ Every node serves three read-only things on its HTTP port (`QUORUM_METRICS_ADDR`
 With `QUORUM_AUTH_PROTECT_OBSERVABILITY=true` (see `docs/security.md`) `/health`, `/metrics` and `/ws` need a `read` token:
 give Prometheus one with `authorization: { type: Bearer, credentials_file: ... }`; the dashboard cannot read a protected `/health`.
 
+With TLS on (`QUORUM_TLS_CERT_FILE` / `QUORUM_TLS_KEY_FILE`) everything here is served over HTTPS: add `scheme: https` and
+`tls_config: { ca_file: ... }` to the Prometheus scrape config, and open the dashboard with `https://`.
+
 `/health` and `/metrics` send `Access-Control-Allow-Origin: *` so a dashboard served by one node can read
 the others. Nothing that reads or changes data (`/kv`, `/admin`, `/ws`) is ever opened up this way, and neither is
 `/dashboard` itself. There is no authentication yet (Phase 25): put the port behind your network boundary.

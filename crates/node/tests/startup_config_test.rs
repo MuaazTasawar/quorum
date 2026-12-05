@@ -2,7 +2,9 @@
 //! binary: unit tests cover parsing and the cluster, but only a started process shows that an
 //! environment variable is actually read and reaches the node.
 
-use std::io::{BufRead, BufReader, Read};
+mod pki;
+
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -295,4 +297,162 @@ fn the_running_node_enforces_the_token_file_it_was_given() {
     assert_eq!(read_put, 403, "a write with a read token");
     assert_eq!(read_admin, 403, "a membership change with a read token");
     assert_eq!(health, 200, "/health is open by default");
+}
+
+// ---- TLS for the HTTP API -------------------------------------------------------
+
+fn tls_files(tag: &str, pki: &pki::Pki) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = scratch_dir(&format!("tls-{tag}"));
+    pki.write(&dir)
+}
+
+fn remove_parent(path: &Path) {
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn tls_settings_that_cannot_be_used_stop_the_node_instead_of_serving_plain_http() {
+    let good = pki::generate("Quorum test CA");
+    let other = pki::generate("Another CA");
+    let (cert, key, _) = tls_files("good", &good);
+    let (_, other_key, _) = tls_files("other", &other);
+    let garbage = cert.parent().unwrap().join("garbage.pem");
+    std::fs::write(&garbage, "not a certificate\n").unwrap();
+    let missing = std::env::temp_dir().join("quorum-no-such-cert.pem");
+
+    let c = |p: &Path| p.to_str().unwrap().to_string();
+    let cases: Vec<(Vec<(&str, String)>, &str)> = vec![
+        // One of the pair.
+        (
+            vec![("QUORUM_TLS_CERT_FILE", c(&cert))],
+            "QUORUM_TLS_KEY_FILE",
+        ),
+        (
+            vec![("QUORUM_TLS_KEY_FILE", c(&key))],
+            "QUORUM_TLS_CERT_FILE",
+        ),
+        // Set but empty.
+        (
+            vec![
+                ("QUORUM_TLS_CERT_FILE", String::new()),
+                ("QUORUM_TLS_KEY_FILE", c(&key)),
+            ],
+            "set but empty",
+        ),
+        // Files that cannot be used.
+        (
+            vec![
+                ("QUORUM_TLS_CERT_FILE", c(&missing)),
+                ("QUORUM_TLS_KEY_FILE", c(&key)),
+            ],
+            "certificate file",
+        ),
+        (
+            vec![
+                ("QUORUM_TLS_CERT_FILE", c(&garbage)),
+                ("QUORUM_TLS_KEY_FILE", c(&key)),
+            ],
+            "holds no certificate",
+        ),
+        (
+            vec![
+                ("QUORUM_TLS_CERT_FILE", c(&cert)),
+                ("QUORUM_TLS_KEY_FILE", c(&garbage)),
+            ],
+            "private key",
+        ),
+        // A key that is not this certificate's.
+        (
+            vec![
+                ("QUORUM_TLS_CERT_FILE", c(&cert)),
+                ("QUORUM_TLS_KEY_FILE", c(&other_key)),
+            ],
+            "cannot be used together",
+        ),
+    ];
+    for (envs, expected) in cases {
+        let dir = scratch_dir("badtls");
+        let borrowed: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let child = spawn_node_with(&dir, &borrowed);
+        let (status, message) = exit_with_message(child, &format!("{envs:?}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!status.success(), "{envs:?}");
+        assert!(message.contains(expected), "{envs:?}: {message:?}");
+    }
+    remove_parent(&cert);
+    remove_parent(&other_key);
+}
+
+/// An HTTPS GET to `127.0.0.1:port`, trusting only `ca_pem`, checking the certificate against
+/// `localhost`. Returns the whole response.
+fn https_get(port: u16, ca_pem: &str, path: &str) -> String {
+    let config = pki::Pki::client_config(ca_pem);
+    let name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+    let conn = rustls::ClientConnection::new(config, name).unwrap();
+    let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the node listens");
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    write!(
+        tls,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    // The server closes without a TLS close notification; what was read before that is the answer.
+    let _ = tls.read_to_end(&mut raw);
+    String::from_utf8_lossy(&raw).to_string()
+}
+
+#[test]
+fn a_node_with_a_certificate_serves_https_and_not_plain_http() {
+    let pki = pki::generate("Quorum test CA");
+    let (cert, key, _) = tls_files("serve", &pki);
+    let dir = scratch_dir("serve");
+    let port = free_port();
+    let metrics_addr = format!("127.0.0.1:{port}");
+    let mut child = spawn_node_with(
+        &dir,
+        &[
+            ("QUORUM_TLS_CERT_FILE", cert.to_str().unwrap()),
+            ("QUORUM_TLS_KEY_FILE", key.to_str().unwrap()),
+            ("QUORUM_METRICS_ADDR", &metrics_addr),
+        ],
+    );
+    let listening = log_until(&mut child, "metrics API listening");
+
+    let outcome = listening.map(|(_, logged)| {
+        let secure = https_get(port, &pki.ca_pem, "/health");
+        // A plain-HTTP client talking to the same port.
+        let mut plain = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = plain.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let mut raw = Vec::new();
+        let _ = plain.read_to_end(&mut raw);
+        (logged, secure, String::from_utf8_lossy(&raw).to_string())
+    });
+    stop(child, &dir);
+    remove_parent(&cert);
+
+    let (logged, secure, plain) = outcome.expect("the node says it is listening");
+    assert!(logged.contains("HTTPS is on"), "{logged}");
+    assert!(secure.starts_with("HTTP/1.1 200"), "{secure}");
+    assert!(secure.contains("\"node_id\":1"), "{secure}");
+    assert!(
+        !plain.contains("HTTP/1.1") && !plain.contains("node_id"),
+        "plain HTTP was answered: {plain:?}"
+    );
+}
+
+#[test]
+fn tokens_without_tls_warn_that_they_cross_the_network_in_clear_text() {
+    let tokens = write_tokens("clear", &format!("read {READ_TOKEN}\n"));
+    let dir = scratch_dir("clear");
+    let mut child = spawn_node_with(&dir, &[("QUORUM_TOKENS_FILE", tokens.to_str().unwrap())]);
+    let logged = log_until(&mut child, "clear text");
+    stop(child, &dir);
+    remove_parent(&tokens);
+    let (line, _) = logged.expect("the node warns about plain HTTP with tokens");
+    assert!(line.contains("\"level\":\"WARN\""), "{line}");
 }

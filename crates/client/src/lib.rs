@@ -94,6 +94,9 @@ pub enum ClientError {
     /// ASCII without spaces, exactly as written in the node's token file.
     #[error("the API token holds characters that cannot be sent; use it exactly as written in the token file")]
     InvalidToken,
+    /// The CA certificate given to [`QuorumClient::with_tls`] is not a usable PEM certificate.
+    #[error("the CA certificate is not a valid PEM certificate")]
+    InvalidCertificate,
 }
 
 /// What an operation asks of the cluster.
@@ -282,6 +285,59 @@ pub struct QuorumClient {
     tracker: LeaderTracker,
     config: ClientConfig,
     token: Option<Secret>,
+    /// `http`, or `https` after [`QuorumClient::with_tls`].
+    scheme: &'static str,
+}
+
+/// The certificates in a PEM bundle, read and checked here before the platform's TLS library sees
+/// them. On Windows that library crashes the whole process (an access violation) on some input
+/// that is not a certificate, such as an empty or non-PEM file, instead of returning an error; so
+/// the PEM is parsed in Rust and each certificate must at least be one complete DER sequence.
+fn ca_certificates(pem: &[u8]) -> Result<Vec<reqwest::Certificate>, ClientError> {
+    certificate_ders(pem)?
+        .iter()
+        .map(|der| reqwest::Certificate::from_der(der).map_err(|_| ClientError::InvalidCertificate))
+        .collect()
+}
+
+/// The pure part of [`ca_certificates`]: the DER bytes of every certificate in the PEM, each
+/// checked to be one complete DER sequence, and at least one of them.
+fn certificate_ders(pem: &[u8]) -> Result<Vec<Vec<u8>>, ClientError> {
+    use rustls_pki_types::{pem::PemObject, CertificateDer};
+    let mut found = Vec::new();
+    for item in CertificateDer::pem_slice_iter(pem) {
+        let der = item.map_err(|_| ClientError::InvalidCertificate)?;
+        if !is_der_sequence(der.as_ref()) {
+            return Err(ClientError::InvalidCertificate);
+        }
+        found.push(der.as_ref().to_vec());
+    }
+    if found.is_empty() {
+        return Err(ClientError::InvalidCertificate);
+    }
+    Ok(found)
+}
+
+/// Whether `der` is one complete ASN.1 SEQUENCE (as every X.509 certificate is) and big enough to
+/// hold a certificate. Only the outer framing is checked: it keeps junk away from the platform
+/// library, it does not validate the certificate.
+fn is_der_sequence(der: &[u8]) -> bool {
+    const SMALLEST_CERTIFICATE: usize = 64;
+    if der.len() < SMALLEST_CERTIFICATE || der[0] != 0x30 {
+        return false;
+    }
+    let (header, length) = match der[1] {
+        n if n < 0x80 => (2, usize::from(n)),
+        0x81 => (3, usize::from(der[2])),
+        0x82 => (4, usize::from(der[2]) << 8 | usize::from(der[3])),
+        0x83 => (
+            5,
+            usize::from(der[2]) << 16 | usize::from(der[3]) << 8 | usize::from(der[4]),
+        ),
+        // Indefinite length, or a length that is not plausible for a certificate.
+        _ => return false,
+    };
+    header + length == der.len()
 }
 
 /// An API token. Its `Debug` output hides it, so it cannot reach a log by accident.
@@ -319,7 +375,31 @@ impl QuorumClient {
             tracker: LeaderTracker::new(nodes),
             config,
             token: None,
+            scheme: "http",
         }
+    }
+
+    /// Talks to the nodes over HTTPS (nodes started with `QUORUM_TLS_CERT_FILE` and
+    /// `QUORUM_TLS_KEY_FILE`). The addresses stay `host:port`; the node's certificate must be
+    /// valid for the host you give.
+    ///
+    /// `ca_pem` is the PEM certificate of the authority that signed the nodes' certificates, for a
+    /// private CA (such as one made by the certificate generator); it is trusted in addition to
+    /// the system's roots. `None` relies on the system's roots alone.
+    ///
+    /// Once on HTTPS the client also refuses to follow a redirect back to plain HTTP.
+    pub fn with_tls(mut self, ca_pem: Option<&[u8]>) -> Result<Self, ClientError> {
+        let mut builder = reqwest::Client::builder().https_only(true);
+        if let Some(pem) = ca_pem {
+            for ca in ca_certificates(pem)? {
+                builder = builder.add_root_certificate(ca);
+            }
+        }
+        self.http = builder
+            .build()
+            .map_err(|_| ClientError::InvalidCertificate)?;
+        self.scheme = "https";
+        Ok(self)
     }
 
     /// Sends `token` as `Authorization: Bearer <token>` with every request, for a cluster
@@ -413,7 +493,7 @@ impl QuorumClient {
     pub async fn members(&self) -> Result<Vec<NodeId>, ClientError> {
         let mut detail = String::new();
         for (id, addr) in self.candidate_order() {
-            let url = match Url::parse(&format!("http://{addr}/health")) {
+            let url = match Url::parse(&format!("{}://{addr}/health", self.scheme)) {
                 Ok(url) => url,
                 Err(e) => {
                     detail = format!("node {id}: bad address: {e}");
@@ -513,7 +593,7 @@ impl QuorumClient {
             connect_failed: false,
             message,
         };
-        let mut url = Url::parse(&format!("http://{addr}"))
+        let mut url = Url::parse(&format!("{}://{addr}", self.scheme))
             .map_err(|e| fail(format!("bad node address {addr:?}: {e}")))?;
         // `extend` percent-encodes each segment, so a key can hold `/`, `?`, `#`, `%`
         // or any text without changing which key is addressed.
@@ -806,6 +886,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_ca_certificate_that_is_not_pem_is_refused_without_reaching_the_platform_library() {
+        let nodes: HashMap<NodeId, String> = HashMap::from([(1, "127.0.0.1:1".to_string())]);
+        for bad in [
+            &b""[..],
+            b"not a certificate",
+            b"\n\n",
+            // PEM markers around something far too small to be a certificate.
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            // A private key is PEM too, but not a certificate.
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        ] {
+            let result = QuorumClient::new(nodes.clone()).with_tls(Some(bad));
+            assert!(
+                matches!(result, Err(ClientError::InvalidCertificate)),
+                "{bad:?} must be refused"
+            );
+        }
+        // No private CA is fine: the system's roots are used.
+        assert!(QuorumClient::new(nodes).with_tls(None).is_ok());
+    }
+
+    /// `len` bytes that start like a DER sequence of the right total length.
+    fn framed(total: usize) -> Vec<u8> {
+        let mut der = vec![0x30];
+        match total - 2 {
+            n if n < 0x80 => der.push(n as u8),
+            n if n - 1 < 0x100 => der.extend([0x81, (n - 1) as u8]),
+            n => der.extend([0x82, ((n - 2) >> 8) as u8, (n - 2) as u8]),
+        }
+        der.resize(total, 0);
+        der
+    }
+
+    /// `der` as a PEM block with the given label.
+    fn pem(label: &str, der: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut body = String::new();
+        for chunk in der.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - chunk.len()));
+            for k in 0..4 {
+                body.push(if k <= chunk.len() {
+                    ALPHABET[(n >> (18 - 6 * k) & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        let lines: Vec<&str> = body
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+            lines.join("\n")
+        )
+    }
+
+    #[test]
+    fn the_pure_part_keeps_certificates_and_refuses_everything_else() {
+        let one = framed(100);
+        let two = framed(300);
+        // One certificate, and two in one file (a bundle), with a key in between that is ignored.
+        let found = certificate_ders(pem("CERTIFICATE", &one).as_bytes()).unwrap();
+        assert_eq!(found, vec![one.clone()]);
+        let bundle = format!(
+            "{}{}{}",
+            pem("CERTIFICATE", &one),
+            pem("PRIVATE KEY", &framed(90)),
+            pem("CERTIFICATE", &two)
+        );
+        assert_eq!(certificate_ders(bundle.as_bytes()).unwrap(), vec![one, two]);
+
+        // A certificate that is not one complete sequence is refused, and so is the whole file.
+        let mut wrong_tag = framed(100);
+        wrong_tag[0] = 0x31;
+        let mut truncated = framed(200);
+        truncated.pop();
+        for bad in [
+            pem("CERTIFICATE", &wrong_tag),
+            pem("CERTIFICATE", &truncated),
+            pem("CERTIFICATE", &[0x30, 0x01, 0x00]),
+            format!(
+                "{}{}",
+                pem("CERTIFICATE", &framed(100)),
+                pem("CERTIFICATE", &wrong_tag)
+            ),
+            // A good certificate followed by a block whose body is not base64: refused, not skipped.
+            format!(
+                "{}-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+                pem("CERTIFICATE", &framed(100))
+            ),
+        ] {
+            assert!(
+                matches!(
+                    certificate_ders(bad.as_bytes()),
+                    Err(ClientError::InvalidCertificate)
+                ),
+                "{bad}"
+            );
+        }
+        // Nothing usable in the file at all.
+        for none in ["", "plain text", &pem("PRIVATE KEY", &framed(100))] {
+            assert!(
+                matches!(
+                    certificate_ders(none.as_bytes()),
+                    Err(ClientError::InvalidCertificate)
+                ),
+                "{none:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_complete_der_sequence_of_certificate_size_passes_the_framing_check() {
+        // Short form (length under 128), then the long forms.
+        for total in [64, 100, 127, 130, 200, 300, 4000] {
+            let der = framed(total);
+            assert_eq!(der.len(), total);
+            assert!(is_der_sequence(&der), "{total} bytes should be accepted");
+        }
+        // Too small to be a certificate, however well framed.
+        assert!(!is_der_sequence(&framed(63)));
+        assert!(!is_der_sequence(&[]));
+        // Cut short, or with extra bytes after the sequence.
+        let mut der = framed(300);
+        assert!(!is_der_sequence(&der[..299]));
+        der.push(0);
+        assert!(!is_der_sequence(&der));
+        // Not a sequence at all.
+        let mut der = framed(200);
+        der[0] = 0x31;
+        assert!(!is_der_sequence(&der));
+        // Indefinite length (0x80) and lengths of four or more bytes.
+        let mut der = framed(200);
+        der[1] = 0x80;
+        assert!(!is_der_sequence(&der));
+        let mut der = vec![0x30, 0x84, 0, 0, 0, 80];
+        der.resize(86, 0);
+        assert!(!is_der_sequence(&der));
     }
 
     #[test]

@@ -401,6 +401,50 @@ fn parse_flag(name: &str, raw: Option<&str>) -> anyhow::Result<bool> {
     }
 }
 
+/// The HTTP API's TLS settings from `QUORUM_TLS_CERT_FILE` and `QUORUM_TLS_KEY_FILE`, loaded and
+/// checked now so that a mistake stops the node at startup. `None` means plain HTTP.
+pub fn tls_from_env() -> anyhow::Result<Option<std::sync::Arc<rustls::ServerConfig>>> {
+    let paths = parse_tls_paths(
+        std::env::var("QUORUM_TLS_CERT_FILE").ok().as_deref(),
+        std::env::var("QUORUM_TLS_KEY_FILE").ok().as_deref(),
+    )?;
+    paths
+        .map(|(cert, key)| crate::tls::load_server_config(&cert, &key))
+        .transpose()
+}
+
+/// The certificate and key paths, if TLS is asked for.
+///
+/// Both or neither: one without the other can only be a mistake, and quietly serving plain HTTP
+/// (or failing later) would hide it. A variable that is set but empty is also a mistake.
+pub fn parse_tls_paths(
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> anyhow::Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+    let non_empty = |name: &str, value: Option<&str>| -> anyhow::Result<Option<String>> {
+        match value.map(str::trim) {
+            None => Ok(None),
+            Some("") => anyhow::bail!(
+                "{name} is set but empty; give it a path, or remove it (and its pair) to serve plain HTTP"
+            ),
+            Some(path) => Ok(Some(path.to_string())),
+        }
+    };
+    match (
+        non_empty("QUORUM_TLS_CERT_FILE", cert)?,
+        non_empty("QUORUM_TLS_KEY_FILE", key)?,
+    ) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => Ok(Some((cert.into(), key.into()))),
+        (Some(_), None) => anyhow::bail!(
+            "QUORUM_TLS_CERT_FILE is set but QUORUM_TLS_KEY_FILE is not; TLS needs both"
+        ),
+        (None, Some(_)) => anyhow::bail!(
+            "QUORUM_TLS_KEY_FILE is set but QUORUM_TLS_CERT_FILE is not; TLS needs both"
+        ),
+    }
+}
+
 /// Parses `QUORUM_ELECTION_TIMEOUT_MS`, defaulting to [`DEFAULT_ELECTION_TIMEOUT`].
 ///
 /// Below 50 ms the heartbeat (a quarter of it) would be a few milliseconds, which no network or
@@ -488,6 +532,36 @@ mod tests {
         let ok = ok.to_str().unwrap();
         for bad in ["", "yes", "maybe", "2"] {
             assert!(parse_auth(Some(ok), Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tls_needs_both_files_or_neither() {
+        assert_eq!(parse_tls_paths(None, None).unwrap(), None);
+        let (cert, key) = parse_tls_paths(Some(" c.pem "), Some("k.pem"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((cert, key), ("c.pem".into(), "k.pem".into()));
+        let e = parse_tls_paths(Some("c.pem"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("QUORUM_TLS_KEY_FILE"), "{e}");
+        let e = parse_tls_paths(None, Some("k.pem"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("QUORUM_TLS_CERT_FILE"), "{e}");
+    }
+
+    #[test]
+    fn a_tls_variable_that_is_set_but_empty_is_an_error_not_plain_http() {
+        for (cert, key) in [
+            (Some(""), Some("k.pem")),
+            (Some("c.pem"), Some("  ")),
+            (Some(""), None),
+            (None, Some("")),
+        ] {
+            let e = parse_tls_paths(cert, key).unwrap_err().to_string();
+            assert!(e.contains("set but empty"), "{cert:?} {key:?}: {e}");
         }
     }
 

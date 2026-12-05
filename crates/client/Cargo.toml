@@ -7,6 +7,8 @@ edition = "2021"
 raft-core = { path = "../raft-core" }
 storage = { path = "../storage" }
 reqwest = { version = "0.12", features = ["json"] }
+# Reads the CA certificate in pure Rust before the platform TLS library sees it (see `with_tls`).
+rustls-pki-types = { version = "1", features = ["std"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
