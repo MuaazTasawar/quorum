@@ -1,0 +1,9 @@
+# Each cluster test starts three nodes with 150-300 ms election timers on its own thread, so a
+# machine that is busy (a debug build just finished, a virus scanner reading the files the tests
+# write) can starve a node long enough for it to lose or never settle its leader, and unrelated
+# tests then fail with "not the leader". Two tests at a time keeps them clear of that: on a
+# 4-core Windows laptop the suite failed 13 tests at the default and passed all 546 at two.
+#
+# An environment variable still wins: RUST_TEST_THREADS=8 cargo test
+[env]
+RUST_TEST_THREADS = { value = "2", force = false }

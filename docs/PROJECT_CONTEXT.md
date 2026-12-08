@@ -215,11 +215,14 @@ Details, limits and token generation: docs/security.md.
   clear and unauthenticated (25c).
 
 ## Remaining plan
-25c-25d (see above) | 26 chaos CLI v2 + Docker volumes
-27 deterministic simulation + linearizability checker | then regenerate the README.
+26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
+27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c)
+29 certgen: CA + node certificates (was 25d) | 30 client sessions: exactly-once writes, safe SDK retries
+31 deterministic simulation + linearizability checker | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count)
+33 benchmarks: load generator, throughput / p99 / failover numbers
 
 ## How we work
-- Each phase: the assistant implements and verifies in a sandbox (Rust 1.91), then gives PowerShell that writes files
+- Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
   (Write-RepoFile, UTF-8 no BOM, LF) or applies exact-match edits (Edit-RepoFileMany: atomic, all or nothing).
 - Verification: unit + integration tests, mutation checks (break each mechanism, confirm a test fails), repeat runs for
   flakiness, a slow-fsync LD_PRELOAD shim (80 to 200 ms), and a real multi-process run over TCP.
@@ -258,9 +261,14 @@ Details, limits and token generation: docs/security.md.
   QUORUM_STORAGE_DIR under %TEMP%. Measure first: a 4 KB write+flush loop shows the disk in seconds (25 ms HDD vs 2 ms SSD here).
 - `sh` (dash) executes the commands it has already parsed BEFORE reporting a later syntax error: a failed multi-line script can have
   half-run (it applied a mutation once). Check the state after a syntax error; `time (...)` is not valid in dash.
+- Cluster tests fail in bulk under parallel load on the user's 4-core Windows laptop (13 failures, mostly "is_leader:false" from a node just
+  waited on as leader, in api_test, backpressure_test, read_index_test, request_lifecycle_test, tls_test) right after a recompile, and pass
+  with --test-threads=2 (546/546) and when rerun alone. Defender (MsMpEng) was the top CPU process; not proven to be the cause. Fix:
+  `.cargo/config.toml` sets RUST_TEST_THREADS=2 with force=false (an environment variable still overrides). Verified that [env] reaches the
+  test harness and that an explicit variable wins (throwaway crate). A failing run right after a rebuild is NOT a regression: rerun first.
 - Sandbox disk fills up (252G device, ~18 GB quota): `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` (kept
-  in /home/claude/env.sh) keeps target/ near 1.5 GB instead of 6+; "No space left on device" shows up as an lld crash. The sandbox also
-  resets without warning: commit-sized checkpoints (zips in /mnt/user-data/outputs) are the only safe copy.
+  in a local env script) keeps target/ near 1.5 GB instead of 6+; "No space left on device" shows up as an lld crash. The sandbox also
+  resets without warning: commit-sized checkpoints (zips kept outside it) are the only safe copy.
 - Sandbox: test binaries linking reqwest need LD_LIBRARY_PATH=<conda env>/lib (exit status 127 = loader error, not a test failure).
   Without it ~28 SDK-linked tests (client lib, sdk_test, behaviour_test) silently did not run in the sandbox: a binary that fails to
   launch prints no `test result` line, so summing those lines still said "0 failed" (sandbox totals were 28 short of the user's Windows

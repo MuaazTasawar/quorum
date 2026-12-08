@@ -2,9 +2,14 @@
 # the `quorum-net` bridge network using its service name as hostname (Docker's
 # built-in DNS resolves e.g. "node3" to that container's IP) - so
 # QUORUM_PEERS below just lists service names on the internal Raft port 7000.
-# Only each node's metrics API (8000 inside the container) is published to
-# the host, on 8001-8005, so curl/Invoke-RestMethod/the chaos CLI's `status`
-# command can reach it from Windows.
+# Only each node's HTTP API (8000 inside the container) is published to the
+# host, on 18001-18005, so curl / Invoke-RestMethod / scripts/demo.ps1 can
+# reach it.
+#
+# Each node keeps its WAL, hard state and snapshots in its own named volume
+# (node1-data ... node5-data). A killed node restarted with
+# `docker compose start nodeN` therefore rejoins with its log intact, the way a
+# real crashed server would. `docker compose down -v` deletes the volumes.
 name: quorum
 
 networks:
@@ -36,6 +41,8 @@ services:
       QUORUM_PEERS: "2=node2:7000,3=node3:7000,4=node4:7000,5=node5:7000"
     ports:
       - "18001:8000"
+    volumes:
+      - node1-data:/data
 
   node2:
     <<: *node-common
@@ -48,6 +55,8 @@ services:
       QUORUM_PEERS: "1=node1:7000,3=node3:7000,4=node4:7000,5=node5:7000"
     ports:
       - "18002:8000"
+    volumes:
+      - node2-data:/data
 
   node3:
     <<: *node-common
@@ -60,6 +69,8 @@ services:
       QUORUM_PEERS: "1=node1:7000,2=node2:7000,4=node4:7000,5=node5:7000"
     ports:
       - "18003:8000"
+    volumes:
+      - node3-data:/data
 
   node4:
     <<: *node-common
@@ -72,6 +83,8 @@ services:
       QUORUM_PEERS: "1=node1:7000,2=node2:7000,3=node3:7000,5=node5:7000"
     ports:
       - "18004:8000"
+    volumes:
+      - node4-data:/data
 
   node5:
     <<: *node-common
@@ -84,3 +97,12 @@ services:
       QUORUM_PEERS: "1=node1:7000,2=node2:7000,3=node3:7000,4=node4:7000"
     ports:
       - "18005:8000"
+    volumes:
+      - node5-data:/data
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  node4-data:
+  node5-data:
