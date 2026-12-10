@@ -245,10 +245,25 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Mutation checks: server without client auth (3 transport tests fail); accept loop skipping TLS (2 integration tests fail).
 - Cargo.lock changed (transport -> rustls, tokio-rustls; dev rcgen): commit it, CI uses --locked.
 
+## Phase 29 (done): certgen (was 25d)
+- crates/certgen (now a workspace member; was an empty stub): clap CLI. `ca` (ca.pem + ca.key, CN "Quorum cluster CA",
+  pathlen 0, 10 years), `node --id N` (nodeN.pem/.key signed by --ca-dir, SANs nodeN + localhost + 127.0.0.1 unless
+  --no-local, plus --dns/--ip; EKU serverAuth+clientAuth; 825 days), `cluster --nodes N` (both). ECDSA P-256. Never overwrites
+  without --force; refuses a CA key that is not the CA cert's (raw public key looked up in the cert DER); refuses a non-CA
+  as CA; keys 0600 on unix. Prints the QUORUM_PEER_TLS_* / QUORUM_TLS_* settings per node.
+- Reading an existing CA uses rcgen's x509-parser feature (CertificateParams::from_ca_cert_pem, then self_signed with the CA
+  key as the issuer: same name + key as the real ca.pem). Cargo.lock gained x509-parser and its deps: commit it.
+- docker-compose.tls.yml: overlay that mounts certs/ca.pem + certs/nodeN.{pem,key} (never ca.key) and sets QUORUM_PEER_TLS_*.
+  Validated with `docker compose config`; NOT run end to end in Docker.
+- Tests (+10 on Windows, +11 on Linux incl. key permissions): generated cluster talks over real mTLS (transport PeerTls),
+  node added later is trusted (proves the re-derived issuer), other CA refused, --no-local cert refused for 127.0.0.1, no
+  overwrite without --force, missing CA, mismatched CA key, node cert as CA, name validation, days/counts.
+- Mutation checks: no clientAuth EKU (2 tests fail); skipped CA key check (1 test fails).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
-29 certgen: CA + node certificates (was 25d) | 30 client sessions: exactly-once writes, safe SDK retries
+29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries
 31 deterministic simulation + linearizability checker | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count)
 33 benchmarks: load generator, throughput / p99 / failover numbers
 

@@ -1,7 +1,7 @@
 # Security
 
-Status: **API authentication, TLS for the HTTP API and mutual TLS between nodes are done.** A certificate generator is
-still to come (Phase 29). Read "What this does not protect yet" before relying on any of it.
+Status: **API authentication, TLS for the HTTP API, mutual TLS between nodes and a certificate generator (`certgen`) are
+done.** Read "What this does not protect yet" before relying on any of it.
 
 ## API authentication
 
@@ -102,7 +102,24 @@ trust the issuing CA, or that uses a name the certificate does not list, is refu
 the port gets no answer. Handshakes cannot be used to hold the node up: they happen off the accept path, at most 256 are
 in progress at once (more connections are dropped), and each is abandoned after 10 seconds.
 
-### Making a certificate for trying it out
+### Making certificates with `certgen`
+
+The workspace's `certgen` tool makes a cluster CA and one certificate per node. Every node certificate works for **both**
+the HTTPS API and peer mutual TLS (it carries `serverAuth` and `clientAuth`), and is valid for `nodeN`, `localhost` and
+`127.0.0.1`, plus any `--dns` / `--ip` you add:
+
+```powershell
+cargo run -p certgen -- cluster --nodes 3 --out certs          # certs/ca.pem, ca.key, node1..3.pem/.key
+cargo run -p certgen -- node --id 4 --ca-dir certs --dns db4.internal --ip 10.0.0.4   # a node added later
+cargo run -p certgen -- ca --out certs                          # only a CA (then `node` for each node)
+```
+
+It prints the settings to use for each node. ECDSA P-256 keys; CA valid 10 years, node certificates 825 days (`--days`).
+It never overwrites an existing file without `--force`, refuses a CA key that is not the CA certificate's, and on Linux
+writes keys readable by their owner only. `certs/` is git-ignored. Keep `ca.key` off the nodes: only `ca.pem` and each
+node's own two files go to that node.
+
+### Making a certificate with openssl instead
 
 `openssl.exe` ships with Git for Windows. This makes a small CA and one server certificate valid for `localhost` and
 `127.0.0.1` (add `IP:` / `DNS:` entries for the addresses your clients really use):
@@ -119,7 +136,7 @@ openssl x509 -req -in certs/node.csr -CA certs/ca.pem -CAkey certs/ca.key -CAcre
 (If `-subj` is rejected because the leading `/` was turned into a path, write it as `//CN=...`.) Then start each node with
 `QUORUM_TLS_CERT_FILE=certs/node.pem` and `QUORUM_TLS_KEY_FILE=certs/node.key`. On Linux the same commands work with
 `printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > certs/san.ext`. `certs/` is git-ignored.
-For real use, give each node its own certificate from a CA you keep safe; the certificate generator (Phase 29) will do that.
+For real use, give each node its own certificate from a CA you keep safe; `certgen` (above) does that.
 
 ### Connecting
 
@@ -168,9 +185,9 @@ set the variables on all of them, and start them again (their data is untouched)
 claims. Use a CA for this cluster alone, keep its key off the nodes, and do not reuse the HTTPS API's CA for it if that
 one also signs certificates for other things.
 
-### Making node certificates for trying it out
+### Making node certificates
 
-The same `openssl` steps as above, with both key usages and one certificate per node (repeat the last three lines for
+`cargo run -p certgen -- cluster --nodes 3 --out certs` (see above) is the easy way. With `openssl`: the same steps as above, with both key usages and one certificate per node (repeat the last three lines for
 each node, with its own names):
 
 ```powershell
@@ -183,8 +200,17 @@ openssl x509 -req -in certs/node1.csr -CA certs/peer-ca.pem -CAkey certs/peer-ca
 ```
 
 Then start node 1 with `QUORUM_PEER_TLS_CA_FILE=certs/peer-ca.pem`, `QUORUM_PEER_TLS_CERT_FILE=certs/node1.pem` and
-`QUORUM_PEER_TLS_KEY_FILE=certs/node1.key`, and the same for the others. A certificate generator that does all of this in
-one command is planned (Phase 29).
+`QUORUM_PEER_TLS_KEY_FILE=certs/node1.key`, and the same for the others.
+
+For the 5-node Docker Compose cluster:
+
+```powershell
+cargo run -p certgen -- cluster --nodes 5 --out certs
+docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+```
+
+The overlay mounts `ca.pem` and each node's own certificate and key (never `ca.key`) and sets the three settings; the
+certificates are valid for the service names `node1`..`node5` the nodes dial each other by.
 
 ## What this does not protect yet
 

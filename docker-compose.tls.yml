@@ -1,0 +1,55 @@
+# Overlay: mutual TLS between the nodes of the 5-node cluster.
+#
+#   cargo run -p certgen -- cluster --nodes 5 --out certs
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+#
+# certgen names each node's certificate for `nodeN` (the service name its peers dial it
+# by), so every peer connection is verified both ways against certs/ca.pem. The HTTP API
+# on 18001-18005 stays plain HTTP, so scripts/demo.ps1 works unchanged. certs/ is
+# git-ignored; certs/ca.key is not mounted into any container.
+services:
+  node1:
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/node1.pem:/certs/node.pem:ro
+      - ./certs/node1.key:/certs/node.key:ro
+    environment:
+      QUORUM_PEER_TLS_CA_FILE: /certs/ca.pem
+      QUORUM_PEER_TLS_CERT_FILE: /certs/node.pem
+      QUORUM_PEER_TLS_KEY_FILE: /certs/node.key
+  node2:
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/node2.pem:/certs/node.pem:ro
+      - ./certs/node2.key:/certs/node.key:ro
+    environment:
+      QUORUM_PEER_TLS_CA_FILE: /certs/ca.pem
+      QUORUM_PEER_TLS_CERT_FILE: /certs/node.pem
+      QUORUM_PEER_TLS_KEY_FILE: /certs/node.key
+  node3:
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/node3.pem:/certs/node.pem:ro
+      - ./certs/node3.key:/certs/node.key:ro
+    environment:
+      QUORUM_PEER_TLS_CA_FILE: /certs/ca.pem
+      QUORUM_PEER_TLS_CERT_FILE: /certs/node.pem
+      QUORUM_PEER_TLS_KEY_FILE: /certs/node.key
+  node4:
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/node4.pem:/certs/node.pem:ro
+      - ./certs/node4.key:/certs/node.key:ro
+    environment:
+      QUORUM_PEER_TLS_CA_FILE: /certs/ca.pem
+      QUORUM_PEER_TLS_CERT_FILE: /certs/node.pem
+      QUORUM_PEER_TLS_KEY_FILE: /certs/node.key
+  node5:
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/node5.pem:/certs/node.pem:ro
+      - ./certs/node5.key:/certs/node.key:ro
+    environment:
+      QUORUM_PEER_TLS_CA_FILE: /certs/ca.pem
+      QUORUM_PEER_TLS_CERT_FILE: /certs/node.pem
+      QUORUM_PEER_TLS_KEY_FILE: /certs/node.key

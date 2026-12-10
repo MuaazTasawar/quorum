@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-565_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-575_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -68,7 +68,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **565 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **575 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -97,7 +97,8 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | TLS for the HTTP API | ✅ | rustls, TLS 1.2 / 1.3 |
 | Prometheus metrics + dashboard | ✅ | `/metrics`, `/dashboard`, alert rules in [docs/observability.md](docs/observability.md) |
 | Rust client SDK | ✅ | Leader tracking, retries, tokens, TLS |
-| Docker Compose 5-node cluster | ✅ | Named volumes, data survives a container restart |
+| Docker Compose 5-node cluster | ✅ | Named volumes, data survives a container restart; peer mTLS overlay |
+| Certificate generator (`certgen`) | ✅ | Cluster CA + node certificates for HTTPS and peer mTLS in one command |
 | Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA; off unless configured |
 | Exactly-once writes (client sessions) | ❌ | Planned; the SDK does not retry unknown writes by default because of this |
 | Deterministic simulation / linearizability checker | ❌ | Planned |
@@ -154,6 +155,7 @@ quorum/
 ├── Cargo.lock
 ├── Dockerfile                  # Multi-stage build -> minimal debian runtime image
 ├── docker-compose.yml          # 5-node cluster, one named data volume per node
+├── docker-compose.tls.yml      # overlay: peer mutual TLS with certgen's certificates
 ├── .cargo/config.toml          # Test-runner settings (two test threads by default)
 ├── .github/workflows/ci.yml    # Build, test, fmt, clippy, Docker image
 ├── LICENSE
@@ -214,8 +216,11 @@ quorum/
 │   │   ├── examples/smoke.rs   #   runnable tour against a live cluster
 │   │   └── tests/behaviour_test.rs  # SDK against scripted fake servers
 │   │
-│   └── chaos/                  # Failure-injection CLI
-│       └── src/{main.rs, commands.rs}
+│   ├── chaos/                  # Failure-injection CLI
+│   │   └── src/{main.rs, commands.rs}
+│   │
+│   └── certgen/                # Cluster CA + node certificates (HTTPS and peer mTLS)
+│       └── src/main.rs
 │
 ├── docs/
 │   ├── observability.md        # metric catalog, scrape config, alert rules
@@ -746,7 +751,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **565 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **575 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -808,6 +813,7 @@ docker compose ps
 - **Raft port `7000` is internal only.** Only the HTTP API is published to the host.
 - **`restart: "no"`** is deliberate: a killed node stays down so you can watch the survivors elect a new leader. `docker compose start nodeN` brings it back, and its named volume means it rejoins with its log intact.
 - `docker compose down -v` removes the containers **and** the data volumes.
+- **Peer mutual TLS:** `cargo run -p certgen -- cluster --nodes 5 --out certs`, then `docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build`. Each node gets the CA certificate and its own certificate and key (never the CA key).
 
 ---
 
@@ -900,6 +906,7 @@ Full details in [docs/security.md](docs/security.md).
 - **API tokens** (`QUORUM_TOKENS_FILE`): one `<role> <token>` per line, roles `read` < `write` < `admin`. Tokens are compared in constant time, never logged, never in `Debug` output. Unclassified routes need `admin` (fail closed). A missing or malformed token file stops the node; auth is never silently off.
 - **TLS for the HTTP API** (`QUORUM_TLS_CERT_FILE` + `QUORUM_TLS_KEY_FILE`): rustls with the `ring` provider, TLS 1.2 and 1.3, handshakes in their own tasks with a cap on pending handshakes and a timeout. A misconfiguration stops the node; it never falls back to plain HTTP. The node warns if tokens are on without TLS.
 - **Mutual TLS on the Raft port** (`QUORUM_PEER_TLS_CA_FILE` + `QUORUM_PEER_TLS_CERT_FILE` + `QUORUM_PEER_TLS_KEY_FILE`): every peer connection is TLS, and both ends must hold a certificate from the cluster CA (the dialer also checks the name it dialed). A node without one, or with one from another CA, is refused before any Raft message is read. Node certificates need both `serverAuth` and `clientAuth`. All three settings or none; a mistake stops the node.
+- **`certgen`**: `cargo run -p certgen -- cluster --nodes 3 --out certs` makes a cluster CA and a certificate per node that works for both the HTTPS API and peer mTLS; `certgen node --id N` adds one later. It never overwrites a key without `--force`.
 - **Not yet**: peer certificates are not tied to node ids, and there is no certificate reload or revocation, rate limiting, per-key ACL or audit log. Without peer TLS, keep the Raft port on a private network.
 
 ---
@@ -1041,7 +1048,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 - [x] API tokens with roles, TLS for the HTTP API
 - [x] Split the cluster event loop into focused submodules
 - [x] Mutual TLS on the peer port
-- [ ] A `certgen` tool for a cluster CA and node certificates
+- [x] A `certgen` tool for a cluster CA and node certificates
 - [ ] Client sessions: exactly-once writes and safe SDK retries
 - [ ] Deterministic simulation and a linearizability checker
 - [ ] Cross-platform chaos CLI (Linux, macOS, Docker, any cluster size)
@@ -1069,9 +1076,9 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 
 | | |
 |---|---|
-| Workspace crates | **6** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`) |
+| Workspace crates | **7** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **565** |
+| Tests | **575** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

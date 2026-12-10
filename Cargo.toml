@@ -7,6 +7,7 @@ members = [
     "crates/node",
     "crates/client",
     "crates/chaos",
+    "crates/certgen",
 ]
 
 [workspace.dependencies]

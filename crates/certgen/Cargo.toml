@@ -1,0 +1,17 @@
+[package]
+name = "certgen"
+version = "0.1.0"
+edition = "2021"
+description = "Makes a cluster CA and node certificates for Quorum's HTTPS API and peer mutual TLS"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+# `x509-parser` lets an existing CA certificate be read back to sign more node certificates.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+time = "0.3"
+
+[dev-dependencies]
+raft-core = { path = "../raft-core" }
+transport = { path = "../transport" }
+tokio = { workspace = true }
