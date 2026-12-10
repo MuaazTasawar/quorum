@@ -1,0 +1,551 @@
+//! Starting from a snapshot, taking snapshots and trimming the log.
+
+use super::membership::*;
+use super::*;
+
+// ---- starting from a snapshot ---------------------------------------------
+
+/// Writes a storage directory as a node leaves it after compaction: entries
+/// 1..=`last_index` (each `Put k{i} = v{i}` in term 1), a snapshot of the state
+/// through `base_index` carrying `membership`, and the log trimmed to match.
+pub(super) fn write_snapshot_fixture(
+    dir: &Path,
+    base_index: u64,
+    last_index: u64,
+    membership: Membership,
+) {
+    let mut persistence = Persistence::open(dir).unwrap().persistence;
+    let mut state = KvStore::new();
+    for i in 1..=last_index {
+        let command = Command::Put {
+            key: format!("k{i}"),
+            value: format!("v{i}").into_bytes(),
+        };
+        persistence
+            .append(&LogEntry {
+                term: 1,
+                index: i,
+                command: command.encode().unwrap(),
+            })
+            .unwrap();
+        if i <= base_index {
+            state.apply(&command);
+        }
+    }
+    persistence
+        .save_snapshot_and_compact(
+            storage::SnapshotMetadata {
+                last_included_index: base_index,
+                last_included_term: 1,
+                membership,
+            },
+            &state,
+        )
+        .unwrap();
+}
+
+pub(super) fn value_of(cluster: &Cluster, key: &str) -> Option<Vec<u8>> {
+    cluster.kv_store.get(key).cloned()
+}
+
+#[test]
+fn a_node_starts_from_its_snapshot_and_replays_only_what_follows_it() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 5, 7, Membership::of_ids([1, 2, 3]));
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+
+    assert_eq!((cluster.log.base_index(), cluster.log.last_index()), (5, 7));
+    assert_eq!(
+        cluster.log.len(),
+        2,
+        "only the two entries after the snapshot are held"
+    );
+    assert_eq!(
+        (cluster.volatile.commit_index, cluster.volatile.last_applied),
+        (5, 5)
+    );
+    assert_eq!(
+        value_of(&cluster, "k5"),
+        Some(b"v5".to_vec()),
+        "state came from the snapshot"
+    );
+    assert_eq!(value_of(&cluster, "k1"), Some(b"v1".to_vec()));
+    assert_eq!(
+        value_of(&cluster, "k6"),
+        None,
+        "entries after it are not committed yet"
+    );
+
+    // Once a leader says they are committed they are applied on top.
+    cluster.handle_rpc(2, append_request_committing(1, 2, 7, 1, vec![], 7));
+    settle(&mut cluster);
+    assert_eq!(value_of(&cluster, "k6"), Some(b"v6".to_vec()));
+    assert_eq!(value_of(&cluster, "k7"), Some(b"v7".to_vec()));
+    assert_eq!(cluster.volatile.last_applied, 7);
+}
+
+#[test]
+fn the_snapshots_published_position_starts_at_its_index() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 5, 5, Membership::of_ids([1, 2, 3]));
+    let (cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    let snapshots = cluster.snapshot_tx.subscribe();
+    cluster.publish_snapshot();
+    let snapshot = snapshots.borrow().clone();
+    assert_eq!(
+        (
+            snapshot.commit_index,
+            snapshot.last_applied,
+            snapshot.log_len
+        ),
+        (5, 5, 5)
+    );
+}
+
+#[test]
+fn the_snapshots_membership_replaces_the_one_from_the_environment() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(
+        dir.path(),
+        4,
+        4,
+        Membership::new([
+            (1, String::new()),
+            (2, String::new()),
+            (4, "node4:7000".to_string()),
+        ]),
+    );
+    // The environment still says {1,2,3}: node 3 was removed and 4 added since.
+    let (cluster, _outputs, connections) = make_cluster_recording(dir.path(), &[2, 3]);
+    assert_eq!(members(&cluster), vec![1, 2, 4]);
+    assert!(
+        connections.lock().unwrap().contains_key(&4),
+        "dials the member it learned of"
+    );
+    assert!(
+        !cluster.peer_outboxes.contains_key(&3),
+        "and drops the one that was removed"
+    );
+}
+
+#[test]
+fn configuration_entries_after_the_snapshot_build_on_the_snapshots_membership() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 3, 3, Membership::of_ids([1, 2, 3]));
+    {
+        let mut persistence = Persistence::open(dir.path()).unwrap().persistence;
+        persistence
+            .append(&LogEntry {
+                term: 1,
+                index: 4,
+                command: Command::AddNode {
+                    id: 4,
+                    addr: "node4:7000".into(),
+                }
+                .encode()
+                .unwrap(),
+            })
+            .unwrap();
+    }
+    let (cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    assert_eq!(members(&cluster), vec![1, 2, 3, 4]);
+    assert_eq!(
+        cluster.history.len(),
+        1,
+        "only the entry after the snapshot is tracked"
+    );
+}
+
+#[test]
+fn a_node_with_no_snapshot_still_takes_its_membership_from_the_environment() {
+    let dir = TestDir::new();
+    let (cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    assert_eq!(members(&cluster), vec![1, 2, 3]);
+    assert_eq!(cluster.log.base_index(), 0);
+}
+
+#[test]
+fn a_follower_with_a_snapshot_accepts_entries_that_overlap_it() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 5, 7, Membership::of_ids([1, 2, 3]));
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+
+    // The leader believes this node is only at index 2 and resends 3..=9.
+    let entries: Vec<LogEntry> = (3..=9)
+        .map(|i| {
+            let command = Command::Put {
+                key: format!("k{i}"),
+                value: format!("v{i}").into_bytes(),
+            };
+            LogEntry {
+                term: 1,
+                index: i,
+                command: command.encode().unwrap(),
+            }
+        })
+        .collect();
+    cluster.handle_rpc(2, append_request_committing(1, 2, 2, 1, entries, 9));
+    settle(&mut cluster);
+
+    match drain(&mut outputs, 2).pop() {
+        Some(RpcMessage::AppendEntriesResponse(resp)) => {
+            assert!(resp.success);
+            assert_eq!(resp.match_index, 9);
+        }
+        other => panic!("expected an append response, got {other:?}"),
+    }
+    assert_eq!((cluster.log.base_index(), cluster.log.last_index()), (5, 9));
+    assert_eq!(value_of(&cluster, "k9"), Some(b"v9".to_vec()));
+    drop(cluster);
+    // What reached the disk continues straight after the snapshot, with no
+    // duplicates of 6 and 7 and nothing from before the snapshot.
+    let recovered = Persistence::open(dir.path()).unwrap();
+    assert_eq!(
+        recovered
+            .entries
+            .iter()
+            .map(|e| e.index)
+            .collect::<Vec<_>>(),
+        vec![6, 7, 8, 9]
+    );
+}
+
+#[test]
+fn a_leader_with_a_snapshot_commits_and_applies_new_writes() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 5, 5, Membership::of_ids([1, 2, 3]));
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.persistent.current_term = 2;
+    cluster.become_leader(); // no-op at index 6
+    ack(&mut cluster, 2, 6);
+    assert_eq!(cluster.volatile.commit_index, 6);
+
+    let (put, mut rx) = put_command_with_receiver("new", "value");
+    cluster.handle_client_command(put); // index 7
+    ack(&mut cluster, 2, 7);
+    assert!(matches!(rx.try_recv(), Ok(ClientCommandResult::Applied(_))));
+    assert_eq!(value_of(&cluster, "new"), Some(b"value".to_vec()));
+    assert_eq!(
+        value_of(&cluster, "k3"),
+        Some(b"v3".to_vec()),
+        "snapshot state is intact"
+    );
+}
+
+// ---- taking snapshots and trimming the log ---------------------------------
+
+pub(super) fn put_log_entry(index: u64, term: Term) -> LogEntry {
+    let command = Command::Put {
+        key: format!("k{index}"),
+        value: format!("v{index}").into_bytes(),
+    };
+    LogEntry {
+        term,
+        index,
+        command: command.encode().unwrap(),
+    }
+}
+
+/// A follower (leader is node 2, term 1) that has been told entries `from..=to`
+/// are all committed, and has applied them.
+pub(super) fn follower_applies(cluster: &mut Cluster, from: u64, to: u64) {
+    let entries: Vec<LogEntry> = (from..=to).map(|i| put_log_entry(i, 1)).collect();
+    let prev_term = if from > 1 { 1 } else { 0 };
+    cluster.handle_rpc(
+        2,
+        append_request_committing(1, 2, from - 1, prev_term, entries, to),
+    );
+    settle(cluster);
+}
+
+pub(super) fn wal_indices(dir: &Path) -> Vec<u64> {
+    storage::Wal::replay(dir.join(storage::WAL_FILE))
+        .unwrap()
+        .iter()
+        .map(|e| e.index)
+        .collect()
+}
+
+pub(super) fn snapshots_on(cluster: &Cluster) -> ClusterSnapshot {
+    let rx = cluster.snapshot_tx.subscribe();
+    cluster.publish_snapshot();
+    let snapshot = rx.borrow().clone();
+    snapshot
+}
+
+#[test]
+fn snapshots_are_off_by_default_and_the_log_is_never_trimmed() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    follower_applies(&mut cluster, 1, 12);
+    assert_eq!(cluster.persistence.snapshot_base(), 0);
+    assert_eq!(cluster.log.base_index(), 0);
+    assert_eq!(wal_indices(dir.path()).len(), 12);
+    assert_eq!(snapshots_on(&cluster).snapshots_taken, 0);
+}
+
+#[test]
+fn nothing_happens_below_the_threshold() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 10;
+    follower_applies(&mut cluster, 1, 9);
+    assert_eq!(cluster.persistence.snapshot_base(), 0);
+    follower_applies(&mut cluster, 10, 10);
+    assert_eq!(cluster.persistence.snapshot_base(), 10, "now it is due");
+}
+
+#[test]
+fn a_snapshot_is_taken_when_enough_has_been_applied_and_the_log_is_trimmed() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 3;
+    follower_applies(&mut cluster, 1, 5);
+
+    assert_eq!(cluster.persistence.snapshot_base(), 5);
+    assert_eq!((cluster.log.base_index(), cluster.log.last_index()), (5, 5));
+    assert!(
+        wal_indices(dir.path()).is_empty(),
+        "the file shrank to nothing"
+    );
+    let published = snapshots_on(&cluster);
+    assert_eq!(
+        (
+            published.snapshot_index,
+            published.log_base,
+            published.snapshots_taken
+        ),
+        (5, 5, 1)
+    );
+
+    let (metadata, state) = storage::load_snapshot(dir.path().join(storage::SNAPSHOT_FILE))
+        .unwrap()
+        .expect("the snapshot is on disk");
+    assert_eq!(
+        (metadata.last_included_index, metadata.last_included_term),
+        (5, 1)
+    );
+    assert_eq!(state.get("k5"), Some(&b"v5".to_vec()));
+    assert_eq!(state.len(), 5);
+    assert_eq!(metadata.membership.ids().collect::<Vec<_>>(), vec![1, 2, 3]);
+}
+
+#[test]
+fn entries_just_behind_the_snapshot_are_retained_for_followers_that_lag() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 3;
+    cluster.config.snapshot_retain = 2;
+    follower_applies(&mut cluster, 1, 5);
+
+    assert_eq!(cluster.persistence.snapshot_base(), 5);
+    assert_eq!(cluster.log.base_index(), 3, "5 minus the 2 retained");
+    assert_eq!(wal_indices(dir.path()), vec![4, 5]);
+}
+
+#[test]
+fn a_node_restarts_from_the_snapshot_it_took_and_carries_on() {
+    let dir = TestDir::new();
+    {
+        let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+        cluster.config.snapshot_threshold = 4;
+        cluster.config.snapshot_retain = 1;
+        follower_applies(&mut cluster, 1, 6);
+        follower_applies(&mut cluster, 7, 8);
+    }
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    assert_eq!(
+        cluster.persistence.snapshot_base(),
+        6,
+        "the snapshot taken at 6"
+    );
+    assert_eq!(
+        (cluster.volatile.last_applied, cluster.log.last_index()),
+        (6, 8)
+    );
+    for key in ["k1", "k6"] {
+        assert!(
+            cluster.kv_store.get(key).is_some(),
+            "{key} came from the snapshot"
+        );
+    }
+    assert!(
+        cluster.kv_store.get("k7").is_none(),
+        "7 and 8 are replayed once committed"
+    );
+
+    cluster.handle_rpc(2, append_request_committing(1, 2, 8, 1, vec![], 8));
+    settle(&mut cluster);
+    assert_eq!(cluster.kv_store.get("k8"), Some(&b"v8".to_vec()));
+    assert_eq!(
+        cluster.kv_store.len(),
+        8,
+        "every write, none lost, none doubled"
+    );
+}
+
+#[test]
+fn the_membership_at_the_snapshot_is_what_the_snapshot_records() {
+    let dir = TestDir::new();
+    {
+        let (mut cluster, _outputs, _connections) = make_cluster_recording(dir.path(), &[2, 3]);
+        cluster.config.snapshot_threshold = 3;
+        let add4 = LogEntry {
+            term: 1,
+            index: 2,
+            command: Command::AddNode {
+                id: 4,
+                addr: "node4:7000".into(),
+            }
+            .encode()
+            .unwrap(),
+        };
+        let entries = vec![
+            put_log_entry(1, 1),
+            add4,
+            put_log_entry(3, 1),
+            put_log_entry(4, 1),
+        ];
+        cluster.handle_rpc(2, append_request_committing(1, 2, 0, 0, entries, 4));
+        settle(&mut cluster);
+        assert_eq!(cluster.persistence.snapshot_base(), 4);
+        assert_eq!(
+            members(&cluster),
+            vec![1, 2, 3, 4],
+            "unchanged by trimming the log"
+        );
+    }
+    // The entry that added node 4 is gone from the log; only the snapshot knows.
+    assert!(wal_indices(dir.path()).is_empty());
+    let (restarted, _outputs, connections) = make_cluster_recording(dir.path(), &[2, 3]);
+    assert_eq!(members(&restarted), vec![1, 2, 3, 4]);
+    assert!(connections.lock().unwrap().contains_key(&4));
+}
+
+#[test]
+fn a_leader_keeps_the_log_its_slowest_peer_still_needs() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 2;
+    cluster.persistent.current_term = 1;
+    cluster.become_leader(); // no-op at index 1
+    ack(&mut cluster, 2, 1);
+    for _ in 0..2 {
+        let (put, _rx) = put_command_with_receiver("k", "v");
+        cluster.handle_client_command(put);
+    }
+    ack(&mut cluster, 2, 3); // 1 and 2 are a majority: committed and applied through 3
+
+    assert_eq!(
+        cluster.persistence.snapshot_base(),
+        3,
+        "a snapshot is taken regardless"
+    );
+    assert_eq!(
+        cluster.log.base_index(),
+        0,
+        "but node 3 has confirmed nothing: keep it all"
+    );
+    assert_eq!(wal_indices(dir.path()).len(), 3);
+
+    ack(&mut cluster, 3, 2); // node 3 catches up part of the way
+    assert_eq!(
+        cluster.log.base_index(),
+        2,
+        "trimmed exactly as far as the slowest peer"
+    );
+
+    ack(&mut cluster, 3, 3);
+    assert_eq!(cluster.log.base_index(), 3);
+}
+
+#[test]
+fn a_learner_that_is_still_catching_up_also_holds_the_log_back() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs, _connections) = make_cluster_recording(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 2;
+    cluster.persistent.current_term = 1;
+    cluster.become_leader();
+    ack(&mut cluster, 2, 1);
+    ack(&mut cluster, 3, 1);
+    let _add = request_change(&mut cluster, add(4)); // learner 4 starts at match 0
+    for _ in 0..2 {
+        let (put, _rx) = put_command_with_receiver("k", "v");
+        cluster.handle_client_command(put);
+    }
+    ack(&mut cluster, 2, 3);
+    ack(&mut cluster, 3, 3);
+    assert_eq!(cluster.persistence.snapshot_base(), 3);
+    assert_eq!(
+        cluster.log.base_index(),
+        0,
+        "the learner could not be sent trimmed entries"
+    );
+}
+
+#[test]
+fn a_failed_snapshot_is_logged_and_retried_later_not_fatal() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 2;
+    // Something is in the way of the snapshot file: the write cannot succeed.
+    std::fs::create_dir(dir.path().join(storage::SNAPSHOT_FILE)).unwrap();
+
+    follower_applies(&mut cluster, 1, 4);
+    assert_eq!(cluster.volatile.last_applied, 4, "the node carries on");
+    assert_eq!(cluster.snapshots_taken, 0);
+    assert_eq!(cluster.persistence.snapshot_base(), 0);
+    assert_eq!(cluster.log.base_index(), 0, "and the log is untouched");
+    assert_eq!(cluster.kv_store.len(), 4);
+
+    // Not retried on every event, only once another threshold's worth is applied.
+    assert_eq!(
+        cluster.snapshot_retry_after, 6,
+        "backs off for another threshold's worth"
+    );
+    follower_applies(&mut cluster, 5, 5);
+    assert_eq!(cluster.snapshots_taken, 0);
+
+    std::fs::remove_dir(dir.path().join(storage::SNAPSHOT_FILE)).unwrap();
+    follower_applies(&mut cluster, 6, 6);
+    assert_eq!(cluster.snapshots_taken, 1, "the obstacle is gone: it works");
+    assert_eq!(cluster.persistence.snapshot_base(), 6);
+}
+
+#[test]
+fn a_snapshot_does_not_include_a_configuration_change_that_is_not_applied_yet() {
+    let dir = TestDir::new();
+    {
+        let (mut cluster, _outputs, _connections) = make_cluster_recording(dir.path(), &[2, 3]);
+        cluster.config.snapshot_threshold = 3;
+        let add4 = LogEntry {
+            term: 1,
+            index: 5,
+            command: Command::AddNode {
+                id: 4,
+                addr: "node4:7000".into(),
+            }
+            .encode()
+            .unwrap(),
+        };
+        let mut entries: Vec<LogEntry> = (1..=4).map(|i| put_log_entry(i, 1)).collect();
+        entries.push(add4);
+        // Entry 5 (the change) is in the log, so it is already in effect here, but
+        // only 1..=4 are committed and applied.
+        cluster.handle_rpc(2, append_request_committing(1, 2, 0, 0, entries, 4));
+        settle(&mut cluster);
+        assert_eq!(cluster.persistence.snapshot_base(), 4);
+        assert_eq!(members(&cluster), vec![1, 2, 3, 4]);
+    }
+    let (metadata, _) = storage::load_snapshot(dir.path().join(storage::SNAPSHOT_FILE))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        metadata.membership.ids().collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "the snapshot describes the cluster as of index 4, before the change"
+    );
+    // The change is still in the log tail, so a restart puts it back into effect.
+    let (restarted, _outputs, _connections) = make_cluster_recording(dir.path(), &[2, 3]);
+    assert_eq!(members(&restarted), vec![1, 2, 3, 4]);
+}

@@ -1,0 +1,165 @@
+//! Client writes and reads: group-committed write batches, backpressure, and linearizable
+//! (ReadIndex) or local reads.
+
+use super::*;
+
+impl Cluster {
+    /// Most unfinished writes (and, separately, most waiting reads) this node will
+    /// hold at once. Past this the node says so immediately instead of queueing
+    /// more: if the majority is unreachable, an ever-growing pile of requests
+    /// that can never complete helps no one.
+    pub(super) fn max_pending(&self) -> usize {
+        self.config.limits.channel_capacity
+    }
+
+    /// One-at-a-time form of `handle_client_commands`, for tests.
+    #[cfg(test)]
+    pub(super) fn handle_client_command(&mut self, cmd: ClientCommand) {
+        self.handle_client_commands(vec![cmd]);
+    }
+
+    /// Handles a batch of client writes as one unit: every accepted command is
+    /// appended to the log, the whole batch is made durable with a SINGLE fsync,
+    /// and one round of replication carries all of it. Nothing is acknowledged
+    /// until the entries are durable and committed, exactly as before; batching
+    /// only lets requests that arrived together share the cost of the disk sync.
+    pub(super) fn handle_client_commands(&mut self, commands: Vec<ClientCommand>) {
+        if self.volatile.role != Role::Leader {
+            for cmd in commands {
+                let _ = cmd.respond_to.send(ClientCommandResult::NotLeader {
+                    leader_hint: self.known_leader,
+                });
+            }
+            return;
+        }
+
+        let mut first_new_index: Option<u64> = None;
+        for cmd in commands {
+            if self.pending_commands.len() >= self.max_pending() {
+                let _ = cmd.respond_to.send(ClientCommandResult::Overloaded);
+                continue;
+            }
+            let encoded = match cmd.command.encode() {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    warn!(error = %e, "failed to encode client command");
+                    continue;
+                }
+            };
+            let index = self.log.append(self.persistent.current_term, encoded);
+            first_new_index.get_or_insert(index);
+            self.pending_commands.insert(index, cmd.respond_to);
+        }
+        let Some(first) = first_new_index else { return };
+
+        // Durable BEFORE anything is replicated or counted toward a majority.
+        let new_entries = self.log.entries_after(first - 1);
+        let started = Instant::now();
+        persist_must(self.persistence.append_batch(&new_entries), "log append");
+        self.wal_append.observe(started.elapsed());
+
+        self.broadcast_append_entries();
+
+        // A single-node cluster (or a leader whose own append already satisfies
+        // a majority) never receives an AppendEntriesResponse to trigger this -
+        // the commit check must also run right after the leader's own append.
+        self.advance_leader_commit();
+    }
+
+    /// One-at-a-time form of `handle_client_queries`, for tests.
+    #[cfg(test)]
+    pub(super) fn handle_client_query(&mut self, query: ClientQuery) {
+        self.handle_client_queries(vec![query]);
+    }
+
+    /// Handles a batch of reads. Only the (believed) leader answers; followers
+    /// redirect, same as writes.
+    ///
+    /// In `Linearizable` mode the reads are parked until `complete_ready_reads` can
+    /// prove two things: that a majority still recognised this node as leader
+    /// after they arrived, and that this node has applied everything that was
+    /// committed when they arrived. The whole batch shares ONE heartbeat round,
+    /// which is sound because every read in it arrived before that round began. In
+    /// `Local` mode each is answered at once from local state.
+    pub(super) fn handle_client_queries(&mut self, queries: Vec<ClientQuery>) {
+        if self.volatile.role != Role::Leader {
+            for query in queries {
+                let _ = query.respond_to.send(QueryResult::NotLeader {
+                    leader_hint: self.known_leader,
+                });
+            }
+            return;
+        }
+
+        if self.config.read_mode == ReadMode::Local {
+            for query in queries {
+                let value = self.kv_store.get(&query.key).cloned();
+                let _ = query.respond_to.send(QueryResult::Value(value));
+            }
+            return;
+        }
+
+        // The index these reads must see. Never below this leader's own no-op:
+        // until that entry commits, our commit index may lag what earlier leaders
+        // committed, and only the no-op committing settles that.
+        let read_index = self.volatile.commit_index.max(self.noop_index);
+
+        let mut accepted = Vec::new();
+        for query in queries {
+            if self.pending_reads.len() + accepted.len() >= self.max_pending() {
+                let _ = query.respond_to.send(QueryResult::Overloaded);
+            } else {
+                accepted.push(query);
+            }
+        }
+        if accepted.is_empty() {
+            return;
+        }
+
+        // Start a heartbeat round NOW, after every one of these reads arrived. A
+        // majority answering this round (or any later one) proves we were still
+        // the leader at a moment no earlier than their arrival. An older round
+        // would prove nothing: it could have been answered before a newer leader
+        // existed.
+        self.broadcast_append_entries();
+        let required_seq = self.heartbeat_seq;
+
+        for query in accepted {
+            self.pending_reads.push(PendingRead {
+                key: query.key,
+                respond_to: query.respond_to,
+                read_index,
+                required_seq,
+            });
+        }
+    }
+
+    /// Answers every waiting read that is now safe to answer. A read is safe once
+    /// (1) a majority has answered a heartbeat round that began after it arrived,
+    /// so leadership is proven, and (2) the state machine has applied up to the
+    /// read's index, so the value it reads includes everything committed before
+    /// the read began. Called at the end of every event-loop pass, after
+    /// committed entries are applied.
+    pub(super) fn complete_ready_reads(&mut self) {
+        if self.pending_reads.is_empty() || self.volatile.role != Role::Leader {
+            return;
+        }
+        let last_applied = self.volatile.last_applied;
+
+        let mut still_waiting = Vec::new();
+        for read in self.pending_reads.drain(..) {
+            let leadership_proven = self.leader_state.has_quorum_acked(
+                read.required_seq,
+                self.config.id,
+                &self.membership,
+            );
+            if leadership_proven && last_applied >= read.read_index {
+                let value = self.kv_store.get(&read.key).cloned();
+                let _ = read.respond_to.send(QueryResult::Value(value));
+            } else {
+                still_waiting.push(read);
+            }
+        }
+        self.pending_reads = still_waiting;
+    }
+}

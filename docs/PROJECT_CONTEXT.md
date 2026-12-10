@@ -8,7 +8,8 @@ Repo: github.com/MuaazTasawar/quorum. Windows + PowerShell workflow. Rust worksp
 - raft-core: pure algorithm (no I/O): roles, election, pre-vote, replication, commit rule, Membership.
 - storage: WAL (group commit, torn-tail recovery), hard state (term/vote), Persistence facade, KvStore, Command (Put/Delete/NoOp/AddNode/RemoveNode), snapshot.rs (library only).
 - transport: length-prefixed bincode frames over TCP.
-- node: server. cluster.rs is the single-owner event loop; network.rs; metrics_api.rs (HTTP + WS); config.rs; errors.rs.
+- node: server. cluster/ is the single-owner event loop (mod.rs: struct + loop; rpc, election, replication, requests, snapshot,
+  membership, status, types; unit tests in cluster/tests/ by topic); network.rs; metrics_api.rs (HTTP + WS); config.rs; errors.rs.
 - client: Rust SDK (leader tracking). chaos: Windows/3-node failure-injection CLI.
 
 ## Phases done (numbered from 12; commit)
@@ -213,6 +214,17 @@ Details, limits and token generation: docs/security.md.
   implementing them (my OpenSSL client could not even try).
 - Known: no certificate reload or expiry warning; no client-certificate auth on the HTTP port; chaos CLI is plain HTTP; peer port still
   clear and unauthenticated (25c).
+
+## Phase 26 (done): small fixes
+README rewritten to match the code; Docker named volumes per node; scripts/demo.ps1 (leader-crash demo); LICENSE; empty
+raft-core/src/install_snapshot.rs removed; .cargo/config.toml committed.
+
+## Phase 27 (done): cluster.rs split
+node/src/cluster.rs (5578 lines) became node/src/cluster/: mod.rs (Cluster struct, new, run), types.rs (public types,
+re-exported so `node::cluster::X` paths are unchanged), rpc.rs, election.rs, replication.rs, requests.rs, snapshot.rs,
+membership.rs, status.rs. Methods were moved verbatim by a script; methods outside mod.rs became pub(super). Unit tests moved to
+cluster/tests/{mod.rs (helpers), basics, elections, reads, batching, membership, snapshots, install_snapshot}.rs; helpers used by
+later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour change: same 546 tests.
 
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed

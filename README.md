@@ -187,7 +187,17 @@ quorum/
 │   │   ├── src/
 │   │   │   ├── main.rs         #   process bootstrap
 │   │   │   ├── config.rs       #   environment-variable configuration
-│   │   │   ├── cluster.rs      #   THE event loop: owns all Raft state
+│   │   │   ├── cluster/        #   THE event loop: owns all Raft state
+│   │   │   │   ├── mod.rs      #     Cluster struct, startup, the select! loop
+│   │   │   │   ├── types.rs    #     public request / result / status types
+│   │   │   │   ├── rpc.rs      #     inbound RPC dispatch, sending to peers
+│   │   │   │   ├── election.rs #     pre-vote, elections, check-quorum, step-down
+│   │   │   │   ├── replication.rs  # AppendEntries, WAL, commit and apply
+│   │   │   │   ├── requests.rs #     group-committed writes, ReadIndex reads
+│   │   │   │   ├── snapshot.rs #     snapshots, compaction, InstallSnapshot
+│   │   │   │   ├── membership.rs   # membership changes, learners, peer links
+│   │   │   │   ├── status.rs   #     the published ClusterSnapshot
+│   │   │   │   └── tests/      #     unit tests, one file per topic
 │   │   │   ├── network.rs      #   outbound reconnecting tasks + accept loop
 │   │   │   ├── metrics_api.rs  #   Axum HTTP + WebSocket API
 │   │   │   ├── metrics.rs      #   Prometheus text rendering, histograms
@@ -925,7 +935,7 @@ flowchart TB
     subgraph L2["Layer 2: infrastructure (storage, transport, client)"]
         T2["WAL recovery and torn tails, snapshot format,<br/>framing over a real socket, SDK against scripted servers"]
     end
-    subgraph L3["Layer 3: node unit tests (cluster.rs, config, auth, metrics, tls)"]
+    subgraph L3["Layer 3: node unit tests (cluster/, config, auth, metrics, tls)"]
         T3["role transitions, batching, ReadIndex,<br/>membership, snapshots, token table, Prometheus output"]
     end
     subgraph L4["Layer 4: multi-node integration (node/tests)"]
@@ -1024,7 +1034,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 - [x] Binary-safe API, key validation, hardened SDK
 - [x] Prometheus metrics, dashboard, alert rules
 - [x] API tokens with roles, TLS for the HTTP API
-- [ ] Split `cluster.rs` into focused submodules
+- [x] Split the cluster event loop into focused submodules
 - [ ] Mutual TLS on the peer port, and a `certgen` tool for a CA and node certificates
 - [ ] Client sessions: exactly-once writes and safe SDK retries
 - [ ] Deterministic simulation and a linearizability checker
