@@ -226,9 +226,28 @@ membership.rs, status.rs. Methods were moved verbatim by a script; methods outsi
 cluster/tests/{mod.rs (helpers), basics, elections, reads, batching, membership, snapshots, install_snapshot}.rs; helpers used by
 later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour change: same 546 tests.
 
+## Phase 28 (done): mutual TLS on the peer port (was 25c)
+- transport/src/tls.rs: PeerTls (from_files / from_pem: cluster CA + node cert chain + key; one ServerConfig with
+  WebPkiClientVerifier = client certs REQUIRED from the CA, one ClientConfig with the same cert as client auth; ring provider,
+  TLS 1.2/1.3, ALPN quorum-raft/1, 10 s handshake timeout). Connection now holds Box<dyn PeerStream>; Connection::connect_tls
+  (verifies the server cert for the host part of the dialed addr, server_name_of handles host, IPv4, [IPv6]) and accept_tls.
+  Errors never quote file contents; Debug of PeerTls shows no key material.
+- node: QUORUM_PEER_TLS_CA_FILE / _CERT_FILE / _KEY_FILE (all three or none; empty = error; parse_peer_tls_paths +
+  peer_tls_from_env). network::spawn_outbound / run_accept_loop take Option<Arc<PeerTls>>; a failed handshake logs
+  "refused a peer connection". main logs "mutual TLS is on for the Raft peer port" or warns the peer port is plain TCP.
+- Node certificates need serverAuth AND clientAuth EKUs and SANs for every name peers dial them by. Trust = the whole CA:
+  certs are NOT bound to node ids (documented limit). Turning it on is all-or-nothing for a cluster (restart all nodes).
+- Tests (+19, total 565): 13 transport (mTLS round trip by IP and name, no client cert / foreign-CA client / server-only cert
+  refused server-side, foreign-CA server and wrong name refused client-side, plain TCP refused, handshake timeout, bad PEM,
+  key never quoted, missing file named, address parsing); 2 config; node/tests/peer_tls_test.rs (4, real binary: 3 nodes
+  over mTLS elect + replicate to every node; a node with a foreign-CA cert gets nothing while the other two commit; bad
+  settings stop the node without printing the key; warning without peer TLS). tests/pki gained PeerCa.
+- Mutation checks: server without client auth (3 transport tests fail); accept loop skipping TLS (2 integration tests fail).
+- Cargo.lock changed (transport -> rustls, tokio-rustls; dev rcgen): commit it, CI uses --locked.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
-27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c)
+27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
 29 certgen: CA + node certificates (was 25d) | 30 client sessions: exactly-once writes, safe SDK retries
 31 deterministic simulation + linearizability checker | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count)
 33 benchmarks: load generator, throughput / p99 / failover numbers

@@ -1,9 +1,31 @@
 use raft_core::{NodeId, RpcMessage};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use transport::Connection;
+use transport::{Connection, PeerTls, TransportError};
+
+/// Dials a peer: plain TCP, or mutual TLS when `tls` is set.
+async fn dial(
+    addr: &str,
+    peer_id: NodeId,
+    tls: Option<&PeerTls>,
+) -> Result<Connection, TransportError> {
+    match tls {
+        Some(tls) => Connection::connect_tls(addr, Some(peer_id), tls).await,
+        None => Connection::connect(addr, Some(peer_id)).await,
+    }
+}
+
+/// Wraps an accepted socket: plain TCP, or the server side of a mutual-TLS handshake when `tls`
+/// is set (a peer without a certificate from the cluster CA is refused here).
+async fn accept(stream: TcpStream, tls: Option<&PeerTls>) -> Result<Connection, TransportError> {
+    match tls {
+        Some(tls) => Connection::accept_tls(stream, tls).await,
+        None => Connection::from_stream(stream, None),
+    }
+}
 
 /// Spawns one long-lived task per outbound peer connection. Retries with a
 /// fixed backoff if the peer isn't reachable yet (common at cluster startup,
@@ -16,19 +38,23 @@ use transport::Connection;
 /// slow and the queue fills, the node drops further messages to it rather than
 /// buffering them without limit; Raft tolerates lost messages, because the leader
 /// resends on its next heartbeat.
+///
+/// With `tls` set the connection is mutual TLS: the peer must prove it holds a certificate from
+/// the cluster CA for the host in `addr`, and is shown this node's.
 pub fn spawn_outbound(
     self_id: NodeId,
     peer_id: NodeId,
     addr: String,
     inbox_tx: mpsc::Sender<(NodeId, RpcMessage)>,
     capacity: usize,
+    tls: Option<Arc<PeerTls>>,
 ) -> mpsc::Sender<RpcMessage> {
     let (tx, mut rx) = mpsc::channel::<RpcMessage>(capacity);
 
     tokio::spawn(async move {
         loop {
             let conn = loop {
-                match Connection::connect(&addr, Some(peer_id)).await {
+                match dial(&addr, peer_id, tls.as_deref()).await {
                     Ok(mut c) => {
                         if c.send(&RpcMessage::Hello(self_id)).await.is_ok() {
                             info!(peer_id, %addr, "connected to peer");
@@ -83,7 +109,14 @@ async fn drive_outbound(
 /// calling, since raw TCP carries no identity. After the handshake, every
 /// further frame from that connection is tagged with the now-known peer_id
 /// and forwarded into the shared inbox.
-pub async fn run_accept_loop(listener: TcpListener, inbox_tx: mpsc::Sender<(NodeId, RpcMessage)>) {
+///
+/// With `tls` set, a connection must first complete a mutual-TLS handshake with a certificate
+/// from the cluster CA; only then is its `Hello` read.
+pub async fn run_accept_loop(
+    listener: TcpListener,
+    inbox_tx: mpsc::Sender<(NodeId, RpcMessage)>,
+    tls: Option<Arc<PeerTls>>,
+) {
     loop {
         let (stream, peer_addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -93,11 +126,12 @@ pub async fn run_accept_loop(listener: TcpListener, inbox_tx: mpsc::Sender<(Node
             }
         };
         let inbox_tx = inbox_tx.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
-            let mut conn = match Connection::from_stream(stream, None) {
+            let mut conn = match accept(stream, tls.as_deref()).await {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!(%peer_addr, error = %e, "failed to wrap accepted stream");
+                    warn!(%peer_addr, error = %e, "refused a peer connection");
                     return;
                 }
             };

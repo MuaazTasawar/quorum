@@ -1,5 +1,6 @@
 use crate::codec::{read_frame, write_frame, CodecError};
 use raft_core::{NodeId, RpcMessage};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug, thiserror::Error)]
@@ -10,14 +11,22 @@ pub enum TransportError {
     Codec(#[from] CodecError),
     #[error("connection closed by peer")]
     ConnectionClosed,
+    #[error("the TLS handshake did not finish in time")]
+    HandshakeTimeout,
+    #[error("cannot verify a peer at {0:?}: no usable host name or IP address in it")]
+    BadPeerAddress(String),
 }
+
+/// What a connection reads and writes: plain TCP, or TLS over TCP.
+pub trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
 
 /// A single peer connection. Raft is chatty (heartbeats on every election
 /// timeout interval, from every node to every other node) so connections are
 /// meant to be held open and reused, not established fresh per-RPC - the node
 /// crate owns a long-lived `Connection` per peer rather than dialing per message.
 pub struct Connection {
-    stream: TcpStream,
+    stream: Box<dyn PeerStream>,
     /// The peer this connection talks to, mainly for logging/debugging -
     /// nothing in the wire protocol itself depends on it.
     pub peer_id: Option<NodeId>,
@@ -33,14 +42,23 @@ impl Connection {
         // (an election or a client write is blocked on this round-trip), so we
         // want frames sent immediately rather than batched with a delay.
         stream.set_nodelay(true)?;
-        Ok(Self { stream, peer_id })
+        Ok(Self::over(stream, peer_id))
+    }
+
+    /// A connection over any stream: used for TLS (see [`crate::tls`]), where the stream is
+    /// the TLS session rather than the socket underneath it.
+    pub fn over(stream: impl PeerStream + 'static, peer_id: Option<NodeId>) -> Self {
+        Self {
+            stream: Box::new(stream),
+            peer_id,
+        }
     }
 
     /// Wraps an already-accepted inbound `TcpStream` (from a listener) as a
     /// `Connection`, symmetric with `connect` for outbound.
     pub fn from_stream(stream: TcpStream, peer_id: Option<NodeId>) -> Result<Self, TransportError> {
         stream.set_nodelay(true)?;
-        Ok(Self { stream, peer_id })
+        Ok(Self::over(stream, peer_id))
     }
 
     pub async fn send(&mut self, msg: &RpcMessage) -> Result<(), TransportError> {

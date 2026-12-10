@@ -1897,9 +1897,12 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "raft-core",
+ "rcgen",
+ "rustls",
  "serde",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

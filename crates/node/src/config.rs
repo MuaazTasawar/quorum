@@ -413,6 +413,67 @@ pub fn tls_from_env() -> anyhow::Result<Option<std::sync::Arc<rustls::ServerConf
         .transpose()
 }
 
+/// Mutual TLS for the Raft peer port, from `QUORUM_PEER_TLS_CA_FILE`, `QUORUM_PEER_TLS_CERT_FILE`
+/// and `QUORUM_PEER_TLS_KEY_FILE`, loaded and checked now so that a mistake stops the node at
+/// startup. `None` means the peer port is plain TCP.
+pub fn peer_tls_from_env() -> anyhow::Result<Option<std::sync::Arc<transport::PeerTls>>> {
+    let paths = parse_peer_tls_paths(
+        std::env::var("QUORUM_PEER_TLS_CA_FILE").ok().as_deref(),
+        std::env::var("QUORUM_PEER_TLS_CERT_FILE").ok().as_deref(),
+        std::env::var("QUORUM_PEER_TLS_KEY_FILE").ok().as_deref(),
+    )?;
+    match paths {
+        None => Ok(None),
+        Some((ca, cert, key)) => transport::PeerTls::from_files(&ca, &cert, &key)
+            .map(|tls| Some(std::sync::Arc::new(tls)))
+            .map_err(|e| anyhow::anyhow!("peer TLS: {e}")),
+    }
+}
+
+/// The CA, certificate and key paths for peer TLS, if it is asked for.
+///
+/// All three or none: a node with only some of them can only be a mistake, and running the peer
+/// port in the clear instead would hide it. A variable that is set but empty is also a mistake.
+pub fn parse_peer_tls_paths(
+    ca: Option<&str>,
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> anyhow::Result<Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>> {
+    const NAMES: [&str; 3] = [
+        "QUORUM_PEER_TLS_CA_FILE",
+        "QUORUM_PEER_TLS_CERT_FILE",
+        "QUORUM_PEER_TLS_KEY_FILE",
+    ];
+    let mut values = Vec::with_capacity(3);
+    for (name, value) in NAMES.iter().zip([ca, cert, key]) {
+        match value.map(str::trim) {
+            None => values.push(None),
+            Some("") => anyhow::bail!(
+                "{name} is set but empty; give it a path, or remove all three QUORUM_PEER_TLS_* \
+                 variables to run the peer port without TLS"
+            ),
+            Some(path) => values.push(Some(std::path::PathBuf::from(path))),
+        }
+    }
+    match (values[0].take(), values[1].take(), values[2].take()) {
+        (None, None, None) => Ok(None),
+        (Some(ca), Some(cert), Some(key)) => Ok(Some((ca, cert, key))),
+        (ca, cert, key) => {
+            let missing: Vec<&str> = NAMES
+                .iter()
+                .zip([ca.is_none(), cert.is_none(), key.is_none()])
+                .filter(|(_, missing)| *missing)
+                .map(|(name, _)| *name)
+                .collect();
+            anyhow::bail!(
+                "peer TLS needs all three of {}; {} not set",
+                NAMES.join(", "),
+                missing.join(" and ")
+            )
+        }
+    }
+}
+
 /// The certificate and key paths, if TLS is asked for.
 ///
 /// Both or neither: one without the other can only be a mistake, and quietly serving plain HTTP
@@ -562,6 +623,41 @@ mod tests {
         ] {
             let e = parse_tls_paths(cert, key).unwrap_err().to_string();
             assert!(e.contains("set but empty"), "{cert:?} {key:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn peer_tls_needs_all_three_files_or_none() {
+        assert_eq!(parse_peer_tls_paths(None, None, None).unwrap(), None);
+        let (ca, cert, key) = parse_peer_tls_paths(Some(" ca.pem "), Some("c.pem"), Some("k.pem"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (ca, cert, key),
+            ("ca.pem".into(), "c.pem".into(), "k.pem".into())
+        );
+        let e = parse_peer_tls_paths(Some("ca.pem"), Some("c.pem"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("QUORUM_PEER_TLS_KEY_FILE not set"), "{e}");
+        let e = parse_peer_tls_paths(None, Some("c.pem"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("QUORUM_PEER_TLS_CA_FILE and QUORUM_PEER_TLS_KEY_FILE not set"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_peer_tls_variable_that_is_set_but_empty_is_an_error_not_plain_tcp() {
+        for (ca, cert, key) in [
+            (Some(""), Some("c.pem"), Some("k.pem")),
+            (Some("ca.pem"), Some(" "), Some("k.pem")),
+            (None, None, Some("")),
+        ] {
+            let e = parse_peer_tls_paths(ca, cert, key).unwrap_err().to_string();
+            assert!(e.contains("set but empty"), "{ca:?} {cert:?} {key:?}: {e}");
         }
     }
 

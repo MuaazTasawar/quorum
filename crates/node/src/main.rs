@@ -1,7 +1,8 @@
 use node::{
     cluster::{Cluster, PeerConnector},
     config::{
-        auth_from_env, parse_max_value_bytes, request_timeout_from_env, tls_from_env, NodeConfig,
+        auth_from_env, parse_max_value_bytes, peer_tls_from_env, request_timeout_from_env,
+        tls_from_env, NodeConfig,
     },
     metrics_api, network,
 };
@@ -51,12 +52,26 @@ async fn main() -> anyhow::Result<()> {
     );
     let (inbox_tx, inbox_rx) = mpsc::channel(config.limits.channel_capacity);
 
+    // Read before any connection is made: unusable peer TLS settings stop the node here, it never
+    // falls back to talking to its peers in the clear.
+    let peer_tls = peer_tls_from_env()?;
+    if peer_tls.is_some() {
+        tracing::info!("mutual TLS is on for the Raft peer port");
+    } else {
+        tracing::warn!(
+            "the Raft peer port is plain TCP: anyone who can reach it can read the replicated log \
+             and speak to this node as a peer (set QUORUM_PEER_TLS_CA_FILE, \
+             QUORUM_PEER_TLS_CERT_FILE and QUORUM_PEER_TLS_KEY_FILE)"
+        );
+    }
+
     // How this node dials a peer. Used now for the configured peers, and by the
     // cluster later for any member it learns about from the log.
     let connector: PeerConnector = {
         let self_id = config.id;
         let inbox_tx = inbox_tx.clone();
         let capacity = config.limits.channel_capacity;
+        let peer_tls = peer_tls.clone();
         Box::new(move |peer_id, addr| {
             network::spawn_outbound(
                 self_id,
@@ -64,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
                 addr.to_string(),
                 inbox_tx.clone(),
                 capacity,
+                peer_tls.clone(),
             )
         })
     };
@@ -74,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
-    tokio::spawn(network::run_accept_loop(listener, inbox_tx));
+    tokio::spawn(network::run_accept_loop(listener, inbox_tx, peer_tls));
 
     let metrics_addr = config.metrics_addr.clone();
     let request_timeout = request_timeout_from_env()?;

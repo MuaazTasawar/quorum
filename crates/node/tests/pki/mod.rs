@@ -85,3 +85,58 @@ impl Pki {
         TlsConnector::from(Self::client_config(&self.ca_pem))
     }
 }
+
+/// A cluster CA that issues node certificates for peer (mutual) TLS.
+pub struct PeerCa {
+    pub ca_pem: String,
+    cert: rcgen::Certificate,
+    key: KeyPair,
+}
+
+impl PeerCa {
+    pub fn new(name: &str) -> Self {
+        let key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.distinguished_name.push(DnType::CommonName, name);
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let cert = ca.self_signed(&key).unwrap();
+        Self {
+            ca_pem: cert.pem(),
+            cert,
+            key,
+        }
+    }
+
+    /// A node certificate (server AND client use) for `localhost` and `127.0.0.1`. Returns the
+    /// certificate and key PEM.
+    pub fn node(&self) -> (String, String) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    /// Writes `peer-ca.pem`, `peer-cert.pem` and `peer-key.pem` for a new node certificate into
+    /// `dir`; returns the three paths in that order.
+    pub fn write_node(&self, dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let (cert_pem, key_pem) = self.node();
+        let paths = (
+            dir.join("peer-ca.pem"),
+            dir.join("peer-cert.pem"),
+            dir.join("peer-key.pem"),
+        );
+        std::fs::write(&paths.0, &self.ca_pem).unwrap();
+        std::fs::write(&paths.1, cert_pem).unwrap();
+        std::fs::write(&paths.2, key_pem).unwrap();
+        paths
+    }
+}

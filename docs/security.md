@@ -1,7 +1,7 @@
 # Security
 
-Status: **API authentication (25a) and TLS for the HTTP API (25b) are done.** Mutual TLS between nodes (25c) and a
-certificate generator (25d) are still to come. Read "What this does not protect yet" before relying on any of it.
+Status: **API authentication, TLS for the HTTP API and mutual TLS between nodes are done.** A certificate generator is
+still to come (Phase 29). Read "What this does not protect yet" before relying on any of it.
 
 ## API authentication
 
@@ -119,7 +119,7 @@ openssl x509 -req -in certs/node.csr -CA certs/ca.pem -CAkey certs/ca.key -CAcre
 (If `-subj` is rejected because the leading `/` was turned into a path, write it as `//CN=...`.) Then start each node with
 `QUORUM_TLS_CERT_FILE=certs/node.pem` and `QUORUM_TLS_KEY_FILE=certs/node.key`. On Linux the same commands work with
 `printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > certs/san.ext`. `certs/` is git-ignored.
-For real use, give each node its own certificate from a CA you keep safe; the certificate generator (25d) will do that.
+For real use, give each node its own certificate from a CA you keep safe; the certificate generator (Phase 29) will do that.
 
 ### Connecting
 
@@ -132,17 +132,74 @@ For real use, give each node its own certificate from a CA you keep safe; the ce
   trusted root store, or accept each site once).
 - Prometheus: `scheme: https` and `tls_config: { ca_file: /etc/prometheus/quorum-ca.pem }` in the scrape config.
 
+## Mutual TLS for the peer (Raft) port
+
+Set all three of these, on **every** node, and all Raft traffic between nodes (`QUORUM_LISTEN_ADDR`) is mutual TLS:
+
+| Setting | Meaning |
+|---|---|
+| `QUORUM_PEER_TLS_CA_FILE` | PEM file with the cluster CA certificate(s). Only certificates this CA signed are accepted from peers. |
+| `QUORUM_PEER_TLS_CERT_FILE` | PEM file with this node's certificate first, then any intermediates. |
+| `QUORUM_PEER_TLS_KEY_FILE` | PEM file with its private key, **not** password-protected. |
+
+Both ends of every peer connection prove themselves:
+
+- The **dialing** node checks that the node it reached holds a certificate from the cluster CA that is valid for the host
+  it dialed: the host part of that peer's `QUORUM_PEERS` entry (or of the address in an `/admin/members` request).
+- The **accepting** node requires a certificate from the cluster CA from the dialer. A connection without one, or with one
+  from any other CA, is dropped before a single Raft message is read, and the refusal is logged as
+  `refused a peer connection`.
+
+So each node's certificate is used as both a server and a client certificate. It needs:
+
+- the `serverAuth` **and** `clientAuth` extended key usages, and
+- every name and address its peers dial it by, as subject alternative names (`DNS:node2` in Docker Compose,
+  `IP:10.0.0.12` for a node listed by address).
+
+TLS 1.2 and 1.3, rustls' default cipher suites, ALPN `quorum-raft/1`. A handshake has 10 seconds to finish. The files are
+read once at startup; the node refuses to start, and never falls back to plain TCP, if only some of the three are set,
+any is empty, missing or not PEM, the CA file holds no certificate, or the key does not belong to the certificate. Without
+peer TLS the node logs a warning that the peer port is plain TCP.
+
+**Turning it on is all or nothing for a cluster.** A node with peer TLS cannot talk to one without it. Stop every node,
+set the variables on all of them, and start them again (their data is untouched).
+
+**Trust is the CA.** Any holder of a certificate the cluster CA signed is accepted as a cluster member, whatever node id it
+claims. Use a CA for this cluster alone, keep its key off the nodes, and do not reuse the HTTPS API's CA for it if that
+one also signs certificates for other things.
+
+### Making node certificates for trying it out
+
+The same `openssl` steps as above, with both key usages and one certificate per node (repeat the last three lines for
+each node, with its own names):
+
+```powershell
+$env:Path += ";C:\Program Files\Git\usr\bin"
+New-Item -ItemType Directory -Force certs | Out-Null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout certs/peer-ca.key -out certs/peer-ca.pem -days 825 -subj "/CN=Quorum peer CA"
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout certs/node1.key -out certs/node1.csr -subj "/CN=quorum-node1"
+Set-Content -Encoding ascii certs/node1.ext "subjectAltName=DNS:localhost,DNS:node1,IP:127.0.0.1`nextendedKeyUsage=serverAuth,clientAuth"
+openssl x509 -req -in certs/node1.csr -CA certs/peer-ca.pem -CAkey certs/peer-ca.key -CAcreateserial -out certs/node1.pem -days 365 -extfile certs/node1.ext
+```
+
+Then start node 1 with `QUORUM_PEER_TLS_CA_FILE=certs/peer-ca.pem`, `QUORUM_PEER_TLS_CERT_FILE=certs/node1.pem` and
+`QUORUM_PEER_TLS_KEY_FILE=certs/node1.key`, and the same for the others. A certificate generator that does all of this in
+one command is planned (Phase 29).
+
 ## What this does not protect yet
 
 - **Without TLS the token travels in the clear.** Anyone who can watch the network between a client and a node can read it
   and use it. Turn TLS on (above) for anything but a trusted network.
-- **TLS covers the HTTP API only.** Raft traffic between nodes on `QUORUM_LISTEN_ADDR` is still unencrypted.
+- **Peer TLS is off unless you turn it on.** Without the `QUORUM_PEER_TLS_*` settings the Raft port accepts anyone who can
+  reach it and speaks the protocol, and does not encrypt. Turn it on (above), or keep that port on a private network.
 - **No certificate reload or expiry warning.** The node reads its certificate once; replace it by restarting the node, and
   note the expiry date yourself: an expired certificate makes every client refuse the node. Clients are not authenticated
   by certificate (that is what the tokens are for).
-- **The Windows chaos CLI speaks plain HTTP** and cannot probe a node that has TLS on (Phase 26).
-- **The peer port is unauthenticated.** The Raft port (`QUORUM_LISTEN_ADDR`) accepts anyone who can reach it and speaks the
-  protocol, and does not encrypt. Keep it on a private network or behind a firewall until mutual TLS (25c).
+- **The Windows chaos CLI speaks plain HTTP** and cannot probe a node that has TLS on (planned, Phase 32).
+- **A peer certificate is not tied to a node id.** Any certificate from the cluster CA is accepted for any node id a peer
+  claims in its `Hello`. That is enough to keep outsiders out, not to stop one compromised member from posing as another.
+- **No certificate revocation.** A leaked node certificate stays valid until it expires; replacing the CA (and every node
+  certificate) is the only way to shut it out.
 - **No lockout, rate limit or token expiry.** A caller can try tokens as fast as the node answers; a 64-hex-character token
   makes guessing hopeless, which is why short ones are refused.
 - **No per-key permissions and no audit log.** Roles apply to the whole keyspace. Counts of refusals are in the metrics; who
