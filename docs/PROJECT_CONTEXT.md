@@ -282,11 +282,29 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Mutation checks: no `applied.contains` check (storage + session_test fail); SDK not resending session writes
   (behaviour tests fail).
 
+## Phase 31 (done): seeded simulation + linearizability checker
+- raft-core/src/clock.rs: now(), random_between(); per-thread overrides set_thread_clock(fn), seed_thread_rng(seed),
+  reset_thread(). Every algorithm time read goes through clock::now() (raft-core and node/src/cluster); election
+  timeouts draw from random_between. RULE: measure as now().saturating_duration_since(t), never Instant::elapsed()
+  (it reads the system clock; under virtual time it froze every election: pre-vote saw "heard from leader just now").
+- tests/common/linearizability.rs: History recorder (global event counter, not a clock), per-key register check,
+  Wing & Gong search with Lowe memo (done-set bitset + value), explicit stack. Unknown-outcome writes: return = never.
+- tests/simulation_test.rs: own current-thread runtime with start_paused; 5 nodes, 4 clients (last one in a session,
+  resends unknowns), 3 keys, nemesis every 200-900 ms (heal / isolate / partition / crash / restart, <=2 down), 10 s
+  virtual by default. QUORUM_SIM_SEEDS=1,5 or 1..200. Requires >=20 reads and >=20 writes answered per seed.
+  Scheduler and HashMap order are NOT seeded: replay repeats faults and workload, not every interleaving.
+- Workload lesson: sticky clients with a long timeout all follow the leader into a partition and nobody writes on the
+  other side, so stale reads cannot show. Now: 500 ms timeout, move on after an unanswered request, 20% random start.
+- Mutation checks: quorum = n/2 (caught, seed 1); no ReadIndex proof AND no check-quorum step-down (caught, seed 1);
+  no ReadIndex proof alone NOT caught in 6 seeds (check-quorum + pre-vote leave only a sub-election-timeout window);
+  the targeted stale_local_reads test covers that window.
+- dev-deps of node: rand, tokio test-util (Cargo.lock: node gains rand).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
 29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries (done)
-31 deterministic simulation + linearizability checker | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count)
+31 seeded simulation + linearizability checker (done) | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count)
 33 benchmarks: load generator, throughput / p99 / failover numbers
 
 ## How we work

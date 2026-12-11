@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-609_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-624_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -68,7 +68,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **609 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **624 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -101,7 +101,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Certificate generator (`certgen`) | ✅ | Cluster CA + node certificates for HTTPS and peer mTLS in one command |
 | Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA; off unless configured |
 | Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely |
-| Deterministic simulation / linearizability checker | ❌ | Planned |
+| Seeded simulation + linearizability checker | ✅ | 5 nodes on virtual time, random partitions / crashes / restarts; every client history checked |
 | Cross-platform chaos CLI | 🟡 | Windows and a fixed 3-node layout today |
 
 ---
@@ -164,6 +164,7 @@ quorum/
 │   ├── raft-core/              # The algorithm. No I/O, no async, no network.
 │   │   └── src/
 │   │       ├── state.rs        #   Role, PersistentState, VolatileState, LeaderState
+│   │       ├── clock.rs        #   time and randomness (overridable per thread for simulation)
 │   │       ├── messages.rs     #   every RPC type and the RpcMessage envelope
 │   │       ├── log.rs          #   Log with a snapshot base (works after compaction)
 │   │       ├── election.rs     #   timeouts, VoteTally, RequestVote, PreVote
@@ -774,7 +775,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **609 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **624 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -995,6 +996,7 @@ Beyond the tests themselves, every phase was checked with:
 | `election_stability_test` | Pre-vote and check-quorum: isolated nodes cannot disrupt, cut-off leaders step down |
 | `request_lifecycle_test` | Deadlines, `503`/`504`, `outcome_unknown`, pending writes failed on leadership loss |
 | `read_index_test` | Reads are linearizable; a deposed leader cannot serve stale data |
+| `simulation_test` | Seeded runs on virtual time with random faults; every history passes the linearizability checker (`common/linearizability.rs`) |
 | `backpressure_test` | Bounded queues, `Retry-After`, group commit, torn-WAL recovery |
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
 | `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes |
@@ -1005,6 +1007,32 @@ Beyond the tests themselves, every phase was checked with:
 | `startup_config_test` | The real binary: bad settings refuse to start, secrets never logged |
 
 Plus `crates/client/tests/behaviour_test.rs` (the SDK against scripted fake servers) and `crates/node/tests/dashboard_logic.js` (the dashboard's logic in a Node VM, run by CI).
+
+### Seeded simulation and the linearizability checker
+
+[`simulation_test.rs`](crates/node/tests/simulation_test.rs) runs a five-node cluster on **virtual time** (tokio's
+paused clock jumps straight to the next timer whenever every task is waiting), so ten seconds of cluster life take
+seconds of real time. Four clients read, write and delete three keys, one of them inside a client session that resends
+writes with an unknown outcome. A fault injector heals, isolates, partitions, crashes and restarts nodes every
+200-900 ms (at most two of five down).
+
+Every operation is recorded with its invocation and its answer. Afterwards
+[`common/linearizability.rs`](crates/node/tests/common/linearizability.rs) checks the history key by key (Wing & Gong
+search with Lowe's memoisation): it must be explainable by one copy of the map executing every operation at a single
+instant inside its own window. A write that never got a definite answer may land anywhere after it was sent, or never.
+
+The fault schedule, the workload and every election timeout come from one seed (raft-core reads time and randomness
+through [`clock.rs`](crates/raft-core/src/clock.rs), which the test points at the virtual clock and a seeded
+generator). A failing run prints its seed:
+
+```bash
+QUORUM_SIM_SEEDS=17 cargo test -p node --test simulation_test        # replay one seed
+QUORUM_SIM_SEEDS=1..200 cargo test -p node --test simulation_test    # try many
+```
+
+The task scheduler and hash-map ordering are not seeded, so a replay repeats the faults and the workload but is not
+guaranteed to interleave every message identically. The checker is itself tested on hand-made histories and on a real
+stale read (a cut-off leader in local read mode).
 
 ```bash
 cargo test --workspace --no-fail-fast                     # everything
@@ -1039,7 +1067,8 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 | **Current-term-only direct commit** | `advance_commit_index` guard | `commit_index_only_advances_for_current_term_entries` |
 | **No stranded commits** | No-op on election | `cluster_survives_leader_crash_with_zero_data_loss` |
 | **Votes survive crashes** | `hard.state` `fsync`ed before replying | `hard_state.rs`, crash/restart harness |
-| **Linearizable reads** | ReadIndex with heartbeat-round confirmation | `read_index_test` |
+| **Linearizable reads** | ReadIndex with heartbeat-round confirmation | `read_index_test`, `simulation_test` |
+| **Linearizability overall** | Writes, reads and session retries under random faults | `simulation_test` + checker |
 | **Safe membership changes** | One single-server change at a time, effective on append | `membership_test` |
 | **Durability before ack** | WAL `fsync` before counting or acknowledging | `Wal::append_batch`, `backpressure_test` |
 
@@ -1076,7 +1105,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 - [x] Mutual TLS on the peer port
 - [x] A `certgen` tool for a cluster CA and node certificates
 - [x] Client sessions: exactly-once writes and safe SDK retries
-- [ ] Deterministic simulation and a linearizability checker
+- [x] Seeded simulation and a linearizability checker
 - [ ] Cross-platform chaos CLI (Linux, macOS, Docker, any cluster size)
 - [ ] Published benchmarks: throughput, p99 latency, failover time
 
@@ -1104,7 +1133,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 |---|---|
 | Workspace crates | **7** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **609** |
+| Tests | **624** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

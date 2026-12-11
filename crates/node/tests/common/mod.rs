@@ -9,6 +9,8 @@
 //! Each test binary uses a different subset of this module.
 #![allow(dead_code)]
 
+pub mod linearizability;
+
 use node::cluster::{
     AdminResult, ClientAdmin, ClientCommand, ClientCommandResult, ClientQuery, Cluster,
     ClusterHandle, ClusterSnapshot, MembershipChange, PeerConnector, QueryResult,
@@ -584,6 +586,48 @@ impl TestCluster {
             .await
             .expect("command channel should be open");
         receiver
+    }
+
+    /// Whether node `id` is running (not crashed).
+    pub fn is_running(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
+    /// Queues `command` at node `id` without waiting, and returns the receiver for its
+    /// result. `None` if the node is down or its queue is full: either way nothing was
+    /// accepted.
+    pub fn try_submit(
+        &self,
+        id: NodeId,
+        command: Command,
+    ) -> Option<oneshot::Receiver<ClientCommandResult>> {
+        let (respond_to, receiver) = oneshot::channel();
+        self.nodes
+            .get(&id)?
+            .handle
+            .command_tx
+            .try_send(ClientCommand {
+                command,
+                respond_to,
+            })
+            .ok()?;
+        Some(receiver)
+    }
+
+    /// Queues a read of `key` at node `id` without waiting; `None` if the node is down or
+    /// its queue is full.
+    pub fn try_query(&self, id: NodeId, key: &str) -> Option<oneshot::Receiver<QueryResult>> {
+        let (respond_to, receiver) = oneshot::channel();
+        self.nodes
+            .get(&id)?
+            .handle
+            .query_tx
+            .try_send(ClientQuery {
+                key: key.to_string(),
+                respond_to,
+            })
+            .ok()?;
+        Some(receiver)
     }
 
     /// Submits any command to node `id` and waits for its result.

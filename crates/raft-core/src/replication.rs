@@ -51,7 +51,7 @@ pub fn handle_append_entries(
         persistent.voted_for = None;
     }
     volatile.role = Role::Follower;
-    volatile.last_heartbeat = std::time::Instant::now();
+    volatile.last_heartbeat = crate::clock::now();
 
     // Protocol sanity check: entry N of the batch must claim index
     // prev_log_index + N + 1. A batch that doesn't is a bug in the sender;

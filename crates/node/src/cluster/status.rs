@@ -34,7 +34,7 @@ impl Cluster {
         if self.volatile.role != Role::Leader {
             return Vec::new();
         }
-        let now = std::time::Instant::now();
+        let now = raft_core::clock::now();
         let mut ids: Vec<NodeId> = self
             .membership
             .ids()

@@ -1,3 +1,4 @@
+pub mod clock;
 pub mod election;
 pub mod log;
 pub mod membership;

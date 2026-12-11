@@ -116,7 +116,7 @@ impl Cluster {
                     // granting pre-votes to a rival right afterwards). Stamp it
                     // only now that the vote is durable: if the disk was slow, the
                     // time spent writing must not make the contact look stale.
-                    self.volatile.last_heartbeat = std::time::Instant::now();
+                    self.volatile.last_heartbeat = raft_core::clock::now();
                 }
                 self.reset_election_deadline_if_follower();
                 self.send_to(from, RpcMessage::RequestVoteResponse(resp));
@@ -222,7 +222,7 @@ impl Cluster {
                     // could make a contact from this very moment look older than
                     // the minimum election timeout, and this node would then grant
                     // pre-votes against a leader that is working fine.
-                    self.volatile.last_heartbeat = std::time::Instant::now();
+                    self.volatile.last_heartbeat = raft_core::clock::now();
                 }
                 if is_new_term {
                     self.vote_tally = None;
@@ -253,8 +253,7 @@ impl Cluster {
                 }
                 // Any same-term answer, even a rejection, proves this follower is
                 // reachable and still recognises us as its leader.
-                self.leader_state
-                    .record_ack(from, std::time::Instant::now());
+                self.leader_state.record_ack(from, raft_core::clock::now());
                 // And it names the heartbeat round it answered, which is what lets
                 // a waiting read prove leadership (see `complete_ready_reads`).
                 self.leader_state.record_ack_seq(from, resp.seq);

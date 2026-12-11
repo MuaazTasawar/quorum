@@ -132,14 +132,14 @@ impl VolatileState {
             role: Role::Follower,
             commit_index: 0,
             last_applied: 0,
-            last_heartbeat: Instant::now(),
+            last_heartbeat: crate::clock::now(),
         }
     }
 
     /// True if enough time has passed without a heartbeat/vote grant that this
     /// Follower should become a Candidate and start an election.
     pub fn election_timed_out(&self, timeout: Duration) -> bool {
-        self.last_heartbeat.elapsed() > timeout
+        crate::clock::now().saturating_duration_since(self.last_heartbeat) > timeout
     }
 }
 

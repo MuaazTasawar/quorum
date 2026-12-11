@@ -23,5 +23,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 
 [dev-dependencies]
 client = { path = "../client" }
-# Test certificates (the same crate the certificate generator will use).
+# Test certificates (the same crate the certificate generator uses).
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+# The simulation: seeded faults and workloads, and tokio's paused (virtual) time.
+rand = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

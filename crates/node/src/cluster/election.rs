@@ -38,7 +38,8 @@ impl Cluster {
     /// election against a leader that never stopped.
     pub(super) fn leader_is_active(&self) -> bool {
         self.volatile.role == Role::Leader
-            || self.volatile.last_heartbeat.elapsed() < self.election_timeout.min
+            || raft_core::clock::now().saturating_duration_since(self.volatile.last_heartbeat)
+                < self.election_timeout.min
     }
 
     /// The election timer fired. Instead of immediately bumping the term and
@@ -102,7 +103,7 @@ impl Cluster {
         let has_quorum = self.leader_state.has_recent_quorum(
             self.config.id,
             &self.membership,
-            std::time::Instant::now(),
+            raft_core::clock::now(),
             self.election_timeout.max,
         );
         if !has_quorum {
@@ -173,7 +174,7 @@ impl Cluster {
 
         let next = self.log.last_index() + 1;
         self.leader_state = LeaderState::default();
-        let elected_at = std::time::Instant::now();
+        let elected_at = raft_core::clock::now();
         for &peer_id in self.peer_outboxes.keys() {
             self.leader_state.next_index.insert(peer_id, next);
             self.leader_state.match_index.insert(peer_id, 0);

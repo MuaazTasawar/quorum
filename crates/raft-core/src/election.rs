@@ -2,7 +2,6 @@ use crate::log::Log;
 use crate::membership::Membership;
 use crate::messages::{PreVoteRequest, PreVoteResponse, RequestVoteRequest, RequestVoteResponse};
 use crate::state::{NodeId, PersistentState, Role, VolatileState};
-use rand::Rng;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -41,7 +40,7 @@ impl ElectionTimeoutConfig {
     pub fn random_timeout(&self) -> Duration {
         let min_ms = self.min.as_millis() as u64;
         let max_ms = self.max.as_millis() as u64;
-        let ms = rand::thread_rng().gen_range(min_ms..=max_ms);
+        let ms = crate::clock::random_between(min_ms, max_ms);
         Duration::from_millis(ms)
     }
 }
@@ -95,7 +94,7 @@ pub fn start_election(
     persistent.current_term += 1;
     persistent.voted_for = Some(self_id);
     volatile.role = Role::Candidate;
-    volatile.last_heartbeat = std::time::Instant::now();
+    volatile.last_heartbeat = crate::clock::now();
 
     RequestVoteRequest {
         term: persistent.current_term,
@@ -145,7 +144,7 @@ pub fn handle_request_vote(
 
     if !already_voted_for_other && candidate_log_up_to_date {
         persistent.voted_for = Some(req.candidate_id);
-        volatile.last_heartbeat = std::time::Instant::now(); // granting a vote counts as contact
+        volatile.last_heartbeat = crate::clock::now(); // granting a vote counts as contact
         RequestVoteResponse {
             term: persistent.current_term,
             vote_granted: true,

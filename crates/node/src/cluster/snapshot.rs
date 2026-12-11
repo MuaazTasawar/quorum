@@ -172,8 +172,7 @@ impl Cluster {
             return;
         }
         // Any same-term answer proves the follower is reachable and recognises us.
-        self.leader_state
-            .record_ack(from, std::time::Instant::now());
+        self.leader_state.record_ack(from, raft_core::clock::now());
         self.leader_state.record_ack_seq(from, resp.seq);
 
         let Some(sender) = self.snapshot_sends.get_mut(&from) else {
@@ -229,7 +228,7 @@ impl Cluster {
         if req.term >= term_before {
             self.known_leader = Some(req.leader_id);
             self.pre_vote = None;
-            self.volatile.last_heartbeat = std::time::Instant::now();
+            self.volatile.last_heartbeat = raft_core::clock::now();
         }
         if is_new_term {
             self.vote_tally = None;

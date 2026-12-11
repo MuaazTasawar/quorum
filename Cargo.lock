@@ -1012,6 +1012,7 @@ dependencies = [
  "bincode",
  "client",
  "raft-core",
+ "rand 0.8.8",
  "rcgen",
  "rustls",
  "serde",
