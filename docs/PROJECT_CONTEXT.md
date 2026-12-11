@@ -260,10 +260,32 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   overwrite without --force, missing CA, mismatched CA key, node cert as CA, name validation, days/counts.
 - Mutation checks: no clientAuth EKU (2 tests fail); skipped CA key check (1 test fails).
 
+## Phase 30 (done): client sessions, exactly-once writes
+- storage::kv_store: new Command variants appended (APPEND-ONLY): RegisterSession (5), Session { client_id, seq,
+  first_unanswered, command: Box<Command> } (6). Session id = log index of the RegisterSession entry. KvStore now holds
+  sessions: BTreeMap<u64, ClientSession { floor, applied: BTreeSet<u64>, last_used }>. apply_entry(index, cmd) ->
+  ApplyOutcome { Applied(prev), Duplicate, SessionRegistered(id), SessionUnknown, SessionFull }; apply() kept for tests.
+- Dedup rule: seq < floor or seq in applied -> Duplicate. first_unanswered raises the floor and drops settled seqs, so
+  concurrent writes of one session may commit in any order. Limits are constants (nodes must agree): MAX_SESSIONS
+  50_000 (LRU by last_used log index, ties by id), MAX_UNACKNOWLEDGED_PER_SESSION 4096.
+- Snapshot format version 2 (state includes sessions); version 1 still decoded (SnapshotPayloadV1 -> KvStore::from_data).
+- node: ClientCommandResult gained SessionOpened(id), Duplicate, SessionUnknown, SessionFull. HTTP: POST /sessions
+  (write role), headers quorum-client-id / quorum-seq / quorum-first-unanswered (default 1, must be <= seq; half a tag
+  is 400). Duplicate -> 200 {applied:true, duplicate:true}; unknown session -> 410; full -> 429; outcome_unknown false.
+- client SDK: open_session(), session_id(). Session writes get seq numbers; an InFlight guard removes the number from
+  `unanswered` however the write ends (incl. a dropped future), and first_unanswered = min(unanswered) per send. Session
+  writes resend unknown outcomes regardless of retry_unknown_writes. 410 -> ClientError::SessionExpired, unless an
+  earlier copy may have applied -> OutcomeUnknown. Fix: running out of retries after a possibly applied copy now returns
+  OutcomeUnknown (before: NoLeaderReachable, which claims nothing was applied). 429 is a Rejected.
+- Tests: storage +13, node lib +4 (header parsing), client unit +5, behaviour +7, new session_test (7: retry after a
+  later write, new leader, snapshot + full restart, HTTP duplicate/410/400/follower, SDK across a leader isolation).
+- Mutation checks: no `applied.contains` check (storage + session_test fail); SDK not resending session writes
+  (behaviour tests fail).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
-29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries
+29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries (done)
 31 deterministic simulation + linearizability checker | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count)
 33 benchmarks: load generator, throughput / p99 / failover numbers
 

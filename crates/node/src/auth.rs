@@ -243,6 +243,8 @@ impl Auth {
             } else {
                 Role::Write
             }),
+            // Opening a client session is part of writing.
+            "/sessions" => Some(Role::Write),
             // `/admin/...`, and anything added later that nobody has classified.
             _ => Some(Role::Admin),
         }
@@ -394,6 +396,7 @@ mod tests {
         // Any other method on a key is treated as a change, not a read.
         assert_eq!(need("/kv/{key}", Method::POST), Some(Role::Write));
         assert_eq!(need("/kv/{key}", Method::PATCH), Some(Role::Write));
+        assert_eq!(need("/sessions", Method::POST), Some(Role::Write));
         assert_eq!(need("/admin/members", Method::POST), Some(Role::Admin));
         assert_eq!(
             need("/admin/members/{id}", Method::DELETE),

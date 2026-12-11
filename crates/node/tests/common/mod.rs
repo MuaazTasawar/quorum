@@ -586,6 +586,21 @@ impl TestCluster {
         receiver
     }
 
+    /// Submits any command to node `id` and waits for its result.
+    pub async fn submit_command(&self, id: NodeId, command: Command) -> ClientCommandResult {
+        let (respond_to, receiver) = oneshot::channel();
+        self.nodes[&id]
+            .handle
+            .command_tx
+            .send(ClientCommand {
+                command,
+                respond_to,
+            })
+            .await
+            .expect("command channel should be open");
+        receiver.await.expect("cluster should respond")
+    }
+
     /// Fires `count` writes at node `id` back to back and waits for all of them.
     /// They are all queued before the node gets a turn, which is exactly the load
     /// that group commit exists for.

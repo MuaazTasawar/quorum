@@ -63,6 +63,17 @@ pub enum AppError {
     /// The token is valid but its role is too low for this request. Nothing was accepted.
     #[error("this token may not do that; it needs the {needed} role")]
     Forbidden { needed: &'static str },
+    /// A session write names a client session the cluster does not have: it was never
+    /// opened, or it was evicted to make room. Nothing was applied by this request.
+    #[error("the client session is unknown (never opened, or evicted); open a new session")]
+    SessionUnknown,
+    /// The session holds as many writes the client has not acknowledged as it may. Nothing
+    /// was applied.
+    #[error(
+        "the client session holds too many unacknowledged writes; \
+         send Quorum-First-Unanswered so settled ones can be forgotten"
+    )]
+    SessionFull,
 }
 
 fn timeout_message(may_have_applied: bool) -> &'static str {
@@ -95,6 +106,8 @@ impl AppError {
             AppError::Timeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::Forbidden { .. } => StatusCode::FORBIDDEN,
+            AppError::SessionUnknown => StatusCode::GONE,
+            AppError::SessionFull => StatusCode::TOO_MANY_REQUESTS,
             AppError::MembershipRejected(reason) => match reason {
                 // Not a conflict, just early: the new leader is still settling in.
                 AdminRejection::NotReady => StatusCode::SERVICE_UNAVAILABLE,
@@ -122,6 +135,8 @@ impl AppError {
             | AppError::Overloaded
             | AppError::Unauthorized
             | AppError::Forbidden { .. }
+            | AppError::SessionUnknown
+            | AppError::SessionFull
             | AppError::MembershipRejected(_) => false,
         }
     }

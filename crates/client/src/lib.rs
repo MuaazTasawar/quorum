@@ -12,6 +12,11 @@
 //!   cluster did not say whether it took effect. It may have. The client does NOT
 //!   resend it by default (see [`ClientConfig::retry_unknown_writes`]); the caller
 //!   decides, because only the caller knows whether doing it twice is harmless.
+//!
+//! With a client session ([`QuorumClient::open_session`]) that last case mostly goes away:
+//! every `put` and `delete` carries a number the cluster remembers, so the client can resend a
+//! write whose outcome is unknown and the cluster applies it at most once. `OutcomeUnknown`
+//! is then only reported when every retry has run out.
 
 pub mod leader_tracking;
 
@@ -20,10 +25,14 @@ use raft_core::NodeId;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::Url;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RAW: &str = "application/octet-stream";
+const CLIENT_ID_HEADER: &str = "quorum-client-id";
+const SEQ_HEADER: &str = "quorum-seq";
+const FIRST_UNANSWERED_HEADER: &str = "quorum-first-unanswered";
 
 /// How the client behaves when things go wrong.
 #[derive(Debug, Clone)]
@@ -42,6 +51,9 @@ pub struct ClientConfig {
     /// but never waited for longer than this.
     pub max_backoff: Duration,
     /// Whether to resend a write (or membership change) whose outcome is unknown.
+    ///
+    /// Writes made in a client session ([`QuorumClient::open_session`]) are always resent,
+    /// whatever this says: the cluster recognises the copy and applies it once.
     ///
     /// Off by default, and for a reason. The cluster does not recognise a repeated
     /// request: if the first copy did take effect and something else wrote the key since,
@@ -97,6 +109,11 @@ pub enum ClientError {
     /// The CA certificate given to [`QuorumClient::with_tls`] is not a usable PEM certificate.
     #[error("the CA certificate is not a valid PEM certificate")]
     InvalidCertificate,
+    /// The cluster no longer knows this client's session (it was evicted to make room for
+    /// newer ones). Nothing was applied by this request. Open a new session with
+    /// [`QuorumClient::open_session`].
+    #[error("the cluster no longer knows this client session; open a new one")]
+    SessionExpired,
 }
 
 /// What an operation asks of the cluster.
@@ -107,6 +124,7 @@ enum Op {
     Delete(String),
     AddMember { id: NodeId, addr: String },
     RemoveMember(NodeId),
+    OpenSession,
 }
 
 impl Op {
@@ -116,11 +134,48 @@ impl Op {
     }
 }
 
+/// Which session write a request is: the session's id and the write's number in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Numbered {
+    client_id: u64,
+    seq: u64,
+}
+
+/// The client's side of a session: the next number to give out and the writes that have
+/// not had their answer yet. The lowest of those is sent with every write, so the cluster
+/// can forget everything below it.
+#[derive(Debug)]
+struct Session {
+    client_id: u64,
+    next_seq: u64,
+    unanswered: BTreeSet<u64>,
+}
+
+/// Holds a session write's number while it is in flight, and gives it up however the write
+/// ends: answered, failed, or the caller dropped the future. Once given up, a stale copy of
+/// the write that is still on its way can no longer be applied.
+struct InFlight {
+    session: Arc<Mutex<Option<Session>>>,
+    numbered: Numbered,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = guard.as_mut() {
+            if session.client_id == self.numbered.client_id {
+                session.unanswered.remove(&self.numbered.seq);
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Output {
     Value(Option<Vec<u8>>),
     Applied,
     Members(Vec<NodeId>),
+    Session(u64),
 }
 
 /// An HTTP answer, before it is interpreted.
@@ -168,6 +223,8 @@ struct WriteBody {
     leader_hint: Option<u32>,
     #[serde(default)]
     members: Vec<NodeId>,
+    #[serde(default)]
+    client_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -193,10 +250,18 @@ fn classify(op: &Op, raw: &Raw) -> Verdict {
         200 => match op {
             Op::Get(_) => Verdict::Done(Output::Value(Some(raw.body.clone()))),
             _ => match serde_json::from_slice::<WriteBody>(&raw.body) {
-                Ok(body) if body.is_leader => Verdict::Done(match op {
-                    Op::AddMember { .. } | Op::RemoveMember(_) => Output::Members(body.members),
-                    _ => Output::Applied,
-                }),
+                Ok(body) if body.is_leader => match op {
+                    Op::AddMember { .. } | Op::RemoveMember(_) => {
+                        Verdict::Done(Output::Members(body.members))
+                    }
+                    Op::OpenSession => match body.client_id {
+                        Some(id) => Verdict::Done(Output::Session(id)),
+                        None => Verdict::Skip {
+                            detail: "a session was opened but its id is missing".into(),
+                        },
+                    },
+                    _ => Verdict::Done(Output::Applied),
+                },
                 Ok(body) => Verdict::NotLeader {
                     hint: body.leader_hint,
                 },
@@ -227,9 +292,11 @@ fn classify(op: &Op, raw: &Raw) -> Verdict {
                 message: format!("HTTP {}", raw.status),
             },
         },
+        // The session is gone; every node shares that state, so no other node can help.
+        410 => Verdict::Fatal(ClientError::SessionExpired),
         // 401 and 403: no node will accept this token for this request. Trying the next node
         // or the same one later cannot help, so it is not retried.
-        400 | 401 | 403 | 404 | 405 | 409 | 413 | 415 | 422 => {
+        400 | 401 | 403 | 404 | 405 | 409 | 413 | 415 | 422 | 429 => {
             Verdict::Fatal(ClientError::Rejected {
                 status: raw.status,
                 message: status_text(raw),
@@ -287,6 +354,8 @@ pub struct QuorumClient {
     token: Option<Secret>,
     /// `http`, or `https` after [`QuorumClient::with_tls`].
     scheme: &'static str,
+    /// The client session, once [`QuorumClient::open_session`] has opened one.
+    session: Arc<Mutex<Option<Session>>>,
 }
 
 /// The certificates in a PEM bundle, read and checked here before the platform's TLS library sees
@@ -376,6 +445,7 @@ impl QuorumClient {
             config,
             token: None,
             scheme: "http",
+            session: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -441,7 +511,7 @@ impl QuorumClient {
     /// does not exist.
     pub async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, ClientError> {
         check_key(key)?;
-        match self.execute(Op::Get(key.to_string())).await? {
+        match self.execute(Op::Get(key.to_string()), None).await? {
             Output::Value(value) => Ok(value),
             _ => unreachable!("a read answers with a value"),
         }
@@ -454,14 +524,84 @@ impl QuorumClient {
     /// Writes any bytes. Returns once the write is committed on a majority.
     pub async fn put_bytes(&self, key: &str, value: impl AsRef<[u8]>) -> Result<(), ClientError> {
         check_key(key)?;
-        self.execute(Op::Put(key.to_string(), value.as_ref().to_vec()))
+        self.write(Op::Put(key.to_string(), value.as_ref().to_vec()))
             .await
-            .map(|_| ())
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), ClientError> {
         check_key(key)?;
-        self.execute(Op::Delete(key.to_string())).await.map(|_| ())
+        self.write(Op::Delete(key.to_string())).await
+    }
+
+    /// Opens a client session and returns its id. From then on every `put` and `delete` is
+    /// numbered, so a write whose outcome is unknown (a lost answer, a leader that crashed
+    /// mid-write) is resent and the cluster applies it once, never twice: a retry can no
+    /// longer put an old value back on top of a newer one.
+    ///
+    /// One session is enough for a client, however many writes it has in flight. Calling
+    /// this again replaces the session. The cluster keeps a bounded number of sessions and
+    /// evicts the one used least recently; a write in an evicted session fails with
+    /// [`ClientError::SessionExpired`], after which open a new one.
+    pub async fn open_session(&self) -> Result<u64, ClientError> {
+        match self.execute(Op::OpenSession, None).await? {
+            Output::Session(id) => {
+                *self.lock_session() = Some(Session {
+                    client_id: id,
+                    next_seq: 1,
+                    unanswered: BTreeSet::new(),
+                });
+                Ok(id)
+            }
+            _ => unreachable!("opening a session answers with its id"),
+        }
+    }
+
+    /// The id of the open session, if there is one.
+    pub fn session_id(&self) -> Option<u64> {
+        self.lock_session().as_ref().map(|s| s.client_id)
+    }
+
+    fn lock_session(&self) -> std::sync::MutexGuard<'_, Option<Session>> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs a key-value write, numbered in the session if one is open.
+    async fn write(&self, op: Op) -> Result<(), ClientError> {
+        let in_flight = {
+            let mut guard = self.lock_session();
+            guard.as_mut().map(|session| {
+                let numbered = Numbered {
+                    client_id: session.client_id,
+                    seq: session.next_seq,
+                };
+                session.next_seq += 1;
+                session.unanswered.insert(numbered.seq);
+                InFlight {
+                    session: self.session.clone(),
+                    numbered,
+                }
+            })
+        };
+        let result = self
+            .execute(op, in_flight.as_ref().map(|f| f.numbered))
+            .await
+            .map(|_| ());
+        drop(in_flight);
+        result
+    }
+
+    /// The lowest write number in the session still waiting for its answer, for a write
+    /// that is itself still waiting (so the answer is never above its own number).
+    fn first_unanswered(&self, numbered: Numbered) -> u64 {
+        match self.lock_session().as_ref() {
+            Some(session) if session.client_id == numbered.client_id => session
+                .unanswered
+                .first()
+                .copied()
+                .unwrap_or(numbered.seq)
+                .min(numbered.seq),
+            _ => numbered.seq,
+        }
     }
 
     /// Adds a node to the cluster and returns the members once it has taken effect.
@@ -469,10 +609,13 @@ impl QuorumClient {
     /// while: the node is brought up to date first.
     pub async fn add_member(&self, id: NodeId, addr: &str) -> Result<Vec<NodeId>, ClientError> {
         match self
-            .execute(Op::AddMember {
-                id,
-                addr: addr.to_string(),
-            })
+            .execute(
+                Op::AddMember {
+                    id,
+                    addr: addr.to_string(),
+                },
+                None,
+            )
             .await?
         {
             Output::Members(members) => Ok(members),
@@ -482,7 +625,7 @@ impl QuorumClient {
 
     /// Removes a node from the cluster and returns the members once it has taken effect.
     pub async fn remove_member(&self, id: NodeId) -> Result<Vec<NodeId>, ClientError> {
-        match self.execute(Op::RemoveMember(id)).await? {
+        match self.execute(Op::RemoveMember(id), None).await? {
             Output::Members(members) => Ok(members),
             _ => unreachable!("a membership change answers with the members"),
         }
@@ -519,16 +662,25 @@ impl QuorumClient {
 
     /// Runs one operation against the cluster, following redirects and retrying what is
     /// safe to retry, until it is done or it is clear that it cannot be.
-    async fn execute(&self, op: Op) -> Result<Output, ClientError> {
+    ///
+    /// `numbered` is set for a write made in a client session.
+    async fn execute(&self, op: Op, numbered: Option<Numbered>) -> Result<Output, ClientError> {
         let mut last_detail = String::from("no node was tried");
         let mut last_busy: Option<String> = None;
+        // A numbered write is applied at most once however often it is sent. Opening a
+        // session twice only leaves an unused session behind, which the cluster evicts.
+        let resend_unknown =
+            self.config.retry_unknown_writes || numbered.is_some() || matches!(op, Op::OpenSession);
+        // Set once some copy of the request may have taken effect: from then on, running
+        // out of retries means "unknown", never "nothing was applied".
+        let mut maybe_applied: Option<String> = None;
 
         for attempt in 0..self.config.max_attempts.max(1) {
             let mut wait_hint: Option<Duration> = None;
             last_busy = None;
 
             for (node_id, addr) in self.candidate_order() {
-                let raw = match self.send(&op, &addr).await {
+                let raw = match self.send(&op, &addr, numbered).await {
                     Ok(raw) => raw,
                     Err(e) if e.connect_failed || !op.changes_state() => {
                         // The request never reached the node, or it only reads: the next
@@ -540,8 +692,9 @@ impl QuorumClient {
                         // Sent, but no answer: a write may have taken effect.
                         let message =
                             format!("node {node_id} did not answer in time: {}", e.message);
-                        if self.config.retry_unknown_writes {
-                            last_detail = message;
+                        if resend_unknown {
+                            last_detail = message.clone();
+                            maybe_applied = Some(message);
                             continue;
                         }
                         return Err(ClientError::OutcomeUnknown { message });
@@ -564,11 +717,22 @@ impl QuorumClient {
                         last_busy = Some(message);
                     }
                     Verdict::Unknown { message } => {
-                        if self.config.retry_unknown_writes {
-                            last_detail = message;
+                        if resend_unknown {
+                            last_detail = message.clone();
+                            maybe_applied = Some(message);
                             continue;
                         }
                         return Err(ClientError::OutcomeUnknown { message });
+                    }
+                    Verdict::Fatal(ClientError::SessionExpired) if maybe_applied.is_some() => {
+                        // An earlier copy may have been applied, and the session that would
+                        // have recognised it is gone.
+                        return Err(ClientError::OutcomeUnknown {
+                            message: format!(
+                                "{}; the session expired before a retry could settle it",
+                                maybe_applied.unwrap_or_default()
+                            ),
+                        });
                     }
                     Verdict::Fatal(error) => return Err(error),
                     Verdict::Skip { detail } => last_detail = format!("node {node_id}: {detail}"),
@@ -580,6 +744,11 @@ impl QuorumClient {
             }
         }
 
+        if let Some(message) = maybe_applied {
+            return Err(ClientError::OutcomeUnknown {
+                message: format!("{message}; no retry got an answer"),
+            });
+        }
         match last_busy {
             Some(message) => Err(ClientError::Unavailable { message }),
             None => Err(ClientError::NoLeaderReachable {
@@ -588,7 +757,12 @@ impl QuorumClient {
         }
     }
 
-    async fn send(&self, op: &Op, addr: &str) -> Result<Raw, SendError> {
+    async fn send(
+        &self,
+        op: &Op,
+        addr: &str,
+        numbered: Option<Numbered>,
+    ) -> Result<Raw, SendError> {
         let fail = |message: String| SendError {
             connect_failed: false,
             message,
@@ -611,6 +785,9 @@ impl QuorumClient {
                 Op::RemoveMember(id) => {
                     segments.extend(["admin", "members", &id.to_string()]);
                 }
+                Op::OpenSession => {
+                    segments.extend(["sessions"]);
+                }
             }
         }
 
@@ -631,6 +808,14 @@ impl QuorumClient {
                 .post(url)
                 .json(&serde_json::json!({ "id": id, "addr": addr })),
             Op::RemoveMember(_) => self.http.delete(url),
+            Op::OpenSession => self.http.post(url),
+        };
+        let request = match numbered {
+            None => request,
+            Some(numbered) => request
+                .header(CLIENT_ID_HEADER, numbered.client_id)
+                .header(SEQ_HEADER, numbered.seq)
+                .header(FIRST_UNANSWERED_HEADER, self.first_unanswered(numbered)),
         };
 
         let response = self
@@ -1104,5 +1289,94 @@ mod tests {
             Err(ClientError::InvalidKey(_))
         ));
         assert!(check_key("fine key/with?odd#chars%").is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_answer_is_a_done_write() {
+        let body = r#"{"is_leader":true,"applied":true,"leader_hint":null,"duplicate":true}"#;
+        assert!(matches!(
+            classify(&put(), &raw(200, body)),
+            Verdict::Done(Output::Applied)
+        ));
+    }
+
+    #[test]
+    fn opening_a_session_answers_with_its_id() {
+        let body = r#"{"is_leader":true,"applied":true,"leader_hint":null,"client_id":42}"#;
+        assert!(matches!(
+            classify(&Op::OpenSession, &raw(200, body)),
+            Verdict::Done(Output::Session(42))
+        ));
+        assert!(matches!(
+            classify(&Op::OpenSession, &raw(200, APPLIED_BODY)),
+            Verdict::Skip { .. }
+        ));
+    }
+
+    const APPLIED_BODY: &str = r#"{"is_leader":true,"applied":true,"leader_hint":null}"#;
+
+    #[test]
+    fn an_expired_session_and_a_full_one_are_not_retried() {
+        assert!(matches!(
+            classify(
+                &put(),
+                &raw(410, r#"{"error":"gone","outcome_unknown":false}"#)
+            ),
+            Verdict::Fatal(ClientError::SessionExpired)
+        ));
+        assert!(matches!(
+            classify(
+                &put(),
+                &raw(429, r#"{"error":"full","outcome_unknown":false}"#)
+            ),
+            Verdict::Fatal(ClientError::Rejected { status: 429, .. })
+        ));
+    }
+
+    fn session(client_id: u64, unanswered: &[u64]) -> QuorumClient {
+        let client = QuorumClient::new(HashMap::new());
+        *client.lock_session() = Some(Session {
+            client_id,
+            next_seq: 100,
+            unanswered: unanswered.iter().copied().collect(),
+        });
+        client
+    }
+
+    #[test]
+    fn first_unanswered_is_the_lowest_write_still_waiting() {
+        let client = session(7, &[3, 5, 9]);
+        let first = |seq| client.first_unanswered(Numbered { client_id: 7, seq });
+        assert_eq!(first(9), 3);
+        // Never above the write's own number.
+        assert_eq!(first(2), 2);
+        // A write from a session that has since been replaced vouches only for itself.
+        assert_eq!(
+            client.first_unanswered(Numbered {
+                client_id: 1,
+                seq: 4
+            }),
+            4
+        );
+    }
+
+    #[test]
+    fn a_write_gives_up_its_number_however_it_ends() {
+        let client = session(7, &[]);
+        let numbered = Numbered {
+            client_id: 7,
+            seq: 1,
+        };
+        client.lock_session().as_mut().unwrap().unanswered.insert(1);
+        drop(InFlight {
+            session: client.session.clone(),
+            numbered,
+        });
+        assert!(client
+            .lock_session()
+            .as_ref()
+            .unwrap()
+            .unanswered
+            .is_empty());
     }
 }

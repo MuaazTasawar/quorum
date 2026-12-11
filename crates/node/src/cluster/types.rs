@@ -14,6 +14,16 @@ pub struct ClientCommand {
 #[derive(Debug, Clone)]
 pub enum ClientCommandResult {
     Applied(Option<Vec<u8>>),
+    /// A client session was opened; this is its id.
+    SessionOpened(u64),
+    /// A retried copy of a session write that was already applied. Nothing changed this
+    /// time; the write is in effect.
+    Duplicate,
+    /// The write names a client session this cluster does not have (never opened, or
+    /// evicted). Nothing changed.
+    SessionUnknown,
+    /// The session holds as many unacknowledged writes as it may. Nothing changed.
+    SessionFull,
     NotLeader {
         leader_hint: Option<NodeId>,
     },

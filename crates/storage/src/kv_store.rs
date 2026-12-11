@@ -1,6 +1,15 @@
 use raft_core::{ConfigChange, NodeId};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// The most client sessions the state machine keeps. Registering one more evicts the session
+/// used least recently (by log index), so every node evicts the same one. A constant, not a
+/// setting: nodes with different limits would evict differently and their state would diverge.
+pub const MAX_SESSIONS: usize = 50_000;
+
+/// The most requests one session may have applied but not yet acknowledged (via
+/// `first_unanswered`). Bounds the memory one client can make every node hold.
+pub const MAX_UNACKNOWLEDGED_PER_SESSION: usize = 4096;
 
 /// The actual command a client issues, encoded into `LogEntry.command` bytes
 /// at the raft-core layer. raft-core never inspects these - it only ever sees
@@ -34,6 +43,47 @@ pub enum Command {
     RemoveNode {
         id: NodeId,
     },
+    /// Opens a client session (Raft dissertation §6.3). The session's id is the log index
+    /// of this entry, so it is unique and every node agrees on it.
+    RegisterSession,
+    /// A write made within a client session, so that a retried copy of it is applied at
+    /// most once. `seq` numbers the client's requests (from 1); `first_unanswered` is the
+    /// lowest `seq` the client has not yet had an answer for, so every request below it is
+    /// settled and will never be sent again. `command` is a `Put` or a `Delete`.
+    Session {
+        client_id: u64,
+        seq: u64,
+        first_unanswered: u64,
+        command: Box<Command>,
+    },
+}
+
+/// What applying one log entry did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// Applied; for a `Put` or `Delete`, the value the key held before.
+    Applied(Option<Vec<u8>>),
+    /// A session request that was already applied (a retried copy): nothing changed.
+    Duplicate,
+    /// A session was opened with this id.
+    SessionRegistered(u64),
+    /// The request names a session the state machine does not have: never opened, or
+    /// evicted. Nothing changed; the client must open a new session.
+    SessionUnknown,
+    /// The session already holds as many unacknowledged requests as it may. Nothing changed.
+    SessionFull,
+}
+
+/// One client's session: which of its requests have been applied.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientSession {
+    /// Every request with a lower `seq` is settled: the client has its answer and will
+    /// never send it again.
+    pub floor: u64,
+    /// The requests at or above `floor` that have been applied.
+    pub applied: BTreeSet<u64>,
+    /// The log index that last used this session; the least recently used is evicted.
+    pub last_used: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +103,11 @@ impl Command {
                 addr: addr.clone(),
             }),
             Command::RemoveNode { id } => Some(ConfigChange::Remove { id: *id }),
-            Command::Put { .. } | Command::Delete { .. } | Command::NoOp => None,
+            Command::Put { .. }
+            | Command::Delete { .. }
+            | Command::NoOp
+            | Command::RegisterSession
+            | Command::Session { .. } => None,
         }
     }
 
@@ -69,15 +123,27 @@ impl Command {
 /// The state machine itself. Every node applies the *same* committed commands
 /// in the *same* order, which is what gives the cluster a single consistent
 /// view of the data despite running on N independent processes.
+///
+/// The client sessions are part of the state machine too: which retried requests to ignore
+/// must be decided identically on every node, survive a change of leader, and travel in
+/// snapshots.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct KvStore {
     data: HashMap<String, Vec<u8>>,
+    sessions: BTreeMap<u64, ClientSession>,
 }
 
 impl KvStore {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A store holding `data` and no sessions: what a snapshot from before sessions existed
+    /// decodes to.
+    pub(crate) fn from_data(data: HashMap<String, Vec<u8>>) -> Self {
         Self {
-            data: HashMap::new(),
+            data,
+            sessions: BTreeMap::new(),
         }
     }
 
@@ -86,13 +152,106 @@ impl KvStore {
     /// majority) - applying an uncommitted command would let a node expose
     /// data that could still be rolled back if that leader fails before
     /// committing.
+    ///
+    /// Returns the key's previous value for a `Put` or `Delete`. Session commands need
+    /// the entry's log index: use [`apply_entry`](Self::apply_entry) for those.
     pub fn apply(&mut self, command: &Command) -> Option<Vec<u8>> {
-        match command {
-            Command::Put { key, value } => self.data.insert(key.clone(), value.clone()),
-            Command::Delete { key } => self.data.remove(key),
-            // Membership is not key-value state; the node reads it from the log.
-            Command::NoOp | Command::AddNode { .. } | Command::RemoveNode { .. } => None,
+        match self.apply_entry(0, command) {
+            ApplyOutcome::Applied(previous) => previous,
+            _ => None,
         }
+    }
+
+    /// Applies the committed command at log index `index` and says what that did.
+    pub fn apply_entry(&mut self, index: u64, command: &Command) -> ApplyOutcome {
+        match command {
+            Command::Put { key, value } => {
+                ApplyOutcome::Applied(self.data.insert(key.clone(), value.clone()))
+            }
+            Command::Delete { key } => ApplyOutcome::Applied(self.data.remove(key)),
+            // Membership is not key-value state; the node reads it from the log.
+            Command::NoOp | Command::AddNode { .. } | Command::RemoveNode { .. } => {
+                ApplyOutcome::Applied(None)
+            }
+            Command::RegisterSession => self.register_session(index),
+            Command::Session {
+                client_id,
+                seq,
+                first_unanswered,
+                command,
+            } => self.apply_in_session(index, *client_id, *seq, *first_unanswered, command),
+        }
+    }
+
+    fn register_session(&mut self, index: u64) -> ApplyOutcome {
+        if self.sessions.len() >= MAX_SESSIONS {
+            // Least recently used first; ties (impossible in practice) by the lower id.
+            // Deterministic, so every node evicts the same session.
+            if let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(id, s)| (s.last_used, **id))
+                .map(|(id, _)| *id)
+            {
+                self.sessions.remove(&oldest);
+            }
+        }
+        self.sessions.insert(
+            index,
+            ClientSession {
+                floor: 1,
+                applied: BTreeSet::new(),
+                last_used: index,
+            },
+        );
+        ApplyOutcome::SessionRegistered(index)
+    }
+
+    fn apply_in_session(
+        &mut self,
+        index: u64,
+        client_id: u64,
+        seq: u64,
+        first_unanswered: u64,
+        command: &Command,
+    ) -> ApplyOutcome {
+        let Some(session) = self.sessions.get_mut(&client_id) else {
+            return ApplyOutcome::SessionUnknown;
+        };
+        session.last_used = index;
+        // Everything below `first_unanswered` is settled for good: forget it.
+        if first_unanswered > session.floor {
+            session.floor = first_unanswered;
+            session.applied = session.applied.split_off(&first_unanswered);
+        }
+        // Below the floor: the client already has its answer, so this can only be a stale
+        // copy of a request that was handled. Above it: applied once already, or not yet.
+        if seq < session.floor || session.applied.contains(&seq) {
+            return ApplyOutcome::Duplicate;
+        }
+        if session.applied.len() >= MAX_UNACKNOWLEDGED_PER_SESSION {
+            return ApplyOutcome::SessionFull;
+        }
+        session.applied.insert(seq);
+        match command {
+            Command::Put { key, value } => {
+                ApplyOutcome::Applied(self.data.insert(key.clone(), value.clone()))
+            }
+            Command::Delete { key } => ApplyOutcome::Applied(self.data.remove(key)),
+            // Only key-value writes travel in a session; anything else is refused before
+            // it is logged, and changes nothing if it ever got here.
+            _ => ApplyOutcome::Applied(None),
+        }
+    }
+
+    /// How many client sessions are open.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// The session with this id, if it is open.
+    pub fn session(&self, client_id: u64) -> Option<&ClientSession> {
+        self.sessions.get(&client_id)
     }
 
     pub fn get(&self, key: &str) -> Option<&Vec<u8>> {
@@ -187,6 +346,170 @@ mod tests {
         assert_eq!(store.len(), 1);
     }
 
+    fn put(key: &str, value: &str) -> Command {
+        Command::Put {
+            key: key.into(),
+            value: value.as_bytes().to_vec(),
+        }
+    }
+
+    fn in_session(client_id: u64, seq: u64, first_unanswered: u64, command: Command) -> Command {
+        Command::Session {
+            client_id,
+            seq,
+            first_unanswered,
+            command: Box::new(command),
+        }
+    }
+
+    #[test]
+    fn a_session_is_named_after_the_index_that_registered_it() {
+        let mut store = KvStore::new();
+        assert_eq!(
+            store.apply_entry(7, &Command::RegisterSession),
+            ApplyOutcome::SessionRegistered(7)
+        );
+        assert_eq!(store.session_count(), 1);
+        assert!(store.session(7).is_some());
+    }
+
+    #[test]
+    fn a_retried_request_is_applied_once() {
+        let mut store = KvStore::new();
+        store.apply_entry(1, &Command::RegisterSession);
+        let first = in_session(1, 1, 1, put("k", "a"));
+        assert_eq!(store.apply_entry(2, &first), ApplyOutcome::Applied(None));
+        // Someone else writes the key, then the retried copy of the first write commits.
+        store.apply_entry(3, &put("k", "b"));
+        assert_eq!(store.apply_entry(4, &first), ApplyOutcome::Duplicate);
+        assert_eq!(
+            store.get("k"),
+            Some(&b"b".to_vec()),
+            "the retry must not undo b"
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_of_one_session_may_commit_in_any_order() {
+        let mut store = KvStore::new();
+        store.apply_entry(1, &Command::RegisterSession);
+        // Requests 2 and 1 were in flight together; 2 commits first.
+        assert_eq!(
+            store.apply_entry(2, &in_session(1, 2, 1, put("b", "2"))),
+            ApplyOutcome::Applied(None)
+        );
+        assert_eq!(
+            store.apply_entry(3, &in_session(1, 1, 1, put("a", "1"))),
+            ApplyOutcome::Applied(None),
+            "a lower seq arriving later is not a duplicate"
+        );
+        assert_eq!(
+            store.apply_entry(4, &in_session(1, 2, 1, put("b", "x"))),
+            ApplyOutcome::Duplicate
+        );
+        assert_eq!(store.get("b"), Some(&b"2".to_vec()));
+    }
+
+    #[test]
+    fn acknowledged_requests_are_forgotten_and_stale_copies_ignored() {
+        let mut store = KvStore::new();
+        store.apply_entry(1, &Command::RegisterSession);
+        for seq in 1..=3 {
+            store.apply_entry(1 + seq, &in_session(1, seq, seq, put("k", "v")));
+        }
+        // The client has answers for 1..=3: request 4 says so.
+        store.apply_entry(5, &in_session(1, 4, 4, put("k", "4")));
+        let session = store.session(1).unwrap();
+        assert_eq!(session.floor, 4);
+        assert_eq!(session.applied, BTreeSet::from([4]));
+        // A stale copy of request 2 turning up now changes nothing.
+        assert_eq!(
+            store.apply_entry(6, &in_session(1, 2, 2, put("k", "stale"))),
+            ApplyOutcome::Duplicate
+        );
+        assert_eq!(store.get("k"), Some(&b"4".to_vec()));
+        // The floor never moves back.
+        store.apply_entry(7, &in_session(1, 5, 2, put("k", "5")));
+        assert_eq!(store.session(1).unwrap().floor, 4);
+    }
+
+    #[test]
+    fn a_request_in_an_unknown_session_changes_nothing() {
+        let mut store = KvStore::new();
+        assert_eq!(
+            store.apply_entry(1, &in_session(99, 1, 1, put("k", "v"))),
+            ApplyOutcome::SessionUnknown
+        );
+        assert!(store.get("k").is_none());
+    }
+
+    #[test]
+    fn sessions_of_different_clients_are_separate() {
+        let mut store = KvStore::new();
+        store.apply_entry(1, &Command::RegisterSession);
+        store.apply_entry(2, &Command::RegisterSession);
+        store.apply_entry(3, &in_session(1, 1, 1, put("a", "1")));
+        assert_eq!(
+            store.apply_entry(4, &in_session(2, 1, 1, put("b", "1"))),
+            ApplyOutcome::Applied(None),
+            "the same seq in another session is a different request"
+        );
+    }
+
+    #[test]
+    fn a_session_holds_a_bounded_number_of_unacknowledged_requests() {
+        let mut store = KvStore::new();
+        store.apply_entry(1, &Command::RegisterSession);
+        let max = MAX_UNACKNOWLEDGED_PER_SESSION as u64;
+        for seq in 1..=max {
+            assert!(matches!(
+                store.apply_entry(1 + seq, &in_session(1, seq, 1, put("k", "v"))),
+                ApplyOutcome::Applied(_)
+            ));
+        }
+        assert_eq!(
+            store.apply_entry(max + 2, &in_session(1, max + 1, 1, put("k", "over"))),
+            ApplyOutcome::SessionFull
+        );
+        assert_eq!(store.get("k"), Some(&b"v".to_vec()));
+        // Acknowledging frees room.
+        assert!(matches!(
+            store.apply_entry(max + 3, &in_session(1, max + 1, max + 1, put("k", "ok"))),
+            ApplyOutcome::Applied(_)
+        ));
+    }
+
+    #[test]
+    fn the_least_recently_used_session_is_evicted_when_full() {
+        let mut store = KvStore::new();
+        for index in 1..=MAX_SESSIONS as u64 {
+            store.apply_entry(index, &Command::RegisterSession);
+        }
+        let next = MAX_SESSIONS as u64 + 1;
+        // Session 1 is used, so session 2 is now the least recently used.
+        store.apply_entry(next, &in_session(1, 1, 1, put("k", "v")));
+        store.apply_entry(next + 1, &Command::RegisterSession);
+        assert_eq!(store.session_count(), MAX_SESSIONS);
+        assert!(store.session(1).is_some());
+        assert!(store.session(2).is_none(), "the least recently used goes");
+        assert!(store.session(next + 1).is_some());
+        assert_eq!(
+            store.apply_entry(next + 2, &in_session(2, 1, 1, put("k", "x"))),
+            ApplyOutcome::SessionUnknown
+        );
+    }
+
+    #[test]
+    fn session_commands_round_trip_and_are_not_config_changes() {
+        let command = in_session(5, 2, 1, Command::Delete { key: "k".into() });
+        assert_eq!(
+            Command::decode(&command.encode().unwrap()).unwrap(),
+            command
+        );
+        assert!(command.config_change().is_none());
+        assert!(Command::RegisterSession.config_change().is_none());
+    }
+
     /// Existing logs on disk must still decode: the original variants keep their
     /// positions in the encoding. (bincode writes the variant index first.)
     #[test]
@@ -217,6 +540,11 @@ mod tests {
         assert_eq!(
             Command::RemoveNode { id: 0 }.encode().unwrap()[..4],
             [4, 0, 0, 0]
+        );
+        assert_eq!(Command::RegisterSession.encode().unwrap(), vec![5, 0, 0, 0]);
+        assert_eq!(
+            in_session(0, 0, 0, Command::NoOp).encode().unwrap()[..4],
+            [6, 0, 0, 0]
         );
     }
 }

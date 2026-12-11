@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-575_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-609_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -68,7 +68,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **575 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **609 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -100,7 +100,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Docker Compose 5-node cluster | ✅ | Named volumes, data survives a container restart; peer mTLS overlay |
 | Certificate generator (`certgen`) | ✅ | Cluster CA + node certificates for HTTPS and peer mTLS in one command |
 | Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA; off unless configured |
-| Exactly-once writes (client sessions) | ❌ | Planned; the SDK does not retry unknown writes by default because of this |
+| Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely |
 | Deterministic simulation / linearizability checker | ❌ | Planned |
 | Cross-platform chaos CLI | 🟡 | Windows and a fixed 3-node layout today |
 
@@ -569,10 +569,11 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 ### Snapshot file format
 
 ```text
- "QSNP" magic │ format version (1) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
+ "QSNP" magic │ format version (2) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
                                                                          last_included_term, membership }, state }
 ```
 
+`state` is the key-value data and, since version 2, the client session table. Version 1 files still load (as no sessions).
 An unknown version, bad magic, truncation or a checksum mismatch is an error, never "no snapshot". The snapshot is saved durably **first**, and only then is the WAL trimmed; an interrupted compaction is finished on the next start.
 
 ---
@@ -605,6 +606,7 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
 | `GET` | `/kv/{key}` | read | Read a value (linearizable by default) |
 | `PUT` | `/kv/{key}` | write | Write a value. Replicated, committed, then applied before the response |
 | `DELETE` | `/kv/{key}` | write | Delete. Same commit path as `PUT` |
+| `POST` | `/sessions` | write | Open a client session for exactly-once writes: `{"client_id": 42, ...}` |
 | `POST` | `/admin/members` | admin | Add a node: `{"id": 4, "addr": "host:7000"}` |
 | `DELETE` | `/admin/members/{id}` | admin | Remove a node |
 | `GET` | `/health` | open** | This node's state as JSON |
@@ -622,6 +624,22 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
   - `PUT` with `Content-Type: application/json`: `{"value": "text"}` or `{"value_b64": "..."}` (exactly one).
   - `GET` returns JSON `{is_leader, found, value, value_b64, leader_hint}`; `value` is `null` when the bytes are not UTF-8, `value_b64` is always exact. Send `Accept: application/octet-stream` to get the raw bytes.
 
+### Client sessions (exactly-once writes)
+
+A write whose answer is lost (a timeout, a leader that crashed) may or may not have been applied. Sending it again
+blindly can put an old value back on top of a newer one. Client sessions (Raft dissertation §6.3) make the retry safe:
+
+1. `POST /sessions` opens a session; its `client_id` is the log index of the entry that opened it, so every node agrees on it.
+2. Each `PUT` / `DELETE` carries three headers: `Quorum-Client-Id`, `Quorum-Seq` (1, 2, 3, ... per write; a retry
+   sends the **same** number), and `Quorum-First-Unanswered` (the lowest number the client still has no answer for,
+   so the cluster can forget everything below it).
+3. A copy of a write that was already applied answers `200` with `"applied": true, "duplicate": true` and changes nothing.
+
+The session table is part of the replicated state machine: it is decided identically on every node, survives a change of
+leader, and travels in snapshots (snapshot format version 2; version 1 files still load). Writes from one session may be
+in flight together and commit in any order. The cluster keeps at most 50,000 sessions (the least recently used is
+evicted; a write in an evicted session is `410`) and at most 4,096 unacknowledged writes per session (`429`).
+
 ### Response shapes
 
 ```json
@@ -631,6 +649,9 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
 { "is_leader": false, "found": false, "value": null, "value_b64": null, "leader_hint": 5 }
 // PUT / DELETE
 { "is_leader": true,  "applied": true,  "leader_hint": null }
+{ "is_leader": true,  "applied": true,  "leader_hint": null, "duplicate": true }   // a retried session write
+// POST /sessions
+{ "is_leader": true,  "applied": true,  "leader_hint": null, "client_id": 42 }
 { "is_leader": false, "applied": false, "leader_hint": 5 }
 ```
 
@@ -655,12 +676,14 @@ Always check `is_leader` first: a follower answers `200` with a redirect hint, n
 | Code | When | `outcome_unknown` |
 |---|---|---|
 | `200` | Success, including "not the leader" redirects | – |
-| `400` | Bad key or malformed body | – |
+| `400` | Bad key, malformed body, or incomplete session headers | – |
 | `401` / `403` | Missing or wrong token / role too low | – |
 | `409` | Membership change refused (another in flight, unknown node, ...); nothing logged | – |
 | `413` | Value larger than `QUORUM_MAX_VALUE_BYTES` | – |
+| `410` | Session write naming a session the cluster does not have (evicted or never opened); nothing applied | – |
 | `415` | `PUT` with an unsupported `Content-Type` | – |
 | `421` | Raw (`application/octet-stream`) read sent to a follower | – |
+| `429` | The session holds 4,096 unacknowledged writes; nothing applied | – |
 | `503` | Overloaded (`Retry-After` set) or new leader not ready | `false` |
 | `503` | Leadership lost while the write was pending | `true` |
 | `504` | Deadline passed | `true` for writes, `false` for reads |
@@ -751,7 +774,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **575 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **609 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -852,7 +875,8 @@ A runnable tour lives in [`crates/client/examples/smoke.rs`](crates/client/examp
 | Sticky leader | The last confirmed leader is tried first |
 | Untrusted hints | A `leader_hint` naming a node not in the client's map is ignored, not followed |
 | Retries | `503` busy is retried with exponential backoff and jitter (`initial_backoff` 50 ms, `max_backoff` 2 s, `Retry-After` honoured), up to `max_attempts` (5) |
-| Unknown outcomes | A write whose outcome is unknown is **not** replayed (it could overwrite a newer write) and returns `ClientError::OutcomeUnknown`; `retry_unknown_writes: true` opts in |
+| Sessions | `open_session()` numbers every later `put` / `delete`; a write whose outcome is unknown is then resent and applied once. `ClientError::SessionExpired` if the cluster evicted the session |
+| Unknown outcomes | Without a session, a write whose outcome is unknown is **not** replayed (it could overwrite a newer write) and returns `ClientError::OutcomeUnknown`; `retry_unknown_writes: true` opts in. Running out of retries after a possibly applied copy is still `OutcomeUnknown`, never "nothing applied" |
 | Keys | Validated with the server's own rules and percent-encoded |
 | Values | Bytes end to end; `get()` on non-UTF-8 data returns `ClientError::NotUtf8`, never a lossy string |
 | Auth / TLS | `with_token` (redacted in `Debug`), `with_tls` (HTTPS only, optional private CA) |
@@ -975,6 +999,7 @@ Beyond the tests themselves, every phase was checked with:
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
 | `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes |
 | `api_test` / `sdk_test` | Status codes, binary values, key rules, SDK retries and leader tracking against a real cluster |
+| `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
 | `observability_test` | Strict Prometheus parser, metrics agree with `/health`, keys never create series |
 | `startup_config_test` | The real binary: bad settings refuse to start, secrets never logged |
@@ -1023,7 +1048,8 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 ## Known Limitations
 
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, any certificate from the cluster CA is accepted for any node id.
-- **No request de-duplication.** A write whose outcome is unknown cannot be safely retried, so the SDK does not retry it by default.
+- **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Sessions are not refreshed by time: an idle session stays until 50,000 newer ones push it out.
+- **Snapshot format 2 is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **Snapshot work runs inside the event loop.** Writing, decoding and sending a snapshot stalls the node in proportion to state size, and a snapshot is held fully in memory while transferred (1 GiB cap). Transfer is stop-and-wait, one chunk per round trip.
 - **A dead member pins the leader's log** (it will not compact past it) until the member is removed.
 - **No per-record checksums in the WAL**; a torn tail is detected by framing, not by checksum.
@@ -1049,7 +1075,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 - [x] Split the cluster event loop into focused submodules
 - [x] Mutual TLS on the peer port
 - [x] A `certgen` tool for a cluster CA and node certificates
-- [ ] Client sessions: exactly-once writes and safe SDK retries
+- [x] Client sessions: exactly-once writes and safe SDK retries
 - [ ] Deterministic simulation and a linearizability checker
 - [ ] Cross-platform chaos CLI (Linux, macOS, Docker, any cluster size)
 - [ ] Published benchmarks: throughput, p99 latency, failover time
@@ -1078,7 +1104,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 |---|---|
 | Workspace crates | **7** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **575** |
+| Tests | **609** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

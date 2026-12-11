@@ -82,21 +82,27 @@ impl Cluster {
                         Some(ConfigChange::Remove { id }) => Some(id),
                         _ => None,
                     };
-                    let result = self.kv_store.apply(&command);
+                    let outcome = self.kv_store.apply_entry(next_index, &command);
                     if let Some(id) = removed {
                         self.forget_removed_peer(id);
                     }
-                    result
+                    outcome
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to decode committed command");
-                    None
+                    ApplyOutcome::Applied(None)
                 }
             };
             self.volatile.last_applied = next_index;
 
             if let Some(respond_to) = self.pending_commands.remove(&next_index) {
-                let _ = respond_to.send(ClientCommandResult::Applied(result));
+                let _ = respond_to.send(match result {
+                    ApplyOutcome::Applied(previous) => ClientCommandResult::Applied(previous),
+                    ApplyOutcome::Duplicate => ClientCommandResult::Duplicate,
+                    ApplyOutcome::SessionRegistered(id) => ClientCommandResult::SessionOpened(id),
+                    ApplyOutcome::SessionUnknown => ClientCommandResult::SessionUnknown,
+                    ApplyOutcome::SessionFull => ClientCommandResult::SessionFull,
+                });
             }
         }
     }

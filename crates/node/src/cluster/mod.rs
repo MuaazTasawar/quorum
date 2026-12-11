@@ -25,7 +25,7 @@ use raft_core::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use storage::{Command, KvStore, Persistence, Recovered, RecoveredSnapshot};
+use storage::{ApplyOutcome, Command, KvStore, Persistence, Recovered, RecoveredSnapshot};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};

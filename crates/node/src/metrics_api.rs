@@ -86,6 +86,7 @@ pub fn router(state: AppState) -> Router {
         .route("/kv/{key}", get(get_key))
         .route("/kv/{key}", put(put_key))
         .route("/kv/{key}", delete(delete_key))
+        .route("/sessions", post(open_session))
         .route("/admin/members", post(add_member))
         .route("/admin/members/{id}", delete(remove_member))
         .route("/ws", get(ws_handler))
@@ -317,6 +318,79 @@ struct WriteResponse {
     is_leader: bool,
     applied: bool,
     leader_hint: Option<u32>,
+    /// True when this was a retried copy of a session write that had already been applied:
+    /// the write is in effect, and this copy changed nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    duplicate: bool,
+    /// The id of the session a `POST /sessions` opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<u64>,
+}
+
+/// The header naming the client session a write belongs to (the id `POST /sessions` gave).
+pub const CLIENT_ID_HEADER: &str = "quorum-client-id";
+/// The header numbering the write within its session, from 1. A retry sends the same number.
+pub const SEQ_HEADER: &str = "quorum-seq";
+/// The header giving the lowest number the client has not yet had an answer for. Every
+/// write below it is settled, so the cluster may forget it. Defaults to 1.
+pub const FIRST_UNANSWERED_HEADER: &str = "quorum-first-unanswered";
+
+/// A write's session, from its headers: `None` for a write outside any session.
+#[derive(Debug, PartialEq, Eq)]
+struct SessionTag {
+    client_id: u64,
+    seq: u64,
+    first_unanswered: u64,
+}
+
+fn session_tag(headers: &HeaderMap) -> Result<Option<SessionTag>, AppError> {
+    let number = |name: &str| -> Result<Option<u64>, AppError> {
+        match headers.get(name) {
+            None => Ok(None),
+            Some(value) => value
+                .to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .map(Some)
+                .ok_or_else(|| AppError::BadRequest(format!("{name} must be a positive integer"))),
+        }
+    };
+    let client_id = number(CLIENT_ID_HEADER)?;
+    let seq = number(SEQ_HEADER)?;
+    let first_unanswered = number(FIRST_UNANSWERED_HEADER)?;
+    match (client_id, seq) {
+        (None, None) if first_unanswered.is_none() => Ok(None),
+        (Some(client_id), Some(seq)) => {
+            let first_unanswered = first_unanswered.unwrap_or(1);
+            if first_unanswered > seq {
+                return Err(AppError::BadRequest(format!(
+                    "{FIRST_UNANSWERED_HEADER} cannot be above {SEQ_HEADER}: this write itself is unanswered"
+                )));
+            }
+            Ok(Some(SessionTag {
+                client_id,
+                seq,
+                first_unanswered,
+            }))
+        }
+        _ => Err(AppError::BadRequest(format!(
+            "a session write needs both {CLIENT_ID_HEADER} and {SEQ_HEADER}"
+        ))),
+    }
+}
+
+/// Wraps a key-value write in its session, if it has one.
+fn in_session(command: Command, tag: Option<SessionTag>) -> Command {
+    match tag {
+        None => command,
+        Some(tag) => Command::Session {
+            client_id: tag.client_id,
+            seq: tag.seq,
+            first_unanswered: tag.first_unanswered,
+            command: Box::new(command),
+        },
+    }
 }
 
 /// Works out the value a PUT carries: the raw body for `application/octet-stream`, or
@@ -362,20 +436,37 @@ async fn submit_write(state: &AppState, command: Command) -> Result<Json<WriteRe
         },
     )?;
 
-    match await_reply(receiver, state.request_timeout, true).await? {
-        ClientCommandResult::Applied(_) => Ok(Json(WriteResponse {
+    let applied = |duplicate, client_id| {
+        Ok(Json(WriteResponse {
             is_leader: true,
             applied: true,
             leader_hint: None,
-        })),
+            duplicate,
+            client_id,
+        }))
+    };
+    match await_reply(receiver, state.request_timeout, true).await? {
+        ClientCommandResult::Applied(_) => applied(false, None),
+        ClientCommandResult::Duplicate => applied(true, None),
+        ClientCommandResult::SessionOpened(id) => applied(false, Some(id)),
         ClientCommandResult::NotLeader { leader_hint } => Ok(Json(WriteResponse {
             is_leader: false,
             applied: false,
             leader_hint,
+            duplicate: false,
+            client_id: None,
         })),
         ClientCommandResult::LeadershipLost => Err(AppError::LeadershipLost),
         ClientCommandResult::Overloaded => Err(AppError::Overloaded),
+        ClientCommandResult::SessionUnknown => Err(AppError::SessionUnknown),
+        ClientCommandResult::SessionFull => Err(AppError::SessionFull),
     }
+}
+
+/// Opens a client session. Writes sent with its id and a number per write are applied at
+/// most once, however often they are retried.
+async fn open_session(State(state): State<AppState>) -> Result<Json<WriteResponse>, AppError> {
+    submit_write(&state, Command::RegisterSession).await
 }
 
 async fn put_key(
@@ -385,6 +476,7 @@ async fn put_key(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<WriteResponse>, AppError> {
     let key = checked_key(path)?;
+    let tag = session_tag(&headers)?;
     let body = body.map_err(|rejection| {
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
             AppError::ValueTooLarge {
@@ -407,15 +499,17 @@ async fn put_key(
             ),
         });
     }
-    submit_write(&state, Command::Put { key, value }).await
+    submit_write(&state, in_session(Command::Put { key, value }, tag)).await
 }
 
 async fn delete_key(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
 ) -> Result<Json<WriteResponse>, AppError> {
     let key = checked_key(path)?;
-    submit_write(&state, Command::Delete { key }).await
+    let tag = session_tag(&headers)?;
+    submit_write(&state, in_session(Command::Delete { key }, tag)).await
 }
 
 #[derive(Deserialize)]
@@ -513,4 +607,89 @@ async fn send_snapshot(
 ) -> Result<(), axum::Error> {
     let payload = serde_json::to_string(snapshot).unwrap_or_default();
     socket.send(Message::Text(payload.into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn a_write_without_session_headers_is_outside_any_session() {
+        assert_eq!(session_tag(&HeaderMap::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn session_headers_are_read_and_first_unanswered_defaults_to_one() {
+        let tag = session_tag(&headers(&[(CLIENT_ID_HEADER, "7"), (SEQ_HEADER, "3")])).unwrap();
+        assert_eq!(
+            tag,
+            Some(SessionTag {
+                client_id: 7,
+                seq: 3,
+                first_unanswered: 1
+            })
+        );
+        let tag = session_tag(&headers(&[
+            (CLIENT_ID_HEADER, "7"),
+            (SEQ_HEADER, "3"),
+            (FIRST_UNANSWERED_HEADER, "2"),
+        ]))
+        .unwrap();
+        assert_eq!(tag.unwrap().first_unanswered, 2);
+    }
+
+    #[test]
+    fn half_a_session_or_bad_numbers_are_refused() {
+        for bad in [
+            headers(&[(CLIENT_ID_HEADER, "7")]),
+            headers(&[(SEQ_HEADER, "1")]),
+            headers(&[(FIRST_UNANSWERED_HEADER, "1")]),
+            headers(&[(CLIENT_ID_HEADER, "x"), (SEQ_HEADER, "1")]),
+            headers(&[(CLIENT_ID_HEADER, "7"), (SEQ_HEADER, "0")]),
+            headers(&[(CLIENT_ID_HEADER, "7"), (SEQ_HEADER, "-1")]),
+            headers(&[
+                (CLIENT_ID_HEADER, "7"),
+                (SEQ_HEADER, "2"),
+                (FIRST_UNANSWERED_HEADER, "3"),
+            ]),
+        ] {
+            assert!(
+                matches!(session_tag(&bad), Err(AppError::BadRequest(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_write_wraps_the_key_value_command() {
+        let put = Command::Put {
+            key: "k".into(),
+            value: b"v".to_vec(),
+        };
+        assert_eq!(in_session(put.clone(), None), put);
+        assert_eq!(
+            in_session(
+                put.clone(),
+                Some(SessionTag {
+                    client_id: 4,
+                    seq: 9,
+                    first_unanswered: 8
+                })
+            ),
+            Command::Session {
+                client_id: 4,
+                seq: 9,
+                first_unanswered: 8,
+                command: Box::new(put),
+            }
+        );
+    }
 }

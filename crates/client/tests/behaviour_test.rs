@@ -666,3 +666,133 @@ async fn a_membership_change_with_an_unknown_outcome_says_so_and_members_resolve
     assert_eq!(client.members().await.unwrap(), vec![1, 2, 3, 4]);
     assert_eq!(n.requests()[1].path, "/health");
 }
+
+// ---- client sessions ---------------------------------------------------------------
+
+const OPENED: &str = r#"{"is_leader":true,"applied":true,"leader_hint":null,"client_id":5}"#;
+
+fn gone() -> Reply {
+    json(
+        410,
+        r#"{"error":"the client session is unknown","outcome_unknown":false}"#,
+    )
+}
+
+#[tokio::test]
+async fn opening_a_session_posts_to_sessions_and_keeps_the_id() {
+    let leader = node(vec![json(200, OPENED)]).await;
+    let client = cluster(&[&leader], fast());
+    assert_eq!(client.session_id(), None);
+    assert_eq!(client.open_session().await.unwrap(), 5);
+    assert_eq!(client.session_id(), Some(5));
+    let seen = &leader.requests()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.path.as_str()),
+        ("POST", "/sessions")
+    );
+}
+
+#[tokio::test]
+async fn session_writes_are_numbered_and_say_what_is_settled() {
+    let leader = node(vec![json(200, OPENED), ok()]).await;
+    let client = cluster(&[&leader], fast());
+    client.open_session().await.unwrap();
+    client.put("a", "1").await.unwrap();
+    client.delete("b").await.unwrap();
+    client.put("c", "3").await.unwrap();
+
+    let writes = &leader.requests()[1..];
+    for (i, seen) in writes.iter().enumerate() {
+        let seq = (i + 1).to_string();
+        assert_eq!(seen.header("quorum-client-id"), Some("5"));
+        assert_eq!(seen.header("quorum-seq"), Some(seq.as_str()));
+        // One at a time: each write is the only one waiting when it is sent.
+        assert_eq!(seen.header("quorum-first-unanswered"), Some(seq.as_str()));
+    }
+    // Writes outside a session carry none of this.
+    let plain = node(vec![ok()]).await;
+    cluster(&[&plain], fast()).put("k", "v").await.unwrap();
+    assert_eq!(plain.requests()[0].header("quorum-seq"), None);
+}
+
+#[tokio::test]
+async fn a_session_write_with_an_unknown_outcome_is_resent_with_the_same_number() {
+    let first = node(vec![json(200, OPENED), unknown()]).await;
+    let second = node(vec![json(
+        200,
+        r#"{"is_leader":true,"applied":true,"leader_hint":null,"duplicate":true}"#,
+    )])
+    .await;
+    // retry_unknown_writes is off: the session alone makes the resend safe.
+    let client = cluster(&[&first, &second], fast());
+    client.open_session().await.unwrap();
+    client.put("k", "v").await.unwrap();
+
+    let sent = first.requests()[1].clone();
+    let resent = second.requests()[0].clone();
+    assert_eq!(sent.header("quorum-seq"), Some("1"));
+    assert_eq!(
+        resent.header("quorum-seq"),
+        Some("1"),
+        "the same write, not a new one"
+    );
+    assert_eq!(resent.header("quorum-client-id"), Some("5"));
+    assert_eq!(resent.body, b"v");
+
+    // The next write gets the next number.
+    client.put("k", "w").await.unwrap();
+    assert_eq!(second.requests()[1].header("quorum-seq"), Some("2"));
+}
+
+#[tokio::test]
+async fn a_session_write_that_timed_out_is_resent_too() {
+    let hung = node(vec![json(200, OPENED), Reply::Hang]).await;
+    let other = node(vec![ok()]).await;
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(300),
+        ..fast()
+    };
+    let client = cluster(&[&hung, &other], config);
+    client.open_session().await.unwrap();
+    client.put("k", "v").await.unwrap();
+    assert_eq!(other.requests()[0].header("quorum-seq"), Some("1"));
+}
+
+#[tokio::test]
+async fn an_expired_session_is_reported_and_nothing_was_applied() {
+    let leader = node(vec![json(200, OPENED), gone()]).await;
+    let client = cluster(&[&leader], fast());
+    client.open_session().await.unwrap();
+    let error = client.put("k", "v").await.unwrap_err();
+    assert!(matches!(error, ClientError::SessionExpired), "{error}");
+    assert_eq!(leader.count(), 2, "not retried");
+}
+
+#[tokio::test]
+async fn an_expired_session_after_an_unknown_outcome_leaves_it_unknown() {
+    let leader = node(vec![json(200, OPENED), unknown(), gone()]).await;
+    let client = cluster(&[&leader], fast());
+    client.open_session().await.unwrap();
+    let error = client.put("k", "v").await.unwrap_err();
+    assert!(
+        matches!(error, ClientError::OutcomeUnknown { .. }),
+        "the first copy may have applied: {error}"
+    );
+}
+
+#[tokio::test]
+async fn running_out_of_retries_after_an_unknown_outcome_is_still_unknown() {
+    // Every answer is "unknown": after the last retry the write may well have applied, so
+    // "no leader reachable" (which promises nothing was applied) would be a lie.
+    let first = node(vec![unknown()]).await;
+    let config = ClientConfig {
+        retry_unknown_writes: true,
+        ..fast()
+    };
+    let error = cluster(&[&first], config).put("k", "v").await.unwrap_err();
+    assert!(
+        matches!(error, ClientError::OutcomeUnknown { .. }),
+        "{error}"
+    );
+    assert_eq!(first.count(), 4, "every attempt was used");
+}

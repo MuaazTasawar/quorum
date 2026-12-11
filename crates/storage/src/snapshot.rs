@@ -1,6 +1,7 @@
 use crate::kv_store::KvStore;
 use raft_core::Membership;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
@@ -15,7 +16,13 @@ const MAGIC: [u8; 4] = *b"QSNP";
 /// The snapshot file format this build writes and reads. A file written by a newer
 /// version is refused with a clear error instead of being misread: a node that
 /// silently misinterprets its own snapshot would corrupt every answer it gives.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 added the client sessions to the state. Version 1 files (key-value data only)
+/// are still read, as a state with no sessions.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+
+/// The oldest snapshot format this build still reads.
+const OLDEST_READABLE_VERSION: u32 = 1;
 
 /// magic (4) + version (4) + payload length (8) + payload CRC-32 (4).
 const HEADER_LEN: usize = 4 + 4 + 8 + 4;
@@ -47,6 +54,18 @@ struct SnapshotPayloadRef<'a> {
 struct SnapshotPayload {
     metadata: SnapshotMetadata,
     state: KvStore,
+}
+
+/// A version 1 payload: the state was only the key-value data.
+#[derive(Deserialize)]
+struct SnapshotPayloadV1 {
+    metadata: SnapshotMetadata,
+    state: KvStoreV1,
+}
+
+#[derive(Deserialize)]
+struct KvStoreV1 {
+    data: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -129,13 +148,14 @@ pub fn save_snapshot(
     write_snapshot_bytes(path, &encode_snapshot(&metadata, state)?)
 }
 
-/// Checks the header and checksum of snapshot file bytes and returns the payload.
-fn verified_payload(bytes: &[u8]) -> Result<&[u8], SnapshotError> {
+/// Checks the header and checksum of snapshot file bytes and returns the format version
+/// and the payload.
+fn verified_payload(bytes: &[u8]) -> Result<(u32, &[u8]), SnapshotError> {
     if bytes.len() < HEADER_LEN || bytes[..4] != MAGIC {
         return Err(SnapshotError::BadMagic);
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-    if version != SNAPSHOT_FORMAT_VERSION {
+    if !(OLDEST_READABLE_VERSION..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
         return Err(SnapshotError::UnsupportedVersion {
             found: version,
             supported: SNAPSHOT_FORMAT_VERSION,
@@ -153,14 +173,22 @@ fn verified_payload(bytes: &[u8]) -> Result<&[u8], SnapshotError> {
     if crc32(payload) != expected_crc {
         return Err(SnapshotError::ChecksumMismatch);
     }
-    Ok(payload)
+    Ok((version, payload))
 }
 
 /// Decodes snapshot file bytes, refusing anything damaged, truncated or of an
 /// unsupported version.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
-    let decoded: SnapshotPayload = bincode::deserialize(verified_payload(bytes)?)?;
-    Ok((decoded.metadata, decoded.state))
+    match verified_payload(bytes)? {
+        (1, payload) => {
+            let decoded: SnapshotPayloadV1 = bincode::deserialize(payload)?;
+            Ok((decoded.metadata, KvStore::from_data(decoded.state.data)))
+        }
+        (_, payload) => {
+            let decoded: SnapshotPayload = bincode::deserialize(payload)?;
+            Ok((decoded.metadata, decoded.state))
+        }
+    }
 }
 
 /// Reads just the position and membership out of snapshot file bytes, after the same
@@ -168,7 +196,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(SnapshotMetadata, KvStore), Snap
 /// leader uses this to tell a follower which snapshot is on its way.
 pub fn peek_snapshot_metadata(bytes: &[u8]) -> Result<SnapshotMetadata, SnapshotError> {
     // The metadata is the first thing in the payload; the state follows it.
-    Ok(bincode::deserialize(verified_payload(bytes)?)?)
+    // Every version starts the payload with the metadata.
+    Ok(bincode::deserialize(verified_payload(bytes)?.1)?)
 }
 
 /// Loads the most recent snapshot, if one exists. Called at startup, before WAL
@@ -312,6 +341,55 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains("newer release"));
+    }
+
+    #[test]
+    fn sessions_survive_a_snapshot() {
+        let mut store = state();
+        store.apply_entry(7, &Command::RegisterSession);
+        store.apply_entry(
+            8,
+            &Command::Session {
+                client_id: 7,
+                seq: 1,
+                first_unanswered: 1,
+                command: Box::new(Command::Delete {
+                    key: "alpha".into(),
+                }),
+            },
+        );
+        let (_, loaded) =
+            decode_snapshot(&encode_snapshot(&metadata(8, 1), &store).unwrap()).unwrap();
+        assert_eq!(loaded.session(7), store.session(7));
+        assert!(loaded.get("alpha").is_none());
+    }
+
+    /// A snapshot written before sessions existed: the version 1 layout, built by hand.
+    #[test]
+    fn a_version_1_snapshot_still_loads_with_no_sessions() {
+        #[derive(Serialize)]
+        struct V1<'a> {
+            metadata: &'a SnapshotMetadata,
+            data: HashMap<String, Vec<u8>>,
+        }
+        let data = HashMap::from([("alpha".to_string(), b"1".to_vec())]);
+        let payload = bincode::serialize(&V1 {
+            metadata: &metadata(5, 2),
+            data,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&crc32(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+
+        assert_eq!(peek_snapshot_metadata(&bytes).unwrap(), metadata(5, 2));
+        let (loaded, store) = decode_snapshot(&bytes).unwrap();
+        assert_eq!(loaded, metadata(5, 2));
+        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.session_count(), 0);
     }
 
     #[test]
