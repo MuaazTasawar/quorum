@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-624_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-653_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -68,7 +68,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **624 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **653 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -102,7 +102,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA; off unless configured |
 | Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely |
 | Seeded simulation + linearizability checker | ✅ | 5 nodes on virtual time, random partitions / crashes / restarts; every client history checked |
-| Cross-platform chaos CLI | 🟡 | Windows and a fixed 3-node layout today |
+| Cross-platform chaos CLI | ✅ | Linux / macOS / Windows, local or Docker, any size; kill, pause, restart, partition; HTTPS `status` |
 
 ---
 
@@ -218,7 +218,7 @@ quorum/
 │   │   └── tests/behaviour_test.rs  # SDK against scripted fake servers
 │   │
 │   ├── chaos/                  # Failure-injection CLI
-│   │   └── src/{main.rs, commands.rs}
+│   │   └── src/{main.rs, cluster.rs, plan.rs, run.rs, status.rs}
 │   │
 │   └── certgen/                # Cluster CA + node certificates (HTTPS and peer mTLS)
 │       └── src/main.rs
@@ -775,7 +775,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **624 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **653 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -949,17 +949,50 @@ Full metric catalog, Prometheus scrape config and alert rules in [docs/observabi
 
 ## Chaos Testing CLI
 
-For nodes started with `cargo run` (not Docker), [`crates/chaos`](crates/chaos) injects failures without the node knowing chaos testing exists:
+[`crates/chaos`](crates/chaos) injects failures into a running cluster without the nodes knowing chaos testing exists.
+It works on Linux, macOS and Windows, against local processes or Docker containers, at any cluster size.
 
-```powershell
-cargo run -p chaos -- status                  # role / term / commit_index / last_applied / log_len per node
-cargo run -p chaos -- kill --pid <PID>        # taskkill /F: real process death
-cargo run -p chaos -- partition --node 2      # Windows Firewall rule blocking node 2's Raft port (Administrator)
-cargo run -p chaos -- heal --node 2           # remove that rule
+```bash
+cargo run -p chaos -- --cluster compose status               # every node side by side, and what it adds up to
+cargo run -p chaos -- --cluster compose partition --node 2   # cut node 2 off (docker network disconnect)
+cargo run -p chaos -- --cluster compose heal --all           # undo every partition
+cargo run -p chaos -- --cluster compose pause --node 1       # freeze the leader: a hung process, not a dead one
+cargo run -p chaos -- --cluster compose kill --node 3        # then: restart --node 3
+cargo run -p chaos -- --cluster local:5 kill --node 4        # local process, found by its Raft port
+cargo run -p chaos -- --cluster local kill --node 2 --dry-run   # show the commands, run nothing
 ```
 
-The node registry is hard-coded to the [3-node local layout](#run-a-3-node-cluster-locally), the commands are Windows-only, and `status` speaks plain HTTP. For Docker use `docker kill` and `docker network disconnect/connect`.
+**Which cluster** (`--cluster` or `QUORUM_CHAOS_CLUSTER`): `local:N` is the
+[local layout](#run-a-3-node-cluster-locally) with N nodes (API `800i`, Raft `700i`; default `local:3`),
+`compose:N` is the Docker Compose cluster (containers `quorum-nodeI` on `quorum-net`; default 5), and anything else is
+a JSON file:
 
+```json
+{ "backend": "docker", "docker_network": "lab",
+  "nodes": [ { "id": 1, "api": "10.0.0.1:8000", "raft_port": 7000, "container": "db1", "alias": "db1" } ] }
+```
+
+| Command | Docker backend (any OS) | Local, Linux / macOS | Local, Windows |
+|---|---|---|---|
+| `kill` | `docker kill` | `kill -KILL` (pid from `lsof`) | `taskkill /F` (pid from `netstat`) |
+| `pause` / `resume` | `docker pause` / `unpause` | `kill -STOP` / `-CONT` | not supported |
+| `restart` | `docker start` | start the node again yourself | start the node again yourself |
+| `partition` / `heal` | `docker network disconnect` / `connect --alias` | Linux: `iptables` rules (root); macOS: not supported | `netsh` rule (Administrator) |
+
+`status` reads `/health` from every node, over HTTPS with `--https` / `--ca certs/ca.pem` and with an API token from
+`--token` or `QUORUM_TOKEN`. It flags two leaders in one term as a safety violation, explains a cut-off leader that
+has not stepped down yet, and says when no majority answers.
+
+What the partitions really cut:
+
+- **Docker** takes the container off the network in both directions, a real partition (its published API port goes
+  dark until `heal`). Healing gives back the service-name alias the other nodes dial.
+- **Linux iptables** blocks connections to the node's Raft port and packets it sends from that port; connections the
+  node opens to the other nodes' ports still work, so on one host it is a one-sided partition.
+- **Windows netsh** blocks inbound connections to the Raft port, and Windows Firewall does **not** filter loopback, so
+  it only affects nodes that reach each other over a real network address. Use Docker on one machine.
+
+Every command is built by a pure function and tested for every platform and backend, whatever machine runs the tests.
 ---
 
 ## Testing Strategy
@@ -1084,7 +1117,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 - **No per-record checksums in the WAL**; a torn tail is detected by framing, not by checksum.
 - **No directory lock** on `QUORUM_STORAGE_DIR`: two processes pointed at the same directory are not prevented.
 - **Election timing has no separate heartbeat setting** (always a quarter of the timeout) and must stay above the slowest `fsync`.
-- **Chaos CLI is Windows-only and fixed to 3 nodes.**
+- **Local partitions are partial.** On one host, iptables cannot tell which process opened a connection and Windows Firewall ignores loopback; the Docker backend is the real partition. macOS local partitions and Windows pause are not supported.
 
 ---
 
@@ -1106,7 +1139,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 - [x] A `certgen` tool for a cluster CA and node certificates
 - [x] Client sessions: exactly-once writes and safe SDK retries
 - [x] Seeded simulation and a linearizability checker
-- [ ] Cross-platform chaos CLI (Linux, macOS, Docker, any cluster size)
+- [x] Cross-platform chaos CLI (Linux, macOS, Docker, any cluster size)
 - [ ] Published benchmarks: throughput, p99 latency, failover time
 
 ---
@@ -1123,7 +1156,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 | `503`/`504` with `outcome_unknown: true` | Leadership lost or deadline passed mid-write | Read the key to find out whether it applied |
 | Many test failures right after a rebuild | Machine busy (antivirus scanning new binaries) | Rerun; exclude `target/` and `%TEMP%` from real-time scanning |
 | `LNK1207` on Windows | Stale PDB | `Stop-Process -Name mspdbsrv`, then `cargo clean -p node` |
-| `chaos partition` has no effect | Not elevated, or nodes are in Docker | Run as Administrator; for Docker use `docker network disconnect` |
+| `chaos partition` has no effect | Not elevated, wrong backend, or Windows loopback (never filtered) | Run as root / Administrator; use `--cluster compose` for nodes in Docker or on one Windows machine |
 
 ---
 
@@ -1133,7 +1166,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 |---|---|
 | Workspace crates | **7** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **624** |
+| Tests | **653** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

@@ -300,11 +300,27 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   the targeted stale_local_reads test covers that window.
 - dev-deps of node: rand, tokio test-util (Cargo.lock: node gains rand).
 
+## Phase 32 (done): cross-platform chaos CLI
+- crates/chaos rewritten: cluster.rs (presets local:N = API 800i / Raft 700i, compose:N = quorum-nodeI on quorum-net,
+  API 1800i, alias nodeI; or a JSON file), plan.rs (pure: Fault x Backend x Platform -> steps), run.rs (Runner trait,
+  System runner, --dry-run), status.rs (blocking reqwest, --https/--ca/--token, assess: split brain, stale leader,
+  no leader, lost majority). commands.rs removed. Global --cluster (QUORUM_CHAOS_CLUSTER) and --dry-run.
+- Docker: kill/pause/unpause/start, network disconnect / connect --alias (alias must come back or peers cannot dial).
+  Local: pid from lsof (unix) or netstat -ano (Windows) by Raft port; kill -KILL/-STOP/-CONT, taskkill /F;
+  Linux iptables INPUT --dport + OUTPUT --sport with comment quorum-chaos-nodeN; Windows netsh named rule.
+- Found: the old netsh partition never worked on 127.0.0.1 (Windows Firewall does not filter loopback, and it was
+  inbound only). Documented; Docker is the real partition on one machine. macOS local partition and Windows pause
+  refuse with a pointer to the docker backend.
+- Tests: 29 (presets checked against docker-compose.yml, plans per platform, pid parsing, dry run, failing commands,
+  status against fake HTTP nodes incl. token and 401). Verified for real on Windows: 3 local nodes, status, kill
+  --node 2 (netstat + taskkill), leader kill, lost-majority report. Docker backend NOT run end to end.
+- Mutation checks: heal without alias, netstat ignoring the port, split brain not flagged (each caught).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
 29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries (done)
-31 seeded simulation + linearizability checker (done) | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count)
+31 seeded simulation + linearizability checker (done) | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count, done)
 33 benchmarks: load generator, throughput / p99 / failover numbers
 
 ## How we work

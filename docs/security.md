@@ -221,7 +221,7 @@ certificates are valid for the service names `node1`..`node5` the nodes dial eac
 - **No certificate reload or expiry warning.** The node reads its certificate once; replace it by restarting the node, and
   note the expiry date yourself: an expired certificate makes every client refuse the node. Clients are not authenticated
   by certificate (that is what the tokens are for).
-- **The Windows chaos CLI speaks plain HTTP** and cannot probe a node that has TLS on (planned, Phase 32).
+- **Chaos partitions on one host are partial** (see the README's Chaos Testing CLI section); the chaos CLI's `status` speaks HTTPS (`--https`, `--ca`) and sends an API token (`--token` / `QUORUM_TOKEN`).
 - **A peer certificate is not tied to a node id.** Any certificate from the cluster CA is accepted for any node id a peer
   claims in its `Hello`. That is enough to keep outsiders out, not to stop one compromised member from posing as another.
 - **No certificate revocation.** A leaked node certificate stays valid until it expires; replacing the CA (and every node

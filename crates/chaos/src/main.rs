@@ -1,44 +1,173 @@
-mod commands;
+//! Failure injection for a running Quorum cluster, on Linux, macOS and Windows, for local
+//! processes or Docker containers, at any cluster size.
+//!
+//! ```text
+//! chaos --cluster compose status
+//! chaos --cluster compose partition --node 2
+//! chaos --cluster local:5 kill --node 4 --dry-run
+//! ```
 
-use clap::{Parser, Subcommand};
+mod cluster;
+mod plan;
+mod run;
+mod status;
+
+use clap::{Args, Parser, Subcommand};
+use cluster::ClusterSpec;
+use plan::{Fault, Platform, Target};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
     name = "chaos",
-    about = "Chaos-testing CLI for a running Quorum cluster"
+    about = "Failure injection for a running Quorum cluster"
 )]
 struct Cli {
+    /// The cluster: `local:N` (API on 800i, Raft on 700i), `compose:N` (the Docker Compose
+    /// cluster), or a JSON file describing the nodes.
+    #[arg(
+        long,
+        global = true,
+        env = "QUORUM_CHAOS_CLUSTER",
+        default_value = "local:3"
+    )]
+    cluster: String,
+
+    /// Show the commands without running them.
+    #[arg(long, global = true)]
+    dry_run: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Command,
+}
+
+#[derive(Args)]
+struct Which {
+    /// The node, by its id in the cluster.
+    #[arg(long, conflicts_with = "pid", required_unless_present = "pid")]
+    node: Option<u32>,
+    /// A local process id instead (local nodes only).
+    #[arg(long)]
+    pid: Option<u32>,
+}
+
+impl Which {
+    fn target(&self) -> Target {
+        match (self.node, self.pid) {
+            (Some(node), _) => Target::Node(node),
+            (None, Some(pid)) => Target::Pid(pid),
+            (None, None) => unreachable!("clap requires one"),
+        }
+    }
 }
 
 #[derive(Subcommand)]
-enum Commands {
-    /// Kill a node's OS process outright (requires its PID)
-    Kill {
+enum Command {
+    /// Every node's role, term and progress, and whether the cluster is healthy.
+    Status {
+        /// Talk HTTPS (nodes started with QUORUM_TLS_CERT_FILE / QUORUM_TLS_KEY_FILE).
         #[arg(long)]
-        pid: u32,
+        https: bool,
+        /// A private CA certificate to trust for HTTPS (for example certs/ca.pem from certgen).
+        #[arg(long)]
+        ca: Option<String>,
+        /// An API token, for nodes that protect /health.
+        #[arg(long, env = "QUORUM_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// How long to wait for each node, in milliseconds.
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
     },
-    /// Block a node's Raft TCP port, simulating a network partition
+    /// Kill a node outright (SIGKILL / taskkill / docker kill).
+    Kill(Which),
+    /// Freeze a node without killing it (SIGSTOP / docker pause): a hung process.
+    Pause(Which),
+    /// Unfreeze a paused node.
+    Resume(Which),
+    /// Start a killed container again (Docker backend).
+    Restart {
+        #[arg(long)]
+        node: u32,
+    },
+    /// Cut a node off from the others.
     Partition {
         #[arg(long)]
         node: u32,
     },
-    /// Remove a previously-added partition, restoring connectivity
+    /// Undo a partition, for one node or every node.
     Heal {
+        #[arg(long, conflicts_with = "all", required_unless_present = "all")]
+        node: Option<u32>,
         #[arg(long)]
-        node: u32,
+        all: bool,
     },
-    /// Print role/term/commit_index/log_len for every known node
-    Status,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Kill { pid } => commands::kill_node(pid),
-        Commands::Partition { node } => commands::partition_node(node),
-        Commands::Heal { node } => commands::heal_node(node),
-        Commands::Status => commands::status(),
+    if let Err(error) = run_cli(cli) {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
     }
+}
+
+fn run_cli(cli: Cli) -> anyhow::Result<()> {
+    let cluster = ClusterSpec::resolve(&cli.cluster)?;
+    let platform = Platform::current();
+    let (fault, targets) = match cli.command {
+        Command::Status {
+            https,
+            ca,
+            token,
+            timeout_ms,
+        } => {
+            let ca_pem = ca
+                .map(|path| {
+                    std::fs::read(&path).map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))
+                })
+                .transpose()?;
+            let access = status::Access {
+                https: https || ca_pem.is_some(),
+                ca_pem,
+                token,
+                timeout: Duration::from_millis(timeout_ms),
+            };
+            let rows = status::collect(&cluster, &access)?;
+            for line in status::table(&rows) {
+                println!("{line}");
+            }
+            println!();
+            for line in status::assess(&rows) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        Command::Kill(which) => (Fault::Kill, vec![which.target()]),
+        Command::Pause(which) => (Fault::Pause, vec![which.target()]),
+        Command::Resume(which) => (Fault::Resume, vec![which.target()]),
+        Command::Restart { node } => (Fault::Restart, vec![Target::Node(node)]),
+        Command::Partition { node } => (Fault::Partition, vec![Target::Node(node)]),
+        Command::Heal {
+            node: Some(node), ..
+        } => (Fault::Heal, vec![Target::Node(node)]),
+        Command::Heal { node: None, .. } => (
+            Fault::Heal,
+            cluster.nodes.iter().map(|n| Target::Node(n.id)).collect(),
+        ),
+    };
+    let heal_all = fault == Fault::Heal && targets.len() > 1;
+    for target in targets {
+        let (steps, note) = plan::plan(&cluster, platform, fault, target)?;
+        match run::execute(&steps, platform, &mut run::System, cli.dry_run) {
+            Ok(done) => done.iter().for_each(|line| println!("{line}")),
+            // Healing everything also visits nodes that were never cut off; their "rule not
+            // found" is expected, not a failure.
+            Err(error) if heal_all => println!("node {target:?}: nothing to undo ({error})"),
+            Err(error) => return Err(error),
+        }
+        if let Some(note) = note {
+            println!("note: {note}");
+        }
+    }
+    Ok(())
 }
