@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::TestCluster;
+use common::{TestCluster, ELECTION_WAIT};
 use node::cluster::{ClientCommand, ClientCommandResult, ClientQuery, ClusterSnapshot};
 use node::config::Limits;
 use node::metrics_api::{router, AppState};
@@ -101,7 +101,10 @@ async fn stuck_api(
 
 #[tokio::test]
 async fn a_full_write_queue_is_turned_away_with_503_and_retry_after() {
-    let (addr, mut command_rx, _query_rx) = stuck_api(Duration::from_millis(600)).await;
+    // The stuck write's deadline is far longer than the refusal may take, so a refusal
+    // that waited for the slot to free up cannot pass for an immediate one, even on a
+    // machine slow enough to take a few hundred milliseconds over a local request.
+    let (addr, mut command_rx, _query_rx) = stuck_api(Duration::from_secs(3)).await;
 
     // The first write takes the only slot and waits for an answer nobody gives.
     let first = tokio::spawn(http(addr, "PUT", "/kv/a", Some(PUT_BODY)));
@@ -120,8 +123,9 @@ async fn a_full_write_queue_is_turned_away_with_503_and_retry_after() {
         "a refused request took no effect: {raw}"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(300),
-        "refusal must be immediate"
+        started.elapsed() < Duration::from_millis(1500),
+        "refusal must be immediate, not wait for the slot (took {:?})",
+        started.elapsed()
     );
 
     // The first one eventually times out, as before.
@@ -176,7 +180,7 @@ async fn health_is_not_affected_by_a_full_request_queue() {
 #[tokio::test]
 async fn many_queued_writes_share_a_few_disk_syncs() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     // Let the election's own writes settle so they are not counted below.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let syncs_before = cluster.snapshot(leader).wal_syncs;
@@ -216,7 +220,7 @@ async fn a_leader_that_cannot_commit_refuses_writes_beyond_its_limit() {
             max_batch: 128,
         },
     );
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     cluster.isolate(leader);
 
     let mut receivers = Vec::new();
@@ -252,11 +256,9 @@ async fn a_leader_that_cannot_commit_refuses_writes_beyond_its_limit() {
     // And the cluster recovers: after the partition heals, writes flow again.
     cluster.heal();
     cluster
-        .wait_until(
-            Duration::from_secs(5),
-            "a single leader after healing",
-            |c| c.leaders().len() == 1,
-        )
+        .wait_until(ELECTION_WAIT, "a single leader after healing", |c| {
+            c.leaders().len() == 1
+        })
         .await;
     let leader = cluster.leaders()[0];
     assert!(matches!(
@@ -271,7 +273,7 @@ async fn a_leader_that_cannot_commit_refuses_writes_beyond_its_limit() {
 #[tokio::test]
 async fn a_node_that_died_mid_write_restarts_and_catches_up() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower = cluster
         .live_ids()
         .into_iter()

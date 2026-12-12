@@ -8,20 +8,22 @@
 
 mod common;
 
-use common::TestCluster;
+use common::{TestCluster, ELECTION_WAIT};
 use node::cluster::ClientCommandResult;
 use std::time::Duration;
 
-const SETTLE: Duration = Duration::from_secs(5);
+const SETTLE: Duration = common::ELECTION_WAIT;
 
 /// Several election timeouts' worth of waiting: long enough that an isolated
 /// node would have timed out (and, without pre-vote, bumped its term) many times.
-const LONG_ENOUGH_TO_TIME_OUT_MANY_TIMES: Duration = Duration::from_millis(2000);
+fn long_enough_to_time_out_many_times() -> Duration {
+    common::several_election_timeouts()
+}
 
 #[tokio::test]
 async fn an_isolated_follower_does_not_inflate_its_term() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower = cluster
         .live_ids()
         .into_iter()
@@ -37,7 +39,7 @@ async fn an_isolated_follower_does_not_inflate_its_term() {
     let term_before = cluster.snapshot(follower).current_term;
 
     cluster.isolate(follower);
-    tokio::time::sleep(LONG_ENOUGH_TO_TIME_OUT_MANY_TIMES).await;
+    tokio::time::sleep(long_enough_to_time_out_many_times()).await;
 
     let after = cluster.snapshot(follower);
     assert_eq!(
@@ -53,7 +55,7 @@ async fn an_isolated_follower_does_not_inflate_its_term() {
 #[tokio::test]
 async fn a_follower_rejoining_after_a_partition_does_not_depose_the_leader() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower = cluster
         .live_ids()
         .into_iter()
@@ -67,11 +69,11 @@ async fn a_follower_rejoining_after_a_partition_does_not_depose_the_leader() {
     let leader_term = cluster.snapshot(leader).current_term;
 
     cluster.isolate(follower);
-    tokio::time::sleep(LONG_ENOUGH_TO_TIME_OUT_MANY_TIMES).await;
+    tokio::time::sleep(long_enough_to_time_out_many_times()).await;
     cluster.heal();
 
-    // Give any disruption time to show itself.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // Give any disruption time to show itself: a full election timeout.
+    tokio::time::sleep(common::longest_election_timeout()).await;
 
     assert_eq!(
         cluster.leaders(),
@@ -104,7 +106,7 @@ async fn a_follower_rejoining_after_a_partition_does_not_depose_the_leader() {
 #[tokio::test]
 async fn a_follower_that_stops_hearing_the_leader_cannot_force_an_election() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let deaf_follower = cluster
         .live_ids()
         .into_iter()
@@ -119,7 +121,7 @@ async fn a_follower_that_stops_hearing_the_leader_cannot_force_an_election() {
 
     // Only the leader's messages to this follower are lost.
     cluster.cut_link(leader, deaf_follower);
-    tokio::time::sleep(LONG_ENOUGH_TO_TIME_OUT_MANY_TIMES).await;
+    tokio::time::sleep(long_enough_to_time_out_many_times()).await;
 
     assert_eq!(
         cluster.leaders(),
@@ -141,7 +143,7 @@ async fn a_follower_that_stops_hearing_the_leader_cannot_force_an_election() {
 #[tokio::test]
 async fn a_leader_cut_off_from_the_majority_steps_down_without_changing_its_term() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let old_leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let old_leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let others: Vec<u32> = cluster
         .live_ids()
         .into_iter()
@@ -152,11 +154,9 @@ async fn a_leader_cut_off_from_the_majority_steps_down_without_changing_its_term
     cluster.isolate(old_leader);
 
     cluster
-        .wait_until(
-            Duration::from_secs(3),
-            "the cut-off leader to step down",
-            |c| c.snapshot(old_leader).role != "Leader",
-        )
+        .wait_until(ELECTION_WAIT, "the cut-off leader to step down", |c| {
+            c.snapshot(old_leader).role != "Leader"
+        })
         .await;
     assert_eq!(
         cluster.snapshot(old_leader).current_term,
@@ -165,9 +165,7 @@ async fn a_leader_cut_off_from_the_majority_steps_down_without_changing_its_term
     );
 
     // The connected majority carries on with a new leader in a newer term.
-    let new_leader = cluster
-        .wait_for_leader_among(&others, Duration::from_secs(3))
-        .await;
+    let new_leader = cluster.wait_for_leader_among(&others, ELECTION_WAIT).await;
     assert!(cluster.snapshot(new_leader).current_term > old_term);
 
     cluster.heal();
@@ -183,7 +181,7 @@ async fn a_leader_cut_off_from_the_majority_steps_down_without_changing_its_term
 #[tokio::test]
 async fn a_minority_partition_elects_no_leader_and_does_not_disturb_the_majority() {
     let cluster = TestCluster::start(&[1, 2, 3, 4, 5]);
-    let old_leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let old_leader = cluster.wait_for_leader(ELECTION_WAIT).await;
 
     // Cut the leader plus one other node off from the remaining three.
     let minority_partner = cluster
@@ -202,13 +200,13 @@ async fn a_minority_partition_elects_no_leader_and_does_not_disturb_the_majority
 
     // The majority elects its own leader...
     let majority_leader = cluster
-        .wait_for_leader_among(&majority, Duration::from_secs(3))
+        .wait_for_leader_among(&majority, ELECTION_WAIT)
         .await;
     let majority_term = cluster.snapshot(majority_leader).current_term;
     assert!(majority_term > term_before);
 
     // ...while the minority never does, and never inflates its terms.
-    tokio::time::sleep(LONG_ENOUGH_TO_TIME_OUT_MANY_TIMES).await;
+    tokio::time::sleep(long_enough_to_time_out_many_times()).await;
     for &id in &minority {
         let snap = cluster.snapshot(id);
         assert_ne!(
@@ -223,7 +221,7 @@ async fn a_minority_partition_elects_no_leader_and_does_not_disturb_the_majority
 
     // Healing disturbs nobody: the majority's leader keeps its term.
     cluster.heal();
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    tokio::time::sleep(common::longest_election_timeout()).await;
     assert_eq!(cluster.leaders(), vec![majority_leader]);
     assert_eq!(
         cluster.snapshot(majority_leader).current_term,
@@ -236,12 +234,12 @@ async fn a_minority_partition_elects_no_leader_and_does_not_disturb_the_majority
 #[tokio::test]
 async fn pre_vote_still_lets_the_survivors_replace_a_crashed_leader() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let term_before = cluster.snapshot(leader).current_term;
 
     cluster.crash(leader).await;
 
-    let replacement = cluster.wait_for_leader(Duration::from_secs(5)).await;
+    let replacement = cluster.wait_for_leader(ELECTION_WAIT).await;
     assert_ne!(replacement, leader);
     assert!(cluster.snapshot(replacement).current_term > term_before);
 }

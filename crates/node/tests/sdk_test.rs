@@ -9,7 +9,7 @@ use raft_core::NodeId;
 use std::collections::HashMap;
 use std::time::Duration;
 
-const SETTLE: Duration = Duration::from_secs(10);
+const SETTLE: Duration = common::ELECTION_WAIT;
 
 /// A cluster of three with each node's HTTP API served, and the address map a client needs.
 async fn serve(

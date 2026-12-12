@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-const SETTLE: Duration = Duration::from_secs(10);
+const SETTLE: Duration = common::ELECTION_WAIT;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const WRITE_TOKEN: &str = "write-token-0123456789abcdef";
 

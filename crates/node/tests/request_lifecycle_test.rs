@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::TestCluster;
+use common::{TestCluster, ELECTION_WAIT};
 use node::cluster::QueryResult;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ const PUT_BODY: &str = r#"{"value":"x"}"#;
 #[tokio::test]
 async fn http_round_trip_against_a_healthy_cluster() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower = cluster
         .live_ids()
         .into_iter()
@@ -86,7 +86,7 @@ async fn http_round_trip_against_a_healthy_cluster() {
 #[tokio::test]
 async fn a_write_waiting_on_a_deposed_leader_is_failed_promptly() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let old_leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let old_leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let others: Vec<u32> = cluster
         .live_ids()
         .into_iter()
@@ -109,12 +109,10 @@ async fn a_write_waiting_on_a_deposed_leader_is_failed_promptly() {
         "the write cannot complete without a majority"
     );
 
-    let new_leader = cluster
-        .wait_for_leader_among(&others, Duration::from_secs(3))
-        .await;
+    let new_leader = cluster.wait_for_leader_among(&others, ELECTION_WAIT).await;
     cluster.heal();
 
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), write)
+    let (status, body) = tokio::time::timeout(ELECTION_WAIT, write)
         .await
         .expect("the client must be answered once leadership is lost, not left hanging")
         .unwrap();
@@ -124,11 +122,9 @@ async fn a_write_waiting_on_a_deposed_leader_is_failed_promptly() {
     // The honest part: the write really was lost, because it never left the
     // isolated leader. "Unknown" is the most a client can be told at that moment.
     cluster
-        .wait_until(
-            Duration::from_secs(5),
-            "exactly one leader after healing",
-            |c| c.leaders().len() == 1,
-        )
+        .wait_until(ELECTION_WAIT, "exactly one leader after healing", |c| {
+            c.leaders().len() == 1
+        })
         .await;
     let leader = cluster.leaders()[0];
     assert!(matches!(
@@ -139,13 +135,13 @@ async fn a_write_waiting_on_a_deposed_leader_is_failed_promptly() {
 }
 
 /// A deadline shorter than the leader's own check-quorum window (an election
-/// timeout, 300 ms) must still produce an answer: a 504 at the deadline, not
+/// timeout, at least 1 s here) must still produce an answer: a 504 at the deadline, not
 /// silence. The deadline is set well inside that window so this test exercises
 /// the timeout path rather than racing the step-down.
 #[tokio::test]
 async fn a_write_that_cannot_finish_before_its_deadline_times_out_with_504() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let addr = cluster.serve_http(leader, Duration::from_millis(100)).await;
 
     cluster.isolate(leader);
@@ -169,14 +165,14 @@ async fn a_write_that_cannot_finish_before_its_deadline_times_out_with_504() {
 #[tokio::test]
 async fn a_leader_cut_off_from_the_majority_fails_waiting_writes_quickly() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let addr = cluster.serve_http(leader, Duration::from_secs(60)).await;
 
     cluster.isolate(leader);
 
     let started = Instant::now();
     let (status, body) = tokio::time::timeout(
-        Duration::from_secs(5),
+        ELECTION_WAIT,
         http(addr, "PUT", "/kv/stuck", Some(PUT_BODY)),
     )
     .await
@@ -185,7 +181,12 @@ async fn a_leader_cut_off_from_the_majority_fails_waiting_writes_quickly() {
 
     assert_eq!(status, 503, "{body}");
     assert!(body.contains("\"outcome_unknown\":true"), "{body}");
-    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    // Within an election timeout or so (plus room for a busy machine), against a deadline
+    // of a minute.
+    assert!(
+        elapsed < common::several_election_timeouts(),
+        "took {elapsed:?}"
+    );
 }
 
 /// A node that is cut off from the cluster must still answer its own `/health`
@@ -194,7 +195,7 @@ async fn a_leader_cut_off_from_the_majority_fails_waiting_writes_quickly() {
 #[tokio::test]
 async fn health_stays_available_and_shows_a_cut_off_leader_stepping_down() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let addr = cluster.serve_http(leader, Duration::from_millis(300)).await;
 
     let (status, body) = http(addr, "GET", "/health", None).await;
@@ -203,11 +204,9 @@ async fn health_stays_available_and_shows_a_cut_off_leader_stepping_down() {
 
     cluster.isolate(leader);
     cluster
-        .wait_until(
-            Duration::from_secs(3),
-            "the cut-off leader to step down",
-            |c| c.snapshot(leader).role != "Leader",
-        )
+        .wait_until(ELECTION_WAIT, "the cut-off leader to step down", |c| {
+            c.snapshot(leader).role != "Leader"
+        })
         .await;
 
     let (status, body) = http(addr, "GET", "/health", None).await;

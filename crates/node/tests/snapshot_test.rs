@@ -14,7 +14,7 @@ use raft_core::{Membership, NodeId};
 use std::time::Duration;
 use storage::{Command, KvStore, Persistence, SnapshotMetadata, Wal, WAL_FILE};
 
-const SETTLE: Duration = Duration::from_secs(10);
+const SETTLE: Duration = common::ELECTION_WAIT;
 
 /// Snapshots node `id`'s stopped storage through `through`, discarding the log up to
 /// there. `membership` is the cluster membership as of that index.

@@ -15,7 +15,7 @@ use storage::Command;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-const SETTLE: Duration = Duration::from_secs(10);
+const SETTLE: Duration = common::ELECTION_WAIT;
 
 fn put(key: &str, value: &str) -> Command {
     Command::Put {

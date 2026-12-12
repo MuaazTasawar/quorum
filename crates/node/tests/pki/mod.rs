@@ -57,7 +57,11 @@ impl Pki {
 
     /// The server's TLS settings, loaded through the node's own loader.
     pub fn server_config(&self, tag: &str) -> Arc<rustls::ServerConfig> {
-        let dir = std::env::temp_dir().join(format!("quorum-pki-{tag}-{}", std::process::id()));
+        // Unique per call, not just per process: tests in one binary run in parallel, and
+        // two of them writing the same folder at once load each other's key and certificate.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("quorum-pki-{tag}-{}-{n}", std::process::id()));
         let (cert, key, _) = self.write(&dir);
         let config = node::tls::load_server_config(&cert, &key).expect("test certificate loads");
         let _ = std::fs::remove_dir_all(&dir);

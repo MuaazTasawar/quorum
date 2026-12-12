@@ -517,7 +517,7 @@ After `QUORUM_SNAPSHOT_THRESHOLD` applied entries a node snapshots its state mac
 | Request deadline | 3 s (`QUORUM_REQUEST_TIMEOUT_MS`) | `config.rs` | Then `504` with `outcome_unknown` for writes |
 | Peer reconnect backoff | 500 ms fixed | `network.rs` | Nodes can start in any order |
 | Max frame size | 64 MiB | `transport::codec` | A corrupt length prefix cannot cause unbounded allocation |
-| Test clusters | 150–300 ms election timeout | `ElectionTimeoutConfig::default()` | Keeps the test suite fast |
+| Test clusters | 1–2 s, like the node; 150–300 ms in the simulation | `common::real_time_elections`, `TestCluster::start_simulated` | A test cluster's nodes share one thread, so a slow `fsync` delays every heartbeat; virtual time has no such stall |
 
 ### RPC message reference
 
@@ -1024,7 +1024,7 @@ Beyond the tests themselves, every phase was checked with:
 - **Mutation checks**: each new mechanism is deliberately broken and a test must fail (well over 150 mutations across the phases, all caught).
 - **Slow-disk runs**: an `LD_PRELOAD` shim delays every `fsync` by 80–250 ms to expose timing assumptions.
 - **Real multi-process runs** over TCP: `kill -9` the leader, restart nodes, join and remove members, compare data afterwards.
-- **Repeat runs** of new suites to catch flakiness.
+- **Repeat runs** of new suites to catch flakiness, and a stress run of every node test binary at once (far more load than `cargo test`'s one binary at a time).
 
 ### Integration suites (`crates/node/tests`)
 

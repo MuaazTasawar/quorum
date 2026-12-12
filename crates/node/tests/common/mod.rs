@@ -34,6 +34,30 @@ type Inbox = mpsc::Sender<(NodeId, RpcMessage)>;
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The election timeout of clusters that run on the real clock: the node binary's own
+/// default (1-2 s). Every node of a test cluster shares the test's one runtime thread,
+/// and every fsync blocks that thread, so a busy disk can hold back heartbeats for
+/// hundreds of milliseconds; with the textbook 150-300 ms, followers then started
+/// elections in the middle of tests that need one stable leader.
+pub fn real_time_elections() -> raft_core::ElectionTimeoutConfig {
+    raft_core::ElectionTimeoutConfig::from_min(node::config::DEFAULT_ELECTION_TIMEOUT)
+}
+
+/// How long to wait for a leader to be elected, at start or after a failure: several
+/// election timeouts, with room for a slow machine. Only a failing test waits this long.
+pub const ELECTION_WAIT: Duration = Duration::from_secs(15);
+
+/// The longest a follower waits before campaigning. A test that checks nothing happens
+/// (no churn, no disruption) has to wait at least this long, or it proves nothing.
+pub fn longest_election_timeout() -> Duration {
+    real_time_elections().max
+}
+
+/// Long enough for a node to time out, and campaign, several times over.
+pub fn several_election_timeouts() -> Duration {
+    longest_election_timeout() * 3
+}
+
 /// The simulated network: which links are cut, and where each node's inbox is.
 /// Inboxes are looked up at delivery time so a restarted node, which gets a
 /// brand-new inbox, receives messages sent by links created before it restarted.
@@ -107,6 +131,7 @@ pub struct TestCluster {
     base_dir: PathBuf,
     read_mode: ReadMode,
     limits: Limits,
+    election_timeout: raft_core::ElectionTimeoutConfig,
 }
 
 impl TestCluster {
@@ -119,6 +144,20 @@ impl TestCluster {
     /// Like `start`, but with an explicit read mode for every node.
     pub fn start_with_read_mode(ids: &[NodeId], read_mode: ReadMode) -> Self {
         Self::start_full(ids, read_mode, Limits::default())
+    }
+
+    /// For simulations on virtual time: the textbook 150-300 ms election timeout. Virtual
+    /// time does not advance while a node blocks on its disk, so the spurious elections
+    /// that rule it out on the real clock cannot happen, and short timeouts mean many more
+    /// elections, and so more chances to catch a bug, per simulated second.
+    pub fn start_simulated(ids: &[NodeId], read_mode: ReadMode) -> Self {
+        Self::build(
+            ids,
+            read_mode,
+            Limits::default(),
+            (0, 0, DEFAULT_SNAPSHOT_CHUNK_BYTES as usize),
+            raft_core::ElectionTimeoutConfig::default(),
+        )
     }
 
     /// Like `start`, but with explicit queue limits for every node.
@@ -174,6 +213,22 @@ impl TestCluster {
         snapshot_retain: u64,
         snapshot_chunk_bytes: usize,
     ) -> Self {
+        Self::build(
+            ids,
+            read_mode,
+            limits,
+            (snapshot_threshold, snapshot_retain, snapshot_chunk_bytes),
+            real_time_elections(),
+        )
+    }
+
+    fn build(
+        ids: &[NodeId],
+        read_mode: ReadMode,
+        limits: Limits,
+        (snapshot_threshold, snapshot_retain, snapshot_chunk_bytes): (u64, u64, usize),
+        election_timeout: raft_core::ElectionTimeoutConfig,
+    ) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -194,6 +249,7 @@ impl TestCluster {
             base_dir,
             read_mode,
             limits,
+            election_timeout,
         };
         for &id in ids {
             cluster.launch(id);
@@ -248,9 +304,7 @@ impl TestCluster {
             limits: self.limits,
             join: self.joiners.contains(&id),
             catch_up_timeout: self.catch_up_timeout,
-            // Tests keep the fast 150-300 ms range: their disks are quick and a failover
-            // that takes a second would make every cluster test slower for no reason.
-            election_timeout: raft_core::ElectionTimeoutConfig::default(),
+            election_timeout: self.election_timeout,
             snapshot_threshold: self.snapshot_threshold,
             snapshot_chunk_bytes: self.snapshot_chunk_bytes,
             snapshot_retain: self.snapshot_retain,

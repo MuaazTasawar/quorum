@@ -85,7 +85,7 @@ fn simulate(seed: u64, plan: Plan) -> Run {
 
 async fn run_simulation(seed: u64, plan: Plan) -> Run {
     let ids: Vec<NodeId> = (1..=plan.nodes).collect();
-    let cluster: Shared = Arc::new(tokio::sync::Mutex::new(TestCluster::start_with_read_mode(
+    let cluster: Shared = Arc::new(tokio::sync::Mutex::new(TestCluster::start_simulated(
         &ids,
         plan.read_mode,
     )));
@@ -505,7 +505,7 @@ fn simulate_stale_read() -> History {
     raft_core::clock::set_thread_clock(|| tokio::time::Instant::now().into_std());
     raft_core::clock::seed_thread_rng(1);
     let history = runtime.block_on(async {
-        let cluster = TestCluster::start_with_read_mode(&[1, 2, 3], ReadMode::Local);
+        let cluster = TestCluster::start_simulated(&[1, 2, 3], ReadMode::Local);
         let old = cluster.wait_for_leader(Duration::from_secs(10)).await;
         let mut history = History::new();
 

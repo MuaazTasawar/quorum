@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-const SETTLE: Duration = Duration::from_secs(10);
+const SETTLE: Duration = common::ELECTION_WAIT;
 
 /// A response, with the body kept as raw bytes.
 struct Reply {

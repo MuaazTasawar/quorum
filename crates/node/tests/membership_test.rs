@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-const SETTLE: Duration = Duration::from_secs(10);
+const SETTLE: Duration = common::ELECTION_WAIT;
 
 /// Minimal HTTP/1.1 client over a raw socket: (status, whole raw response).
 async fn http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
@@ -187,8 +187,8 @@ async fn a_node_waiting_to_join_never_elects_itself() {
     let term_before = cluster.snapshot(leader).current_term;
 
     cluster.start_joiner(4);
-    // Far longer than several election timeouts.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Several election timeouts.
+    tokio::time::sleep(common::several_election_timeouts()).await;
 
     let snapshot = cluster.snapshot(4);
     assert_eq!(snapshot.role, "Follower");
@@ -255,7 +255,7 @@ async fn a_leader_can_remove_itself_and_the_others_carry_on_undisturbed() {
 
     // The departed node must not keep campaigning against the cluster it left.
     let term = cluster.snapshot(new_leader).current_term;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(common::several_election_timeouts()).await;
     assert_eq!(
         cluster.snapshot(new_leader).current_term,
         term,
@@ -286,7 +286,7 @@ async fn a_removed_node_that_never_heard_of_it_cannot_disrupt_the_cluster() {
 
     // It comes back and, finding no leader, keeps trying to start elections.
     cluster.heal();
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    tokio::time::sleep(common::several_election_timeouts()).await;
 
     assert_eq!(cluster.leaders(), vec![leader], "the leader is undisturbed");
     assert_eq!(

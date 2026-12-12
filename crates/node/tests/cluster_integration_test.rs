@@ -5,16 +5,16 @@
 
 mod common;
 
-use common::TestCluster;
+use common::{TestCluster, ELECTION_WAIT};
 use node::cluster::{ClientCommandResult, QueryResult};
 use std::time::Duration;
 
-const SETTLE: Duration = Duration::from_secs(5);
+const SETTLE: Duration = common::ELECTION_WAIT;
 
 #[tokio::test]
 async fn three_node_cluster_elects_exactly_one_leader() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader_id = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader_id = cluster.wait_for_leader(ELECTION_WAIT).await;
 
     // Give the rest of the cluster a moment to settle on the same leader
     // (heartbeats propagate) before asserting uniqueness.
@@ -38,7 +38,7 @@ async fn three_node_cluster_elects_exactly_one_leader() {
 async fn cluster_survives_leader_crash_with_zero_data_loss() {
     let mut cluster = TestCluster::start(&[1, 2, 3, 4, 5]);
 
-    let leader_id = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader_id = cluster.wait_for_leader(ELECTION_WAIT).await;
     let write_result = cluster.put(leader_id, "critical-key", "must-survive").await;
     assert!(
         matches!(write_result, ClientCommandResult::Applied(_)),
@@ -47,7 +47,7 @@ async fn cluster_survives_leader_crash_with_zero_data_loss() {
 
     cluster.crash(leader_id).await;
 
-    let new_leader_id = cluster.wait_for_leader(Duration::from_secs(3)).await;
+    let new_leader_id = cluster.wait_for_leader(ELECTION_WAIT).await;
     assert_ne!(
         new_leader_id, leader_id,
         "a NEW leader must be elected - the old one is dead, not just unresponsive"
@@ -73,7 +73,7 @@ async fn cluster_survives_leader_crash_with_zero_data_loss() {
 #[tokio::test]
 async fn restarted_node_recovers_its_term_and_log_from_disk() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
-    let leader_id = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader_id = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower_id = cluster
         .live_ids()
         .into_iter()
@@ -117,7 +117,7 @@ async fn restarted_node_recovers_its_term_and_log_from_disk() {
 #[tokio::test]
 async fn restarted_follower_catches_up_on_writes_it_missed() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
-    let leader_id = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader_id = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower_id = cluster
         .live_ids()
         .into_iter()
@@ -163,7 +163,7 @@ async fn restarted_follower_catches_up_on_writes_it_missed() {
 #[tokio::test]
 async fn partitioned_leader_is_replaced_then_rejoins_as_a_follower() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let old_leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let old_leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let others: Vec<u32> = cluster
         .live_ids()
         .into_iter()
@@ -178,9 +178,7 @@ async fn partitioned_leader_is_replaced_then_rejoins_as_a_follower() {
     cluster.isolate(old_leader);
 
     // The two connected nodes elect a replacement among themselves.
-    let new_leader = cluster
-        .wait_for_leader_among(&others, Duration::from_secs(3))
-        .await;
+    let new_leader = cluster.wait_for_leader_among(&others, ELECTION_WAIT).await;
     assert_ne!(new_leader, old_leader);
     assert!(
         cluster.snapshot(new_leader).current_term > cluster.snapshot(old_leader).current_term,

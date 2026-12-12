@@ -155,7 +155,7 @@ Full catalog, scrape config, alert rules and dashboard notes: docs/observability
   elections (term 268); new default 40/40, 1 election (term 1); fast disk 200/200, 1 election.
 - QUORUM_ELECTION_TIMEOUT_MS (50..=60000, default 1000): a follower waits that long to twice that for its leader; the leader's
   heartbeat is a quarter of it (ElectionTimeoutConfig::from_min / heartbeat_interval in raft-core). Check-quorum uses twice the value.
-  The raft-core default stays 150-300 ms and the test harness uses it explicitly, so tests stay fast.
+  The raft-core default stays 150-300 ms. (Until Phase 34 the test harness used it too; see Phase 34.)
 - Cost: failover takes ~1.6-1.9 s at the default (measured), ~0.4 s with QUORUM_ELECTION_TIMEOUT_MS=300. A fsync LONGER than the
   minimum timeout would still cause elections: keep the setting well above the slowest flush on the machine (see slow_wal_append in
   docs/observability.md: p99 append latency is the number to compare against).
@@ -330,12 +330,31 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Tests: 10 (percentiles, tail vs median, failover gaps, rates, node lists, durations, kill command splitting).
   Mutation checks: percentile rounding down, stall-until-end ignored (both caught).
 
+## Phase 34 (done): reliable timing-sensitive tests
+- Symptom: 8 node suites (api, auth, backpressure, membership, read_index, request_lifecycle, session, tls) failed
+  under the full run and passed alone. Amplifier: run all 17 node test binaries at once -> 26 failures.
+- Cause 1 (most): every #[tokio::test] is current_thread, so all nodes of a test cluster share one thread, and fsync
+  (storage, synchronous) blocks it. A busy disk held heartbeats back past the harness's 150-300 ms election timeout:
+  spurious elections mid-test (503 "lost leadership", 421, is_leader:false, "no leader within 2s").
+  Fix: common::real_time_elections() = node default (1-2 s); TestCluster::start_simulated keeps 150-300 ms for the
+  virtual-time simulation (time does not advance during a blocking fsync there).
+- Cause 2: TLS tests wrote temp cert/key folders named by process id only; parallel tests in one binary overwrote
+  each other (KeyMismatch, BadSignature, file not found). Fix: per-call counter in the folder name (pki, peer_tls,
+  startup_config helpers).
+- Budgets: common::ELECTION_WAIT (15 s) for every leader wait / step-down wait; "nothing happens" sleeps scale with
+  the timeout (longest_election_timeout, several_election_timeouts = 3 x max) so they still prove something.
+  Check-quorum window is 2 x election timeout: cut-off leader assertions use several_election_timeouts (6 s).
+- Timing asserts: local-read test drops its 200 ms bound (is_leader:true while isolated already proves no quorum
+  round); backpressure refusal bound 300 ms -> 1.5 s against a 3 s stuck deadline (was 600 ms).
+- Result: stress (all binaries at once) 26 -> 0 failures, 3 rounds; full workspace suite 3 runs, see verification.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
 29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries (done)
 31 seeded simulation + linearizability checker (done) | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count, done)
 33 benchmarks: load generator, throughput / p99 / failover numbers (done)
+34 reliable timing-sensitive tests (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

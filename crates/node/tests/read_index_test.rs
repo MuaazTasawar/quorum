@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::TestCluster;
+use common::{TestCluster, ELECTION_WAIT};
 use node::cluster::{ClientCommandResult, QueryResult};
 use node::config::ReadMode;
 use std::net::SocketAddr;
@@ -48,7 +48,7 @@ fn applied(result: &ClientCommandResult) -> bool {
 #[tokio::test]
 async fn a_read_returns_the_latest_committed_write() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
 
     assert!(applied(&cluster.put(leader, "k", "v1").await));
     assert!(
@@ -73,13 +73,13 @@ async fn a_read_returns_the_latest_committed_write() {
 #[tokio::test]
 async fn a_read_on_a_freshly_elected_leader_still_sees_earlier_committed_writes() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
-    let old_leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let old_leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     assert!(applied(
         &cluster.put(old_leader, "critical", "committed").await
     ));
 
     cluster.crash(old_leader).await;
-    let new_leader = cluster.wait_for_leader(Duration::from_secs(5)).await;
+    let new_leader = cluster.wait_for_leader(ELECTION_WAIT).await;
 
     // No sleep: ask the very moment the new leader reports itself leader.
     match cluster.get(new_leader, "critical").await {
@@ -93,12 +93,12 @@ async fn a_read_on_a_freshly_elected_leader_still_sees_earlier_committed_writes(
 #[tokio::test]
 async fn reads_never_go_backwards_across_a_leader_change() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
-    let mut leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let mut leader = cluster.wait_for_leader(ELECTION_WAIT).await;
 
     for round in 1..=12u64 {
         if round == 6 {
             cluster.crash(leader).await;
-            leader = cluster.wait_for_leader(Duration::from_secs(5)).await;
+            leader = cluster.wait_for_leader(ELECTION_WAIT).await;
         }
 
         let result = cluster.put(leader, "counter", &round.to_string()).await;
@@ -128,7 +128,7 @@ async fn reads_never_go_backwards_across_a_leader_change() {
 #[tokio::test]
 async fn a_cut_off_leader_redirects_reads_instead_of_answering_from_stale_state() {
     let cluster = TestCluster::start(&[1, 2, 3]);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     assert!(applied(&cluster.put(leader, "k", "old-value").await));
     // A deadline far beyond the test: any answer comes from the protocol, not a timer.
     let addr = cluster.serve_http(leader, Duration::from_secs(60)).await;
@@ -141,10 +141,9 @@ async fn a_cut_off_leader_redirects_reads_instead_of_answering_from_stale_state(
     cluster.isolate(leader);
 
     let started = Instant::now();
-    let (status, body) =
-        tokio::time::timeout(Duration::from_secs(5), http(addr, "GET", "/kv/k", None))
-            .await
-            .expect("the read must be answered, not left hanging");
+    let (status, body) = tokio::time::timeout(ELECTION_WAIT, http(addr, "GET", "/kv/k", None))
+        .await
+        .expect("the read must be answered, not left hanging");
 
     assert_eq!(status, 200, "{body}");
     assert!(
@@ -155,8 +154,10 @@ async fn a_cut_off_leader_redirects_reads_instead_of_answering_from_stale_state(
         !body.contains("old-value"),
         "must not leak possibly stale state: {body}"
     );
+    // Answered once check-quorum deposed it, about an election timeout after the cut, not
+    // at the request deadline a minute away.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < common::several_election_timeouts(),
         "took {:?}",
         started.elapsed()
     );
@@ -168,21 +169,19 @@ async fn a_cut_off_leader_redirects_reads_instead_of_answering_from_stale_state(
 #[tokio::test]
 async fn local_read_mode_still_answers_from_a_cut_off_leader() {
     let cluster = TestCluster::start_with_read_mode(&[1, 2, 3], ReadMode::Local);
-    let leader = cluster.wait_for_leader(Duration::from_secs(2)).await;
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     assert!(applied(&cluster.put(leader, "k", "local").await));
     let addr = cluster.serve_http(leader, Duration::from_secs(60)).await;
 
     cluster.isolate(leader);
 
-    let started = Instant::now();
     let (status, body) = http(addr, "GET", "/kv/k", None).await;
 
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"value\":\"local\""), "{body}");
+    // Still the leader when it answered, and cut off from everyone: so it answered from
+    // its own state without any round to the others, which could not have succeeded.
+    // (A timing bound would only add noise: on a busy machine even a local answer can
+    // take a few hundred milliseconds.)
     assert!(body.contains("\"is_leader\":true"), "{body}");
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "took {:?}",
-        started.elapsed()
-    );
 }
