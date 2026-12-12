@@ -1,0 +1,108 @@
+# Benchmarks
+
+Throughput, latency percentiles and leader-failover time for a 3-node Quorum cluster, measured with the workspace's
+load generator ([`crates/bench`](../crates/bench)). Every number below comes from one machine on one day: read them
+as orders of magnitude and as a comparison between settings, not as a promise for other hardware.
+
+## The machine
+
+| | |
+|---|---|
+| CPU | Intel Core i7-7500U (laptop, 2 cores / 4 threads, 2.7 GHz) |
+| Memory | 16 GB |
+| OS | Windows 10 Pro |
+| Disks | Samsung SSD 870 EVO (SATA) and a Seagate 500 GB 2.5" HDD |
+| Build | `cargo build --release` |
+| Background load | SQL Server, antivirus and other everyday software were running |
+
+All three nodes run on this one machine over loopback, so the network costs almost nothing and the three nodes share
+one disk and four hardware threads. On real separate servers each node has its own disk, which helps, and each round
+trip crosses a network, which hurts.
+
+## Method
+
+- Cluster: 3 nodes, default settings (election timeout 1-2 s, group commit on, linearizable reads), started fresh for
+  every run, data on the disk named in each table.
+- Client: the SDK, through the bench tool, so leader discovery, redirects and retries are part of every number.
+- 128-byte values, 1000 keys, 3 s warm-up (not counted), then 20 s measured (25 s for failover runs).
+- A write counts when the SDK returns success: committed on a majority, fsynced, applied on the leader.
+- Latency is per request, from the SDK call to its return. Percentiles use the nearest-rank method.
+- Repeated runs varied by up to about 40% in throughput on this laptop (background load); the failover times were
+  much more stable.
+
+## Results: data on the SSD
+
+| Workload | Clients | Throughput | p50 | p90 | p99 | p99.9 | max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writes | 1 | 340 /s | 2.81 ms | 3.42 ms | 5.00 ms | 14.75 ms | 29.66 ms |
+| Writes | 16 | 990 /s | 11.89 ms | 28.22 ms | 69.09 ms | 105.71 ms | 123.38 ms |
+| Writes | 64 | 2,757 /s | 20.04 ms | 34.32 ms | 86.47 ms | 128.41 ms | 135.41 ms |
+| Linearizable reads | 16 | 12,292 /s | 1.03 ms | 1.76 ms | 5.37 ms | 34.48 ms | 110.21 ms |
+| Mixed, 90% reads: reads | 16 | 2,313 /s | 5.03 ms | 10.81 ms | 22.44 ms | 57.51 ms | 110.15 ms |
+| Mixed, 90% reads: writes | 16 | 261 /s | 7.53 ms | 13.73 ms | 30.40 ms | 51.91 ms | 107.85 ms |
+
+No request failed in any of these runs.
+
+- **Group commit is what makes concurrency pay.** One client waits for one fsync per write (about 3 ms here); 64
+  clients share each fsync, so throughput grows about 8 times while the median latency grows about 7 times.
+- **Linearizable reads cost no disk write**, only a heartbeat round to prove leadership, so they run about 12 times
+  faster than writes at the same concurrency.
+- **Mixing reads with writes slows reads down**: reads wait behind the event loop's write batches and fsyncs.
+
+## Results: data on the HDD
+
+| Workload | Clients | Throughput | p50 | p90 | p99 | max |
+|---|---:|---:|---:|---:|---:|---:|
+| Writes | 1 | 2.9 /s | 309 ms | 555 ms | 811 ms | 811 ms |
+| Writes | 16 | 16.6 /s | 828 ms | 1,424 ms | 2,624 ms | 2,626 ms |
+| Writes | 64 | 84.1 /s | 743 ms | 1,085 ms | 1,268 ms | 1,437 ms |
+
+Every write is fsynced by a majority before it is acknowledged, and here three nodes fsync to one busy spinning disk:
+each fsync costs a seek or more, and the three nodes' syncs queue behind each other. The same cluster is **30 to 120 times
+slower** than on the SSD (120 times with one client, 33 times with 64). Group commit still multiplies throughput by about 30 from 1 to 64 clients. This is the
+cost of durability, not of the algorithm, and the reason the project's notes warn that the election timeout must stay
+well above the slowest fsync.
+
+## Results: leader failover
+
+A 25 s write run with 16 clients; 10 s in, the bench tool finds the leader and kills it with
+`chaos kill --node {id}` (a hard process kill). Times are measured from the moment the kill command returned.
+
+| Run | Client session | Writes resume after | Longest stall | Writes with an unknown outcome |
+|---|---|---:|---:|---:|
+| 1 | no | 1.78 s | 1.78 s | 16 |
+| 2 | no | 2.04 s | 2.04 s | 16 |
+| 3 | no | 2.25 s | 2.25 s | 16 |
+| 4 | yes | 2.29 s | 2.29 s | **0** |
+
+- **Writes resume about 2 s after the leader dies**: the followers wait out a randomised election timeout (1-2 s by
+  default) before campaigning, then the SDK finds the new leader on its next try. A shorter
+  `QUORUM_ELECTION_TIMEOUT_MS` shortens this, as long as it stays well above the slowest fsync.
+- **Without a session, every write in flight when the leader died reports "outcome unknown"** (16 = the number of
+  clients): the SDK cannot know whether the dead leader had committed them, and does not resend them.
+- **With a client session none do**: the SDK resends them to the new leader with the same session number, and the
+  cluster applies each exactly once.
+- No request failed as "unavailable" or with any other error: the SDK's retries carried every other request across
+  the election. (The benchmark does not read its data back; that writes survive a leader crash is what
+  `cluster_integration_test` and the linearizability-checked simulation show.)
+
+## Reproducing
+
+```bash
+cargo build --release -p node -p bench -p chaos
+
+# Start three nodes (see the README's "Run a 3-node cluster locally"), then:
+export QUORUM_NODES=1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003
+target/release/bench --workload write --concurrency 16 --duration 20s
+target/release/bench --workload read --concurrency 16 --duration 20s
+target/release/bench --workload mixed --read-percent 90 --concurrency 16
+target/release/bench --concurrency 16 --duration 25s --kill-after 10s \
+    --kill-cmd "target/release/chaos kill --node {id}"            # add --session to compare
+
+# Against the Docker Compose cluster:
+target/release/bench --nodes 1=127.0.0.1:18001,2=127.0.0.1:18002,3=127.0.0.1:18003,4=127.0.0.1:18004,5=127.0.0.1:18005 \
+    --kill-after 10s --kill-cmd "docker kill quorum-node{id}"
+```
+
+Other options: `--value-size`, `--keys`, `--warmup`, `--seed`, `--token` / `QUORUM_TOKEN`, `--ca certs/ca.pem` for
+HTTPS, and `--json` for machine-readable output.

@@ -316,12 +316,26 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   --node 2 (netstat + taskkill), leader kill, lost-majority report. Docker backend NOT run end to end.
 - Mutation checks: heal without alias, netstat ignoring the port, split brain not flagged (each caught).
 
+## Phase 33 (done): benchmarks
+- crates/bench (workspace member): load generator over the SDK. --workload write|read|mixed, --read-percent,
+  --concurrency, --duration, --warmup, --value-size, --keys, --session, --token, --ca, --seed, --json; failover:
+  --kill-after + --kill-cmd ("{id}" = leader found via /health; no shell, own quote-aware splitter).
+- stats.rs: nearest-rank percentiles in INTEGER per-mille (f64 gave 99.9% of 1000 = 999.0000000000001 -> wrong
+  rank; caught by a test), failover analysis (first success after kill, longest gap incl. until run end).
+- Kill time is taken AFTER the kill command returns (chaos spends time in netstat; timing before it made "writes
+  resume after 1 ms" nonsense).
+- Results in docs/benchmarks.md (i7-7500U, Win10, release, 3 nodes on loopback): SSD writes 340/s (c=1, p50 2.8 ms)
+  to 2757/s (c=64); reads 12.3k/s; HDD writes 2.9/s (c=1) to 84/s (c=64); failover 1.8-2.3 s, 16 unknown outcomes
+  without a session, 0 with one. Docker numbers not measured.
+- Tests: 10 (percentiles, tail vs median, failover gaps, rates, node lists, durations, kill command splitting).
+  Mutation checks: percentile rounding down, stall-until-end ignored (both caught).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
 29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries (done)
 31 seeded simulation + linearizability checker (done) | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count, done)
-33 benchmarks: load generator, throughput / p99 / failover numbers
+33 benchmarks: load generator, throughput / p99 / failover numbers (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-653_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-663_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -38,12 +38,13 @@ No `openraft`. No `raft-rs`. No consensus library of any kind.
 16. [Testing Strategy](#testing-strategy)
 17. [Bugs This Project Found (and Fixed)](#bugs-this-project-found-and-fixed)
 18. [Safety Properties Checklist](#safety-properties-checklist)
-19. [Known Limitations](#known-limitations)
-20. [Roadmap](#roadmap)
-21. [Troubleshooting](#troubleshooting)
-22. [Project Stats](#project-stats)
-23. [References](#references)
-24. [License](#license)
+19. [Performance](#performance)
+20. [Known Limitations](#known-limitations)
+21. [Roadmap](#roadmap)
+22. [Troubleshooting](#troubleshooting)
+23. [Project Stats](#project-stats)
+24. [References](#references)
+25. [License](#license)
 
 ---
 
@@ -68,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **653 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **663 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -103,6 +104,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely |
 | Seeded simulation + linearizability checker | ✅ | 5 nodes on virtual time, random partitions / crashes / restarts; every client history checked |
 | Cross-platform chaos CLI | ✅ | Linux / macOS / Windows, local or Docker, any size; kill, pause, restart, partition; HTTPS `status` |
+| Benchmarks (`bench`) | ✅ | Load generator: throughput, p50-p99.9, failover time; [results](docs/benchmarks.md) |
 
 ---
 
@@ -220,8 +222,11 @@ quorum/
 │   ├── chaos/                  # Failure-injection CLI
 │   │   └── src/{main.rs, cluster.rs, plan.rs, run.rs, status.rs}
 │   │
-│   └── certgen/                # Cluster CA + node certificates (HTTPS and peer mTLS)
-│       └── src/main.rs
+│   ├── certgen/                # Cluster CA + node certificates (HTTPS and peer mTLS)
+│   │   └── src/main.rs
+│   │
+│   └── bench/                  # Load generator: throughput, latency percentiles, failover
+│       └── src/{main.rs, stats.rs, parse.rs}
 │
 ├── docs/
 │   ├── observability.md        # metric catalog, scrape config, alert rules
@@ -775,7 +780,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **653 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **663 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1107,6 +1112,24 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 
 ---
 
+## Performance
+
+Measured with [`crates/bench`](crates/bench) on a laptop (i7-7500U, 3 nodes on one machine, release build); full
+method, HDD numbers and caveats in [docs/benchmarks.md](docs/benchmarks.md).
+
+| Data on SSD, 128 B values | Throughput | p50 | p99 |
+|---|---:|---:|---:|
+| Writes, 1 client | 340 /s | 2.8 ms | 5.0 ms |
+| Writes, 64 clients (group commit) | 2,757 /s | 20.0 ms | 86.5 ms |
+| Linearizable reads, 16 clients | 12,292 /s | 1.0 ms | 5.4 ms |
+| Leader killed under load | writes resume in **1.8-2.3 s**; with a client session no write is left "unknown" | | |
+
+```bash
+cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003 --concurrency 16
+```
+
+---
+
 ## Known Limitations
 
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, any certificate from the cluster CA is accepted for any node id.
@@ -1140,7 +1163,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 - [x] Client sessions: exactly-once writes and safe SDK retries
 - [x] Seeded simulation and a linearizability checker
 - [x] Cross-platform chaos CLI (Linux, macOS, Docker, any cluster size)
-- [ ] Published benchmarks: throughput, p99 latency, failover time
+- [x] Published benchmarks: throughput, p99 latency, failover time ([docs/benchmarks.md](docs/benchmarks.md))
 
 ---
 
@@ -1164,9 +1187,9 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 
 | | |
 |---|---|
-| Workspace crates | **7** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`) |
+| Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **653** |
+| Tests | **663** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |
