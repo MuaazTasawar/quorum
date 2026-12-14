@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-695_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-708_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **695 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **708 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -100,7 +100,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Rust client SDK | ✅ | Leader tracking, retries, tokens, TLS |
 | Docker Compose 5-node cluster | ✅ | Named volumes, data survives a container restart; peer mTLS overlay |
 | Certificate generator (`certgen`) | ✅ | Cluster CA + node certificates for HTTPS and peer mTLS in one command |
-| Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA; off unless configured |
+| Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA, each certificate tied to one node id; off unless configured |
 | Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely |
 | Seeded simulation + linearizability checker | ✅ | 5 nodes on virtual time, random partitions / crashes / restarts; every client history checked |
 | Cross-platform chaos CLI | ✅ | Linux / macOS / Windows, local or Docker, any size; kill, pause, restart, partition; HTTPS `status` |
@@ -604,7 +604,7 @@ An unknown version, bad magic, truncation or a checksum mismatch is an error, ne
 
 Each node **dials every peer** and **accepts every peer's dial**, so there are two TCP connections between any two nodes, one per direction. A node sends everything for a peer, requests and responses alike, over its own outbound connection; inbound connections are read-only. The first frame on a connection must be `Hello(NodeId)`. Dialers reconnect every 500 ms, so nodes can start in any order. `TCP_NODELAY` is set on both sides.
 
-With the `QUORUM_PEER_TLS_*` settings every one of these connections is **mutual TLS** (ALPN `quorum-raft/1`): the dialer verifies the peer's certificate against the cluster CA and the host it dialed, the acceptor requires a certificate from the same CA, and only then is `Hello` read. See [docs/security.md](docs/security.md#mutual-tls-for-the-peer-raft-port).
+With the `QUORUM_PEER_TLS_*` settings every one of these connections is **mutual TLS** (ALPN `quorum-raft/1`): the dialer verifies the peer's certificate against the cluster CA, the host it dialed and the node id it expects, the acceptor requires a certificate from the same CA, and only then is `Hello` read, which must name the node the certificate is for. A message naming another node as its sender is dropped. See [docs/security.md](docs/security.md#mutual-tls-for-the-peer-raft-port).
 
 ---
 
@@ -786,7 +786,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **695 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **708 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -945,9 +945,9 @@ Full details in [docs/security.md](docs/security.md).
 
 - **API tokens** (`QUORUM_TOKENS_FILE`): one `<role> <token>` per line, roles `read` < `write` < `admin`. Tokens are compared in constant time, never logged, never in `Debug` output. Unclassified routes need `admin` (fail closed). A missing or malformed token file stops the node; auth is never silently off.
 - **TLS for the HTTP API** (`QUORUM_TLS_CERT_FILE` + `QUORUM_TLS_KEY_FILE`): rustls with the `ring` provider, TLS 1.2 and 1.3, handshakes in their own tasks with a cap on pending handshakes and a timeout. A misconfiguration stops the node; it never falls back to plain HTTP. The node warns if tokens are on without TLS.
-- **Mutual TLS on the Raft port** (`QUORUM_PEER_TLS_CA_FILE` + `QUORUM_PEER_TLS_CERT_FILE` + `QUORUM_PEER_TLS_KEY_FILE`): every peer connection is TLS, and both ends must hold a certificate from the cluster CA (the dialer also checks the name it dialed). A node without one, or with one from another CA, is refused before any Raft message is read. Node certificates need both `serverAuth` and `clientAuth`. All three settings or none; a mistake stops the node.
+- **Mutual TLS on the Raft port** (`QUORUM_PEER_TLS_CA_FILE` + `QUORUM_PEER_TLS_CERT_FILE` + `QUORUM_PEER_TLS_KEY_FILE`): every peer connection is TLS, and both ends must hold a certificate from the cluster CA (the dialer also checks the name it dialed). A node without one, or with one from another CA, is refused before any Raft message is read. Each certificate is one node's (`URI:urn:quorum:node:<id>`, which certgen adds): one node cannot pass for another, and a node started with another node's certificate stops. Node certificates need both `serverAuth` and `clientAuth`. All three settings or none; a mistake stops the node.
 - **`certgen`**: `cargo run -p certgen -- cluster --nodes 3 --out certs` makes a cluster CA and a certificate per node that works for both the HTTPS API and peer mTLS; `certgen node --id N` adds one later. It never overwrites a key without `--force`.
-- **Not yet**: peer certificates are not tied to node ids, and there is no certificate reload or revocation, rate limiting, per-key ACL or audit log. Without peer TLS, keep the Raft port on a private network.
+- **Not yet**: there is no certificate reload or revocation, rate limiting, per-key ACL or audit log. Without peer TLS, keep the Raft port on a private network.
 
 ---
 
@@ -1163,7 +1163,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 
 ## Known Limitations
 
-- **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, any certificate from the cluster CA is accepted for any node id.
+- **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, a certificate from the cluster CA is accepted as the node it names; whoever holds the CA key can make one for any node.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Sessions are not refreshed by time: an idle session stays until 50,000 newer ones push it out.
 - **Snapshot format 2 is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **Snapshot work runs inside the event loop.** Writing, decoding and sending a snapshot stalls the node in proportion to state size, and a snapshot is held fully in memory while transferred (1 GiB cap). Transfer is stop-and-wait, one chunk per round trip.
@@ -1199,7 +1199,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Readable certificate errors in the logs
 - [x] A lock on the storage directory and a separate heartbeat setting
 - [x] Per-record checksums in the WAL
-- [ ] Peer certificates tied to node ids
+- [x] Peer certificates tied to node ids
 - [ ] Snapshots built and sent off the event loop, as a stream
 - [ ] Certificate reload without a restart
 - [ ] Time-based expiry of client sessions
@@ -1229,7 +1229,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **695** |
+| Tests | **708** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

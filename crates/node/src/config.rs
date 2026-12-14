@@ -423,7 +423,12 @@ pub fn tls_from_env() -> anyhow::Result<Option<std::sync::Arc<rustls::ServerConf
 /// Mutual TLS for the Raft peer port, from `QUORUM_PEER_TLS_CA_FILE`, `QUORUM_PEER_TLS_CERT_FILE`
 /// and `QUORUM_PEER_TLS_KEY_FILE`, loaded and checked now so that a mistake stops the node at
 /// startup. `None` means the peer port is plain TCP.
-pub fn peer_tls_from_env() -> anyhow::Result<Option<std::sync::Arc<transport::PeerTls>>> {
+///
+/// The certificate must be node `node_id`'s (its `urn:quorum:node:<id>` name): with another
+/// node's certificate every peer would refuse this node, so it is better not to start.
+pub fn peer_tls_from_env(
+    node_id: raft_core::NodeId,
+) -> anyhow::Result<Option<std::sync::Arc<transport::PeerTls>>> {
     let paths = parse_peer_tls_paths(
         std::env::var("QUORUM_PEER_TLS_CA_FILE").ok().as_deref(),
         std::env::var("QUORUM_PEER_TLS_CERT_FILE").ok().as_deref(),
@@ -431,9 +436,13 @@ pub fn peer_tls_from_env() -> anyhow::Result<Option<std::sync::Arc<transport::Pe
     )?;
     match paths {
         None => Ok(None),
-        Some((ca, cert, key)) => transport::PeerTls::from_files(&ca, &cert, &key)
-            .map(|tls| Some(std::sync::Arc::new(tls)))
-            .map_err(|e| anyhow::anyhow!("peer TLS: {e}")),
+        Some((ca, cert, key)) => {
+            let tls = transport::PeerTls::from_files(&ca, &cert, &key)
+                .map_err(|e| anyhow::anyhow!("peer TLS: {e}"))?;
+            tls.check_node_id(node_id)
+                .map_err(|e| anyhow::anyhow!("peer TLS: {e} (certificate {})", cert.display()))?;
+            Ok(Some(std::sync::Arc::new(tls)))
+        }
     }
 }
 

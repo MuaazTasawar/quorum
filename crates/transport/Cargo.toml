@@ -14,6 +14,8 @@ tracing = { workspace = true }
 # the default (aws-lc-rs) needs CMake and NASM on Windows.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Reads the node id out of a peer's certificate (its URI subject alternative name).
+x509-parser = { version = "0.16", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

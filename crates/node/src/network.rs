@@ -134,7 +134,8 @@ async fn drive_outbound(
 /// and forwarded into the shared inbox.
 ///
 /// With `tls` set, a connection must first complete a mutual-TLS handshake with a certificate
-/// from the cluster CA; only then is its `Hello` read.
+/// from the cluster CA; only then is its `Hello` read, and it must name the node the certificate
+/// is for. A node cannot dial in under another node's id.
 pub async fn run_accept_loop(
     listener: TcpListener,
     inbox_tx: mpsc::Sender<(NodeId, RpcMessage)>,
@@ -169,6 +170,18 @@ pub async fn run_accept_loop(
                     return;
                 }
             };
+            if let Some(certified) = conn.certified_node_id() {
+                if certified != peer_id {
+                    warn!(
+                        %peer_addr,
+                        claimed = peer_id,
+                        certified,
+                        "refused a peer connection: it says it is node {peer_id} but its \
+                         certificate is node {certified}'s"
+                    );
+                    return;
+                }
+            }
             info!(peer_id, %peer_addr, "accepted connection from peer");
 
             loop {
@@ -185,5 +198,98 @@ pub async fn run_accept_loop(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raft_core::RequestVoteRequest;
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+
+    struct Ca {
+        cert: rcgen::Certificate,
+        key: KeyPair,
+        pem: String,
+    }
+
+    fn ca() -> Ca {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let cert = params.self_signed(&key).unwrap();
+        let pem = cert.pem();
+        Ca { cert, key, pem }
+    }
+
+    fn node_tls(ca: &Ca, id: NodeId) -> PeerTls {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        params.subject_alt_names.push(SanType::URI(
+            format!("{}{id}", transport::NODE_ID_URI_PREFIX)
+                .try_into()
+                .unwrap(),
+        ));
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let cert = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
+        PeerTls::from_pem(
+            ca.pem.as_bytes(),
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn vote(candidate_id: NodeId) -> RpcMessage {
+        RpcMessage::RequestVote(RequestVoteRequest {
+            term: 9,
+            candidate_id,
+            last_log_index: 0,
+            last_log_term: 0,
+        })
+    }
+
+    /// Dials node 1's accept loop with `tls`, says `Hello(claimed)`, then sends a vote request.
+    async fn dial_and_send(addr: &str, tls: &PeerTls, claimed: NodeId) {
+        let mut conn = Connection::connect_tls(addr, Some(1), tls).await.unwrap();
+        conn.send(&RpcMessage::Hello(claimed)).await.unwrap();
+        let _ = conn.send(&vote(claimed)).await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_dial_in_under_another_nodes_id() {
+        let ca = ca();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (inbox_tx, mut inbox_rx) = mpsc::channel(16);
+        tokio::spawn(run_accept_loop(
+            listener,
+            inbox_tx,
+            Some(Arc::new(node_tls(&ca, 1))),
+        ));
+
+        // Node 3's certificate, claiming to be node 2: nothing gets through.
+        dial_and_send(&addr, &node_tls(&ca, 3), 2).await;
+        let nothing = tokio::time::timeout(Duration::from_millis(500), inbox_rx.recv()).await;
+        assert!(nothing.is_err(), "got {nothing:?}");
+
+        // Node 2's certificate, as node 2: delivered, tagged with node 2.
+        dial_and_send(&addr, &node_tls(&ca, 2), 2).await;
+        let (from, msg) = tokio::time::timeout(Duration::from_secs(5), inbox_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, 2);
+        assert!(matches!(msg, RpcMessage::RequestVote(req) if req.candidate_id == 2));
     }
 }

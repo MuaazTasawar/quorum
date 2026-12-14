@@ -112,14 +112,19 @@ impl PeerCa {
         }
     }
 
-    /// A node certificate (server AND client use) for `localhost` and `127.0.0.1`. Returns the
-    /// certificate and key PEM.
-    pub fn node(&self) -> (String, String) {
+    /// A node certificate (server AND client use) for node `id` (no node id if `None`),
+    /// `localhost` and `127.0.0.1`. Returns the certificate and key PEM.
+    pub fn node(&self, id: Option<u32>) -> (String, String) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         params
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        if let Some(id) = id {
+            params.subject_alt_names.push(SanType::URI(
+                format!("urn:quorum:node:{id}").try_into().unwrap(),
+            ));
+        }
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -128,11 +133,11 @@ impl PeerCa {
         (cert.pem(), key.serialize_pem())
     }
 
-    /// Writes `peer-ca.pem`, `peer-cert.pem` and `peer-key.pem` for a new node certificate into
-    /// `dir`; returns the three paths in that order.
-    pub fn write_node(&self, dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    /// Writes `peer-ca.pem`, `peer-cert.pem` and `peer-key.pem` for a new certificate for node
+    /// `id` into `dir`; returns the three paths in that order.
+    pub fn write_node(&self, dir: &Path, id: Option<u32>) -> (PathBuf, PathBuf, PathBuf) {
         std::fs::create_dir_all(dir).unwrap();
-        let (cert_pem, key_pem) = self.node();
+        let (cert_pem, key_pem) = self.node(id);
         let paths = (
             dir.join("peer-ca.pem"),
             dir.join("peer-cert.pem"),

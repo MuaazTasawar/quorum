@@ -377,6 +377,10 @@ fn node_names(id: u32, names: &NameArgs) -> anyhow::Result<(Vec<String>, Vec<IpA
     Ok((dns, ips))
 }
 
+/// The URI name that ties a node certificate to its node id; the node reads it back (it is
+/// `transport::tls::NODE_ID_URI_PREFIX`, kept here so the generator needs no network crates).
+const NODE_ID_URI_PREFIX: &str = "urn:quorum:node:";
+
 /// Makes a certificate for node `id`, signed by the CA in `ca_dir`, into `out`.
 fn make_node(
     ca_dir: &Path,
@@ -433,6 +437,12 @@ fn make_node(
     for ip in ips {
         params.subject_alt_names.push(SanType::IpAddress(ip));
     }
+    // Ties the certificate to this node id: peers refuse it for any other node.
+    params.subject_alt_names.push(SanType::URI(
+        format!("{NODE_ID_URI_PREFIX}{id}")
+            .try_into()
+            .context("cannot encode the node id name")?,
+    ));
     params.distinguished_name = DistinguishedName::new();
     params
         .distinguished_name
@@ -561,6 +571,7 @@ mod tests {
 
     /// Node `a` dials node `b` over mutual TLS at `host` and sends one message.
     async fn round_trip(a: PeerTls, b: PeerTls, host: &str) -> Result<(), String> {
+        let b_id = b.node_id()?;
         let listener = bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -568,7 +579,7 @@ mod tests {
             let mut conn = Connection::accept_tls(tcp, &b).await?;
             conn.recv().await
         });
-        let mut conn = Connection::connect_tls(&format!("{host}:{port}"), Some(2), &a)
+        let mut conn = Connection::connect_tls(&format!("{host}:{port}"), Some(b_id), &a)
             .await
             .map_err(|e| e.to_string())?;
         conn.send(&RpcMessage::RequestVote(RequestVoteRequest {
@@ -601,6 +612,41 @@ mod tests {
         round_trip(peer_tls(&dir, 3), peer_tls(&dir, 1), "localhost")
             .await
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_node_id_name_is_the_one_the_node_reads() {
+        assert_eq!(NODE_ID_URI_PREFIX, transport::tls::NODE_ID_URI_PREFIX);
+    }
+
+    #[test]
+    fn every_node_certificate_is_tied_to_its_node_id() {
+        let dir = scratch("ids");
+        let out = dir.to_str().unwrap();
+        run(parse(&["cluster", "--nodes", "3", "--out", out])).unwrap();
+        run(parse(&["node", "--id", "42", "--ca-dir", out])).unwrap();
+        for id in [1, 2, 3, 42] {
+            // The URI name itself, not just the older common name the node also accepts.
+            use x509_parser::prelude::{GeneralName, X509Certificate};
+            let pem = std::fs::read(dir.join(format!("node{id}.pem"))).unwrap();
+            let (_, pem) = x509_parser::pem::parse_x509_pem(&pem).unwrap();
+            let cert: X509Certificate = pem.parse_x509().unwrap();
+            let uri = format!("{NODE_ID_URI_PREFIX}{id}");
+            let names = cert.subject_alternative_name().unwrap().unwrap();
+            assert!(
+                names
+                    .value
+                    .general_names
+                    .iter()
+                    .any(|n| matches!(n, GeneralName::URI(u) if *u == uri)),
+                "node {id}'s certificate lacks {uri}"
+            );
+            let tls = peer_tls(&dir, id);
+            assert_eq!(tls.node_id(), Ok(id));
+            assert!(tls.check_node_id(id).is_ok());
+            assert!(tls.check_node_id(id + 1).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

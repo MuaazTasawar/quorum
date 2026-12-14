@@ -12,6 +12,8 @@ rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem
 time = "0.3"
 
 [dev-dependencies]
+# Reads generated certificates back in tests.
+x509-parser = { version = "0.16", default-features = false }
 raft-core = { path = "../raft-core" }
 transport = { path = "../transport" }
 tokio = { workspace = true }

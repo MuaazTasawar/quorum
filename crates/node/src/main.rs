@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Read before any connection is made: unusable peer TLS settings stop the node here, it never
     // falls back to talking to its peers in the clear.
-    let peer_tls = peer_tls_from_env()?;
+    let peer_tls = peer_tls_from_env(config.id)?;
     if peer_tls.is_some() {
         tracing::info!("mutual TLS is on for the Raft peer port");
     } else {

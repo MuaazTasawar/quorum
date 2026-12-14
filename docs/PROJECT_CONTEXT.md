@@ -408,6 +408,18 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - crc32 moved to storage::checksum (table built at compile time; snapshots use it too). LogEntry now derives PartialEq/Eq.
 - Test fakes of a torn write must be a PREFIX of a real record now (a length followed by junk is corruption).
 
+## Phase 39 (done): peer certificates tied to node ids (708 tests)
+- Identity = URI SAN urn:quorum:node:<id> (transport::NODE_ID_URI_PREFIX; certgen has its own copy, a test keeps them equal,
+  so certgen needs no network crates). Fallback: CN quorum-node<id> (certgen before Phase 39), so old certs keep working.
+  Two different ids or a non-number -> no identity. Parsed with x509-parser 0.16 (already in the lock via rcgen).
+- connect_tls(addr, Some(id)) refuses a peer whose certificate is another node's (CertificateNodeId); accept_tls refuses a
+  certificate without an id (CertificateWithoutNodeId); both record Connection::certified_node_id(). certificate_problem()
+  words both. The accept loop refuses a Hello that differs from the certified id.
+- RpcMessage::claimed_sender() (candidate_id / leader_id / Hello); Cluster::handle_rpc drops a message whose claimed sender
+  is not the connection's node (applies with or without TLS; without TLS Hello itself is unproven).
+- Startup: peer_tls_from_env(node_id) -> PeerTls::check_node_id: another node's certificate, or one with no id, stops the node.
+- Test PKI helpers take the id now (PeerCa::node(Some(id)), write_node(dir, Some(id))).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -417,7 +429,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 34 reliable timing-sensitive tests (done) | 35 Docker end to end: chaos + bench on Compose (done)
 36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
-38 per-record WAL checksums (done) | 39 peer certificates tied to node ids | 40 snapshots off the event loop, streamed
+38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed
 41 certificate reload without restart | 42 time-based session expiry (leader-assigned time in log entries)
 
 ## How we work

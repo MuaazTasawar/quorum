@@ -9,6 +9,18 @@ impl Cluster {
     /// so rather than patching every path this wrapper checks for the transition
     /// once, afterwards, and fails the writes that were waiting on this node.
     pub(super) fn handle_rpc(&mut self, from: NodeId, msg: RpcMessage) {
+        // A message that names another node as its sender is not believed: with peer TLS the
+        // connection's node is proven by its certificate, and a node must not be able to ask
+        // for votes, or lead, in another node's name.
+        if let Some(claimed) = msg.claimed_sender() {
+            if claimed != from {
+                warn!(
+                    from,
+                    claimed, "dropped a message that names another node as its sender"
+                );
+                return;
+            }
+        }
         let was_leader = self.volatile.role == Role::Leader;
         self.dispatch_rpc(from, msg);
         if was_leader && self.volatile.role != Role::Leader {

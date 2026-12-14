@@ -136,6 +136,40 @@ fn hearing_from_a_leader_cancels_a_pre_vote_in_progress() {
 }
 
 #[test]
+fn a_vote_request_in_another_nodes_name_is_dropped() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    forget_leader_contact(&mut cluster);
+
+    // Node 3 asks for a vote for node 2.
+    cluster.handle_rpc(3, vote_request(5, 2));
+    cluster.handle_rpc(3, pre_vote_request(5, 2));
+
+    assert_eq!(cluster.persistent.voted_for, None, "no vote spent");
+    assert_eq!(cluster.persistent.current_term, 0, "term untouched");
+    assert!(drain(&mut outputs, 2).is_empty());
+    assert!(drain(&mut outputs, 3).is_empty(), "no answer at all");
+
+    // The same request from node 2 itself is answered as usual.
+    cluster.handle_rpc(2, vote_request(5, 2));
+    assert_eq!(cluster.persistent.voted_for, Some(2));
+}
+
+#[test]
+fn entries_in_another_nodes_name_are_dropped() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+
+    // Node 3 sends entries claiming node 2 is the leader.
+    cluster.handle_rpc(3, append_request(4, 2, 0, 0, vec![entry(4, 1, "forged")]));
+
+    assert_eq!(cluster.log.last_index(), 0, "nothing appended");
+    assert_eq!(cluster.persistent.current_term, 0);
+    assert_eq!(cluster.known_leader, None);
+    assert!(drain(&mut outputs, 3).is_empty());
+}
+
+#[test]
 fn answering_a_pre_vote_has_no_side_effects_on_the_voter() {
     let dir = TestDir::new();
     let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);

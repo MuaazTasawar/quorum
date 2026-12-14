@@ -141,3 +141,24 @@ pub enum RpcMessage {
     InstallSnapshot(InstallSnapshotRequest),
     InstallSnapshotResponse(InstallSnapshotResponse),
 }
+
+impl RpcMessage {
+    /// The node a message says it comes from, for the messages that name their sender: a
+    /// candidate asking for a vote, a leader sending entries or a snapshot, and `Hello`.
+    ///
+    /// The receiver acts on that name (it records a vote for the candidate, and remembers the
+    /// leader to redirect clients to), so it must be the node the message actually came from.
+    pub fn claimed_sender(&self) -> Option<NodeId> {
+        match self {
+            RpcMessage::Hello(id) => Some(*id),
+            RpcMessage::RequestVote(req) => Some(req.candidate_id),
+            RpcMessage::PreVote(req) => Some(req.candidate_id),
+            RpcMessage::AppendEntries(req) => Some(req.leader_id),
+            RpcMessage::InstallSnapshot(req) => Some(req.leader_id),
+            RpcMessage::RequestVoteResponse(_)
+            | RpcMessage::AppendEntriesResponse(_)
+            | RpcMessage::PreVoteResponse(_)
+            | RpcMessage::InstallSnapshotResponse(_) => None,
+        }
+    }
+}

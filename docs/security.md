@@ -166,12 +166,22 @@ Both ends of every peer connection prove themselves:
 - The **accepting** node requires a certificate from the cluster CA from the dialer. A connection without one, or with one
   from any other CA, is dropped before a single Raft message is read, and the refusal is logged as
   `refused a peer connection`.
+- **Each certificate is one node's.** It names its node id as the URI subject alternative name `urn:quorum:node:<id>`.
+  The dialer checks that the node it reached is the node it meant to reach (`its certificate is node 3's, not node 2's`
+  if, say, `QUORUM_PEERS` gives node 2 the wrong address). The acceptor takes the caller's id from its certificate: a
+  `Hello` naming another node is refused (`it says it is node 2 but its certificate is node 3's`). And every node drops
+  a message that names another node as its sender (a vote request for another candidate, entries in another leader's
+  name), so one member's certificate cannot be used to vote or lead as another.
+- At startup a node checks that its own certificate is its own: started with another node's, or with one that names no
+  node, it stops with `the peer certificate is node 2's, but this is node 1`.
 
 So each node's certificate is used as both a server and a client certificate. It needs:
 
-- the `serverAuth` **and** `clientAuth` extended key usages, and
+- the `serverAuth` **and** `clientAuth` extended key usages,
 - every name and address its peers dial it by, as subject alternative names (`DNS:node2` in Docker Compose,
-  `IP:10.0.0.12` for a node listed by address).
+  `IP:10.0.0.12` for a node listed by address), and
+- its node id, as `URI:urn:quorum:node:<id>`. certgen adds it. Certificates certgen made before it did (common name
+  `quorum-node<id>`, no such URI) are still accepted by that common name, so an existing cluster need not be re-keyed.
 
 TLS 1.2 and 1.3, rustls' default cipher suites, ALPN `quorum-raft/1`. A handshake has 10 seconds to finish. The files are
 read once at startup; the node refuses to start, and never falls back to plain TCP, if only some of the three are set,
@@ -181,9 +191,9 @@ peer TLS the node logs a warning that the peer port is plain TCP.
 **Turning it on is all or nothing for a cluster.** A node with peer TLS cannot talk to one without it. Stop every node,
 set the variables on all of them, and start them again (their data is untouched).
 
-**Trust is the CA.** Any holder of a certificate the cluster CA signed is accepted as a cluster member, whatever node id it
-claims. Use a CA for this cluster alone, keep its key off the nodes, and do not reuse the HTTPS API's CA for it if that
-one also signs certificates for other things.
+**Trust is the CA.** Any holder of a certificate the cluster CA signed is accepted as the node that certificate names.
+Whoever holds the CA key can make a certificate for any node id. Use a CA for this cluster alone, keep its key off the
+nodes, and do not reuse the HTTPS API's CA for it if that one also signs certificates for other things.
 
 ### Making node certificates
 
@@ -195,7 +205,7 @@ $env:Path += ";C:\Program Files\Git\usr\bin"
 New-Item -ItemType Directory -Force certs | Out-Null
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout certs/peer-ca.key -out certs/peer-ca.pem -days 825 -subj "/CN=Quorum peer CA"
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout certs/node1.key -out certs/node1.csr -subj "/CN=quorum-node1"
-Set-Content -Encoding ascii certs/node1.ext "subjectAltName=DNS:localhost,DNS:node1,IP:127.0.0.1`nextendedKeyUsage=serverAuth,clientAuth"
+Set-Content -Encoding ascii certs/node1.ext "subjectAltName=DNS:localhost,DNS:node1,IP:127.0.0.1,URI:urn:quorum:node:1`nextendedKeyUsage=serverAuth,clientAuth"
 openssl x509 -req -in certs/node1.csr -CA certs/peer-ca.pem -CAkey certs/peer-ca.key -CAcreateserial -out certs/node1.pem -days 365 -extfile certs/node1.ext
 ```
 
@@ -222,8 +232,9 @@ certificates are valid for the service names `node1`..`node5` the nodes dial eac
   note the expiry date yourself: an expired certificate makes every client refuse the node. Clients are not authenticated
   by certificate (that is what the tokens are for).
 - **Chaos partitions on one host are partial** (see the README's Chaos Testing CLI section); the chaos CLI's `status` speaks HTTPS (`--https`, `--ca`) and sends an API token (`--token` / `QUORUM_TOKEN`).
-- **A peer certificate is not tied to a node id.** Any certificate from the cluster CA is accepted for any node id a peer
-  claims in its `Hello`. That is enough to keep outsiders out, not to stop one compromised member from posing as another.
+- **A compromised member is still a member.** Its certificate cannot pass for another node, but with it a thief can take
+  that node's place: vote and acknowledge as it, and read the log. Revoke it by removing that node from the cluster and
+  replacing the CA (see below).
 - **No certificate revocation.** A leaked node certificate stays valid until it expires; replacing the CA (and every node
   certificate) is the only way to shut it out.
 - **No lockout, rate limit or token expiry.** A caller can try tokens as fast as the node answers; a 64-hex-character token

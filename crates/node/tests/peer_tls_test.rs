@@ -176,7 +176,7 @@ fn a_cluster_that_talks_only_over_mutual_tls_elects_a_leader_and_replicates() {
     let nodes: Vec<Node> = all
         .iter()
         .map(|s| {
-            let certs = ca.write_node(&dir.join(format!("certs{}", s.id)));
+            let certs = ca.write_node(&dir.join(format!("certs{}", s.id)), Some(s.id));
             start(s, &all, &dir, &peer_tls_env(&certs))
         })
         .collect();
@@ -225,12 +225,12 @@ fn a_node_with_a_certificate_from_another_ca_gets_nothing_from_the_cluster() {
     let good: Vec<Node> = all[..2]
         .iter()
         .map(|s| {
-            let certs = ca.write_node(&dir.join(format!("certs{}", s.id)));
+            let certs = ca.write_node(&dir.join(format!("certs{}", s.id)), Some(s.id));
             start(s, &all, &dir, &peer_tls_env(&certs))
         })
         .collect();
     // The intruder trusts the real cluster CA, but its own certificate is from another CA.
-    let rogue_certs = rogue_ca.write_node(&dir.join("certs3"));
+    let rogue_certs = rogue_ca.write_node(&dir.join("certs3"), Some(3));
     std::fs::write(&rogue_certs.0, &ca.ca_pem).unwrap();
     let rogue = start(&all[2], &all, &dir, &peer_tls_env(&rogue_certs));
 
@@ -310,7 +310,7 @@ fn refused_with(envs: &[(&str, &Path)], tag: &str) -> String {
 fn peer_tls_settings_that_cannot_be_used_stop_the_node() {
     let dir = scratch_dir("bad-settings");
     let ca = pki::PeerCa::new("quorum test cluster");
-    let (ca_file, cert, key) = ca.write_node(&dir);
+    let (ca_file, cert, key) = ca.write_node(&dir, Some(1));
     let missing = dir.join("missing.pem");
     let empty = Path::new("");
 
@@ -347,7 +347,7 @@ fn peer_tls_settings_that_cannot_be_used_stop_the_node() {
     assert!(blank.contains("set but empty"), "{blank}");
 
     // A key that is not the certificate's.
-    let (_, other_key) = ca.node();
+    let (_, other_key) = ca.node(Some(1));
     let wrong_key = dir.join("other-key.pem");
     std::fs::write(&wrong_key, &other_key).unwrap();
     let mismatch = refused_with(
@@ -367,6 +367,35 @@ fn peer_tls_settings_that_cannot_be_used_stop_the_node() {
         !mismatch.contains(&body[..20]),
         "the key must never be printed"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_node_given_another_nodes_certificate_or_one_without_a_node_id_does_not_start() {
+    let dir = scratch_dir("wrong-node");
+    let ca = pki::PeerCa::new("quorum test cluster");
+    let envs = |paths: &(PathBuf, PathBuf, PathBuf)| {
+        vec![
+            ("QUORUM_PEER_TLS_CA_FILE", paths.0.clone()),
+            ("QUORUM_PEER_TLS_CERT_FILE", paths.1.clone()),
+            ("QUORUM_PEER_TLS_KEY_FILE", paths.2.clone()),
+        ]
+    };
+
+    // refused_with starts node 1.
+    let node2 = envs(&ca.write_node(&dir.join("node2"), Some(2)));
+    let refs: Vec<(&str, &Path)> = node2.iter().map(|(n, p)| (*n, p.as_path())).collect();
+    let message = refused_with(&refs, "node2-cert");
+    assert!(
+        message.contains("node 2's, but this is node 1"),
+        "{message}"
+    );
+
+    let anonymous = envs(&ca.write_node(&dir.join("anonymous"), None));
+    let refs: Vec<(&str, &Path)> = anonymous.iter().map(|(n, p)| (*n, p.as_path())).collect();
+    let message = refused_with(&refs, "no-id-cert");
+    assert!(message.contains("names no node id"), "{message}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

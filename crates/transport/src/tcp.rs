@@ -15,6 +15,10 @@ pub enum TransportError {
     HandshakeTimeout,
     #[error("cannot verify a peer at {0:?}: no usable host name or IP address in it")]
     BadPeerAddress(String),
+    #[error("the peer's certificate is node {found}'s, not node {expected}'s")]
+    CertificateNodeId { expected: NodeId, found: NodeId },
+    #[error("the peer's certificate cannot be tied to a node: {0}")]
+    CertificateWithoutNodeId(String),
 }
 
 /// What a connection reads and writes: plain TCP, or TLS over TCP.
@@ -30,6 +34,9 @@ pub struct Connection {
     /// The peer this connection talks to, mainly for logging/debugging -
     /// nothing in the wire protocol itself depends on it.
     pub peer_id: Option<NodeId>,
+    /// The node id the peer's certificate is for, on a mutual-TLS connection; `None` on
+    /// plain TCP, where nothing proves who the peer is.
+    certified_id: Option<NodeId>,
 }
 
 impl Connection {
@@ -51,7 +58,20 @@ impl Connection {
         Self {
             stream: Box::new(stream),
             peer_id,
+            certified_id: None,
         }
+    }
+
+    /// Records the node id the peer's certificate proved.
+    pub(crate) fn certified(mut self, id: NodeId) -> Self {
+        self.certified_id = Some(id);
+        self
+    }
+
+    /// The node id the peer proved with its certificate (mutual TLS only). A peer that says
+    /// it is another node (in its `Hello`, or in a message) must not be believed.
+    pub fn certified_node_id(&self) -> Option<NodeId> {
+        self.certified_id
     }
 
     /// Wraps an already-accepted inbound `TcpStream` (from a listener) as a
