@@ -110,6 +110,7 @@ impl Persistence {
         let WalRecovery {
             mut entries,
             discarded_bytes,
+            ..
         } = Wal::recover(&wal_path)?;
         let mut wal = Wal::open(&wal_path)?;
         let before = entries.len();
@@ -442,6 +443,57 @@ mod tests {
         let recovered = Persistence::open(&dir.0).unwrap();
         assert_eq!(recovered.entries.len(), 20);
         assert_eq!(recovered.discarded_wal_bytes, 0);
+    }
+
+    #[test]
+    fn a_log_written_by_an_older_build_opens_and_is_kept_with_checksums_from_then_on() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        // Version 1 of the WAL: [length][entry] records and no header.
+        let mut legacy = Vec::new();
+        for i in 1..=3 {
+            let encoded = bincode::serialize(&entry(2, i, "old")).unwrap();
+            legacy.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+            legacy.extend_from_slice(&encoded);
+        }
+        std::fs::write(dir.0.join(WAL_FILE), &legacy).unwrap();
+
+        let recovered = Persistence::open(&dir.0).unwrap();
+        assert_eq!(recovered.entries.len(), 3);
+        assert_eq!(recovered.hard_state.current_term, 2);
+        let mut p = recovered.persistence;
+        p.append(&entry(2, 4, "new")).unwrap();
+        drop(p);
+
+        assert!(std::fs::read(dir.0.join(WAL_FILE))
+            .unwrap()
+            .starts_with(b"QWAL"));
+        let reopened = Persistence::open(&dir.0).unwrap();
+        assert_eq!(
+            reopened.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn a_damaged_log_record_stops_the_open_instead_of_being_dropped() {
+        let dir = TestDir::new();
+        {
+            let mut p = Persistence::open(&dir.0).unwrap().persistence;
+            p.append_batch(&[entry(1, 1, "a"), entry(1, 2, "b"), entry(1, 3, "c")])
+                .unwrap();
+        }
+        let path = dir.0.join(WAL_FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x40;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let error = Persistence::open(&dir.0)
+            .err()
+            .expect("must refuse to open");
+        assert!(error.to_string().contains("fails its checksum"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "file untouched");
     }
 
     #[test]

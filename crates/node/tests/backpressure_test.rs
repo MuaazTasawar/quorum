@@ -296,18 +296,32 @@ async fn a_node_that_died_mid_write_restarts_and_catches_up() {
 
     cluster.crash(follower).await;
 
-    // Simulate the process dying half-way through writing the next record: a length
-    // prefix promising 64 bytes, followed by only a few of them.
+    // Simulate the process dying half-way through writing the next record: the start
+    // of a real record (taken from a scratch WAL), cut off part-way through its entry.
     {
         use std::io::Write;
-        let mut torn = Vec::new();
-        torn.extend_from_slice(&64u32.to_le_bytes());
-        torn.extend_from_slice(&[0xAB; 9]);
+        let scratch = std::env::temp_dir().join(format!(
+            "quorum-torn-record-{}-{}",
+            std::process::id(),
+            log_len
+        ));
+        let _ = std::fs::remove_file(&scratch);
+        Wal::open(&scratch)
+            .unwrap()
+            .append(&raft_core::LogEntry {
+                term: 1,
+                index: log_len + 1,
+                command: vec![0xAB; 64],
+            })
+            .unwrap();
+        let whole = std::fs::read(&scratch).unwrap();
+        let _ = std::fs::remove_file(&scratch);
+        let torn = &whole[8..whole.len() - 30]; // no header; the entry cut short
         std::fs::OpenOptions::new()
             .append(true)
             .open(cluster.wal_path(follower))
             .unwrap()
-            .write_all(&torn)
+            .write_all(torn)
             .unwrap();
     }
     assert!(

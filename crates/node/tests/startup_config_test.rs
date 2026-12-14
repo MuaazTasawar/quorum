@@ -209,6 +209,32 @@ fn a_second_node_on_the_same_storage_directory_refuses_to_start() {
     );
 }
 
+#[test]
+fn a_node_whose_log_has_a_damaged_record_refuses_to_start_and_says_where() {
+    let dir = scratch_dir("damaged-wal");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A WAL in the current format whose only record does not match its checksum.
+    let mut wal = b"QWAL".to_vec();
+    wal.extend_from_slice(&2u32.to_le_bytes());
+    // [length 3][a checksum that is not the length's][entry checksum][entry]
+    wal.extend_from_slice(&3u32.to_le_bytes());
+    wal.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    wal.extend_from_slice(&0u32.to_le_bytes());
+    wal.extend_from_slice(&[1, 2, 3]);
+    std::fs::write(dir.join("wal.log"), &wal).unwrap();
+
+    let child = spawn_node(&dir, None);
+    let (status, message) = exit_with_message(child, "a node with a damaged WAL");
+    let after = std::fs::read(dir.join("wal.log")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!status.success());
+    assert!(
+        message.contains("record at byte 8 fails its checksum"),
+        "{message:?}"
+    );
+    assert_eq!(after, wal, "the damaged log is left for inspection");
+}
+
 // ---- API authentication ----------------------------------------------------------
 
 fn write_tokens(tag: &str, text: &str) -> PathBuf {

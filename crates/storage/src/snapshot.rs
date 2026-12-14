@@ -1,3 +1,4 @@
+use crate::checksum::crc32;
 use crate::kv_store::KvStore;
 use raft_core::Membership;
 use serde::{Deserialize, Serialize};
@@ -85,19 +86,6 @@ pub enum SnapshotError {
     Truncated { expected: u64, found: u64 },
     #[error("snapshot file is corrupt: checksum mismatch")]
     ChecksumMismatch,
-}
-
-/// CRC-32 (IEEE 802.3), bit by bit. Snapshots are written rarely and read once at
-/// startup, so a table or a dependency would buy nothing.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
-    }
-    !crc
 }
 
 /// Encodes a snapshot into the bytes of a snapshot file: a magic number, a format
@@ -276,12 +264,6 @@ mod tests {
             value: vec![0, 159, 146, 150, 255],
         });
         store
-    }
-
-    #[test]
-    fn crc32_matches_the_standard_check_value() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b""), 0);
     }
 
     #[test]

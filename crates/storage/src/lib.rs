@@ -1,3 +1,4 @@
+mod checksum;
 pub mod hard_state;
 pub mod keys;
 pub mod kv_store;
@@ -20,4 +21,4 @@ pub use snapshot::{
     decode_snapshot, encode_snapshot, load_snapshot, peek_snapshot_metadata, save_snapshot,
     write_snapshot_bytes, SnapshotError, SnapshotMetadata, SNAPSHOT_FILE, SNAPSHOT_FORMAT_VERSION,
 };
-pub use wal::{Wal, WalError, WalRecovery};
+pub use wal::{Wal, WalError, WalFormat, WalRecovery, WAL_FORMAT_VERSION};

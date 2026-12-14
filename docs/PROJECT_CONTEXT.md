@@ -395,6 +395,19 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Time-based session expiry NOT done here: the session table is replicated state, so expiry must be decided identically on
   every node, which needs a leader-assigned time in log entries (log + snapshot format change). Its own phase.
 
+## Phase 38 (done): per-record WAL checksums (695 tests)
+- WAL version 2: 8-byte header "QWAL" + u32 2, then [len][crc32(len)][crc32(entry)][entry] (12-byte frame). Version 1
+  (headerless [len][entry]) still read by recover/replay; Wal::open rewrites it as v2 (temp file + rename, not counted as a
+  sync). The header goes out with the first batch (same write and fsync), so an opened-but-unused WAL stays 0 bytes and the
+  sync counts tests rely on are unchanged. Unknown version -> UnsupportedVersion, file untouched.
+- Why the length has its own CRC: a damaged length pointing past EOF looked exactly like a torn write and recovery would have
+  cut off every record after it (acknowledged ones too). Now a sound length that runs past EOF is the only "cut short" case.
+- Torn vs corrupt: a record failing a check is torn only if from a 512-byte sector boundary inside it to EOF everything is zero
+  (unwritten_tail): what a crash leaves after the file grew but before the data landed. Everything else: WalError::Checksum
+  {offset, after_index}, node refuses to start, file untouched. A partial header ("QWA") is a torn first write.
+- crc32 moved to storage::checksum (table built at compile time; snapshots use it too). LogEntry now derives PartialEq/Eq.
+- Test fakes of a torn write must be a PREFIX of a real record now (a length followed by junk is corruption).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -404,7 +417,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 34 reliable timing-sensitive tests (done) | 35 Docker end to end: chaos + bench on Compose (done)
 36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
-38 per-record WAL checksums | 39 peer certificates tied to node ids | 40 snapshots off the event loop, streamed
+38 per-record WAL checksums (done) | 39 peer certificates tied to node ids | 40 snapshots off the event loop, streamed
 41 certificate reload without restart | 42 time-based session expiry (leader-assigned time in log entries)
 
 ## How we work
@@ -468,5 +481,5 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 A dead member pins the leader's log until it is removed; snapshot work runs inside the event loop (writing, decoding a received one,
 and the leader reading the file all stall it in proportion to state size + fsync); a snapshot is held fully in memory while being sent or
 received (1 GiB cap) and a transfer interrupted by a restart starts over; transfer is stop-and-wait (one chunk per round trip);
-WAL has no per-record checksums; no TLS/auth; the SDK has no request de-duplication (hence no automatic retry of unknown writes); chaos CLI is Windows and 3-node only.
+no TLS/auth; the SDK has no request de-duplication (hence no automatic retry of unknown writes); chaos CLI is Windows and 3-node only.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

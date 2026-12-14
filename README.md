@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-677_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-695_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -64,12 +64,12 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Linearizable reads** via the ReadIndex protocol (§6.4 of the dissertation): a leader proves it is still the leader with a heartbeat round before answering. Fast, possibly-stale local reads are an explicit opt-in.
 - **Membership changes** through the log: single-server add/remove, with new nodes catching up as non-voting **learners** before they count toward a majority.
 - **Log compaction**: automatic snapshots, log trimming, and chunked **InstallSnapshot** transfer to followers that fall behind the compacted prefix.
-- **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
+- **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), a checksum on every record, torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
 - **Pure core**: `raft-core` performs zero I/O. No sockets, no timers, no disk. Its logic is deterministic functions over plain data, unit-tested in isolation.
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **677 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **695 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -86,7 +86,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Current-term-only commit rule | ✅ | §5.4.2 |
 | Leader no-op on election | ✅ | §8, found via an integration test (see [below](#bugs-this-project-found-and-fixed)) |
 | Persisted `current_term` / `voted_for` | ✅ | `fsync`ed before any vote or acknowledgement |
-| Write-ahead log, group commit | ✅ | One `fsync` per batch (`QUORUM_MAX_BATCH`), torn-tail recovery |
+| Write-ahead log, group commit | ✅ | One `fsync` per batch (`QUORUM_MAX_BATCH`), CRC-32 on every record, torn-tail recovery |
 | Linearizable reads (ReadIndex) | ✅ | Default; `QUORUM_LOCAL_READS=true` opts into fast, possibly stale reads |
 | Request deadlines + `outcome_unknown` | ✅ | Pending writes fail fast when leadership is lost |
 | Backpressure | ✅ | Bounded queues, `503` + `Retry-After` |
@@ -562,13 +562,18 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 ### WAL record format and recovery
 
 ```text
- ┌──────────────────┬─────────────────────────────────────────────┐
- │ length: u32 (LE) │ bincode( LogEntry { term, index, command } ) │   ... repeated
- └──────────────────┴─────────────────────────────────────────────┘
+ header (once):  "QWAL" │ version: u32 = 2
+ ┌─────────────┬──────────────────┬─────────────────┬─────────────────────────────────────────────┐
+ │ length: u32 │ CRC-32 of length │ CRC-32 of entry │ bincode( LogEntry { term, index, command } ) │  ... repeated
+ └─────────────┴──────────────────┴─────────────────┴─────────────────────────────────────────────┘
+ all integers little-endian
 ```
 
 - **Group commit:** a batch of up to `QUORUM_MAX_BATCH` entries is written and made durable with **one** `fsync`.
-- **Torn tail:** a record cut short by a crash at the very end of the file is dropped on recovery (it was never acknowledged). Corruption anywhere else stops the node instead of silently losing data.
+- **Checksums:** every record carries a CRC-32 of its entry, and its length has a CRC-32 of its own. A damaged length could otherwise pass for a crash: pointing past the end of the file, it would look like an unfinished write, and recovery would cut off every record after it.
+- **Torn tail:** the end of the last write, cut short by a crash, is dropped on recovery (it was never acknowledged): a record that runs past the end of the file, or one that fails its checksum where the rest of the file, from a 512-byte sector boundary on, was never written (reads as zeros).
+- **Corruption stops the node:** any other checksum mismatch, or an entry that does not decode, refuses startup with the byte offset and the last good index, and leaves the file untouched for inspection. Replace the node (remove it, add a new one) or restore its data directory.
+- **Version 1 files** (no header, `[length][entry]` records, from older builds) are still read, and rewritten in version 2 the first time the node opens them. A version 2 file is not readable by older builds.
 - **Truncation and compaction** rewrite through a temp file + `fsync` + atomic rename, so a crash leaves either the old or the new file, never a hybrid.
 - **Gaps are errors:** recovery refuses a log that does not start right after the snapshot or has holes.
 
@@ -781,7 +786,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **677 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **695 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1163,7 +1168,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - **Snapshot format 2 is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **Snapshot work runs inside the event loop.** Writing, decoding and sending a snapshot stalls the node in proportion to state size, and a snapshot is held fully in memory while transferred (1 GiB cap). Transfer is stop-and-wait, one chunk per round trip.
 - **A dead member pins the leader's log** (it will not compact past it) until the member is removed.
-- **No per-record checksums in the WAL**; a torn tail is detected by framing, not by checksum.
+- **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
 - **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
 - **Local partitions are partial.** On one host, iptables cannot tell which process opened a connection and Windows Firewall ignores loopback; the Docker backend is the real partition. macOS local partitions and Windows pause are not supported.
 
@@ -1193,7 +1198,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Docker end to end: chaos and benchmarks against the Compose cluster, with and without peer mutual TLS
 - [x] Readable certificate errors in the logs
 - [x] A lock on the storage directory and a separate heartbeat setting
-- [ ] Per-record checksums in the WAL
+- [x] Per-record checksums in the WAL
 - [ ] Peer certificates tied to node ids
 - [ ] Snapshots built and sent off the event loop, as a stream
 - [ ] Certificate reload without a restart
@@ -1213,6 +1218,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 | `503`/`504` with `outcome_unknown: true` | Leadership lost or deadline passed mid-write | Read the key to find out whether it applied |
 | Many test failures right after a rebuild | Machine busy (antivirus scanning new binaries) | Rerun; exclude `target/` and `%TEMP%` from real-time scanning |
 | `LNK1207` on Windows | Stale PDB | `Stop-Process -Name mspdbsrv`, then `cargo clean -p node` |
+| Node exits with "corrupt WAL: the record at byte N fails its checksum" | The log file was damaged on disk (bad sector, failing drive) | Check the disk; replace the node (remove it from the cluster, add a new one) or restore its data directory. Do not delete the WAL and restart under the same id: the node could forget votes and entries it acknowledged |
 | `chaos partition` has no effect | Not elevated, wrong backend, or Windows loopback (never filtered) | Run as root / Administrator; use `--cluster compose` for nodes in Docker or on one Windows machine |
 
 ---
@@ -1223,7 +1229,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **677** |
+| Tests | **695** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

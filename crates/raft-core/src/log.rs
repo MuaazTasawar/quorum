@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 /// A single entry in the replicated log. `command` is opaque bytes at this layer -
 /// raft-core doesn't know or care that it's a KV Put/Delete; that's the storage
 /// crate's state machine's job to interpret once the entry is committed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     /// The term in which this entry was created by a leader. Used for the
     /// log-matching property: two entries with the same (index, term) are
