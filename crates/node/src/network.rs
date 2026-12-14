@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use transport::{Connection, PeerTls, TransportError};
+use transport::{certificate_problem, Connection, PeerTls, TransportError};
 
 /// Dials a peer: plain TCP, or mutual TLS when `tls` is set.
 async fn dial(
@@ -26,6 +26,13 @@ async fn accept(stream: TcpStream, tls: Option<&PeerTls>) -> Result<Connection, 
         None => Connection::from_stream(stream, None),
     }
 }
+
+/// How long to wait before dialing a peer again after it could not be reached.
+const RETRY_UNREACHABLE: Duration = Duration::from_millis(500);
+/// ... and after a certificate problem, which only a configuration change fixes.
+const RETRY_CERTIFICATE_PROBLEM: Duration = Duration::from_secs(5);
+/// How often an unchanged certificate problem is warned about again.
+const REPEAT_CERTIFICATE_WARNING: Duration = Duration::from_secs(30);
 
 /// Spawns one long-lived task per outbound peer connection. Retries with a
 /// fixed backoff if the peer isn't reachable yet (common at cluster startup,
@@ -52,20 +59,36 @@ pub fn spawn_outbound(
     let (tx, mut rx) = mpsc::channel::<RpcMessage>(capacity);
 
     tokio::spawn(async move {
+        // The certificate problem last warned about, and when: repeated, but not twice a second.
+        let mut warned: Option<(String, tokio::time::Instant)> = None;
         loop {
             let conn = loop {
+                let mut backoff = RETRY_UNREACHABLE;
                 match dial(&addr, peer_id, tls.as_deref()).await {
                     Ok(mut c) => {
                         if c.send(&RpcMessage::Hello(self_id)).await.is_ok() {
                             info!(peer_id, %addr, "connected to peer");
+                            warned = None;
                             break c;
                         }
                     }
-                    Err(e) => {
-                        debug!(peer_id, %addr, error = %e, "peer unreachable, retrying");
-                    }
+                    Err(e) => match certificate_problem(&e) {
+                        // Not the network: a misconfiguration that retrying will not fix. Say
+                        // what is wrong where an operator will see it, and retry less often.
+                        Some(problem) => {
+                            backoff = RETRY_CERTIFICATE_PROBLEM;
+                            let due = warned.as_ref().is_none_or(|(last, at)| {
+                                *last != problem || at.elapsed() >= REPEAT_CERTIFICATE_WARNING
+                            });
+                            if due {
+                                warn!(peer_id, %addr, %problem, "cannot talk to peer: certificate problem");
+                                warned = Some((problem, tokio::time::Instant::now()));
+                            }
+                        }
+                        None => debug!(peer_id, %addr, error = %e, "peer unreachable, retrying"),
+                    },
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(backoff).await;
             };
 
             if let Err(e) = drive_outbound(conn, &mut rx, peer_id, &inbox_tx).await {
@@ -131,7 +154,10 @@ pub async fn run_accept_loop(
             let mut conn = match accept(stream, tls.as_deref()).await {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!(%peer_addr, error = %e, "refused a peer connection");
+                    match certificate_problem(&e) {
+                        Some(problem) => warn!(%peer_addr, %problem, "refused a peer connection"),
+                        None => warn!(%peer_addr, error = %e, "refused a peer connection"),
+                    }
                     return;
                 }
             };

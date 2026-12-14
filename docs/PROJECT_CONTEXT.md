@@ -254,7 +254,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Reading an existing CA uses rcgen's x509-parser feature (CertificateParams::from_ca_cert_pem, then self_signed with the CA
   key as the issuer: same name + key as the real ca.pem). Cargo.lock gained x509-parser and its deps: commit it.
 - docker-compose.tls.yml: overlay that mounts certs/ca.pem + certs/nodeN.{pem,key} (never ca.key) and sets QUORUM_PEER_TLS_*.
-  Validated with `docker compose config`; NOT run end to end in Docker.
+  Validated with `docker compose config`; run end to end in Phase 36.
 - Tests (+10 on Windows, +11 on Linux incl. key permissions): generated cluster talks over real mTLS (transport PeerTls),
   node added later is trusted (proves the re-derived issuer), other CA refused, --no-local cert refused for 127.0.0.1, no
   overwrite without --force, missing CA, mismatched CA key, node cert as CA, name validation, days/counts.
@@ -363,7 +363,26 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   in a container 38-118 ms (dd oflag=dsync), GET /health through port forwarding 30-320 ms. Failover 2.7-3.2 s
   without a session (16 unknown), 1.5 s with one (0). docker kill takes ~4 s to return on Docker Desktop.
 - The image has no HTTP client, so in-network latency could not be measured without pulling another image.
-- Still not run end to end: docker-compose.tls.yml (peer mTLS overlay).
+- docker-compose.tls.yml was then run end to end in Phase 36.
+
+## Phase 36 (done): peer mutual TLS on Docker, end to end
+- certgen cluster --nodes 5 --out certs, then compose with the TLS overlay: nodes log "mutual TLS is on for the Raft peer
+  port"; kill / pause / partition of the leader each elected another, writes made during each read back, all nodes ended
+  at the same commit index. A node given a certificate from ANOTHER CA (a scratch compose override, not in the repo) was
+  shut out, the other four kept working; given its own certificate back it rejoined and caught up.
+- Found and fixed: (1) chaos status said "ok" with that node shut out: assess() now reports up nodes that do not follow
+  the one clear leader (sole_leader), with how far behind, and counts them against the spare (test + mutation check).
+  (2) The log said only "received fatal alert: DecryptError" and the dialer, which knows the cause, logged at debug:
+  transport::certificate_problem() turns a rustls error into words (not signed by this cluster's CA / not issued for
+  the name / expired / not allowed for this use / no certificate / it rejected this node's certificate); the dialer
+  warns (repeat at most every 30 s) and retries every 5 s instead of 500 ms; the acceptor logs the problem. Two certgen
+  CAs share a name, so a foreign certificate fails as BadSignature, not UnknownIssuer (both covered by a test).
+  (3) certgen cluster printed node 1's "wrote" line twice and "nodes 2..=N" (and "2..=1" for one node): now each file
+  once and "nodes 2 to N" / "node 2" / nothing (test).
+- A follower answers a write with 200 and "applied":false (documented): a script must check "applied", not the status.
+- TLS vs plain on Docker: no reliable difference (runs vary by 40%); TLS at most ~20% slower for writes.
+- The E: HDD began reporting bad blocks (255 events, 16 uncorrected read errors): the repo moved to C:\Goooo\quorum
+  (fresh clone + the uncommitted work as a patch). Keep working there.
 
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
@@ -372,6 +391,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 31 seeded simulation + linearizability checker (done) | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count, done)
 33 benchmarks: load generator, throughput / p99 / failover numbers (done)
 34 reliable timing-sensitive tests (done) | 35 Docker end to end: chaos + bench on Compose (done)
+36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

@@ -179,6 +179,59 @@ pub fn server_name_of(addr: &str) -> Result<ServerName<'static>, TransportError>
     ServerName::try_from(host.to_string()).map_err(|_| bad())
 }
 
+/// Why a peer TLS handshake failed, in an operator's words, when the reason is trust (a
+/// certificate) rather than the network; `None` for anything else (refused, timed out, ...).
+///
+/// A certificate problem is a misconfiguration that retrying will not fix, so it deserves a
+/// warning, unlike a peer that is simply not up yet. The side that checks a certificate knows
+/// exactly what is wrong with it; the side whose certificate was refused only gets a TLS alert.
+pub fn certificate_problem(error: &TransportError) -> Option<String> {
+    use rustls::{AlertDescription as Alert, CertificateError as Cert, Error};
+    let TransportError::Io(io) = error else {
+        return None;
+    };
+    let tls = io.get_ref()?.downcast_ref::<Error>()?;
+    let problem = match tls {
+        Error::InvalidCertificate(why) => match why {
+            Cert::UnknownIssuer | Cert::BadSignature => {
+                "its certificate is not signed by this cluster's CA".to_string()
+            }
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => {
+                "its certificate is not issued for the name it was reached by (see QUORUM_PEERS)"
+                    .to_string()
+            }
+            Cert::Expired
+            | Cert::ExpiredContext { .. }
+            | Cert::NotValidYet
+            | Cert::NotValidYetContext { .. } => {
+                "its certificate has expired or is not valid yet".to_string()
+            }
+            Cert::InvalidPurpose | Cert::InvalidPurposeContext { .. } => {
+                "its certificate is not allowed for this use (a node certificate needs both \
+                 serverAuth and clientAuth)"
+                    .to_string()
+            }
+            other => format!("its certificate was rejected ({other:?})"),
+        },
+        Error::NoCertificatesPresented => "it presented no certificate".to_string(),
+        Error::AlertReceived(
+            alert @ (Alert::BadCertificate
+            | Alert::UnknownCA
+            | Alert::DecryptError
+            | Alert::CertificateExpired
+            | Alert::CertificateUnknown
+            | Alert::UnsupportedCertificate
+            | Alert::CertificateRequired
+            | Alert::AccessDenied),
+        ) => format!(
+            "it rejected this node's certificate ({alert:?}); most likely the two nodes do not \
+             share a cluster CA"
+        ),
+        _ => return None,
+    };
+    Some(problem)
+}
+
 impl Connection {
     /// Dials a peer and completes a mutual-TLS handshake with it: the peer must hold a
     /// certificate from the cluster CA valid for the host in `addr`, and is shown ours.
@@ -382,6 +435,60 @@ mod tests {
         let client = peer_tls(&ours, &["127.0.0.1"]);
         let result = Connection::connect_tls(&format!("127.0.0.1:{port}"), None, &client).await;
         assert!(result.is_err(), "an impostor node must not be talked to");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_from_another_ca_is_explained_on_both_sides() {
+        // Same name as ours, as two certgen CAs are: the check then fails on the signature.
+        for theirs_name in ["impostor", "cluster"] {
+            let ours = ca("cluster");
+            let theirs = ca(theirs_name);
+            let (port, server) = serve_one(peer_tls(&theirs, &["127.0.0.1"])).await;
+            let client = peer_tls(&ours, &["127.0.0.1"]);
+            let dialed = Connection::connect_tls(&format!("127.0.0.1:{port}"), None, &client).await;
+            let dialer_saw = certificate_problem(&dialed.err().unwrap()).unwrap();
+            assert_eq!(
+                dialer_saw, "its certificate is not signed by this cluster's CA",
+                "CA named {theirs_name}"
+            );
+            // The node with the foreign certificate only learns that it was refused.
+            let server_saw = certificate_problem(&server.await.unwrap().unwrap_err()).unwrap();
+            assert!(
+                server_saw.starts_with("it rejected this node's certificate"),
+                "{server_saw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_for_another_name_is_explained() {
+        let ca = ca("cluster");
+        let (port, _server) = serve_one(peer_tls(&ca, &["node7.internal"])).await;
+        let client = peer_tls(&ca, &["127.0.0.1"]);
+        let error = Connection::connect_tls(&format!("127.0.0.1:{port}"), None, &client)
+            .await
+            .err()
+            .unwrap();
+        assert!(certificate_problem(&error)
+            .unwrap()
+            .contains("not issued for the name it was reached by"));
+    }
+
+    #[tokio::test]
+    async fn network_failures_are_not_certificate_problems() {
+        let ca = ca("cluster");
+        let client = peer_tls(&ca, &["127.0.0.1"]);
+        let closed = {
+            let listener = bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let refused = Connection::connect_tls(&format!("127.0.0.1:{closed}"), None, &client)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(certificate_problem(&refused), None);
+        assert_eq!(certificate_problem(&TransportError::HandshakeTimeout), None);
+        assert_eq!(certificate_problem(&TransportError::ConnectionClosed), None);
     }
 
     #[tokio::test]

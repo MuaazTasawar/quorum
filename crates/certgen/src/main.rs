@@ -150,7 +150,13 @@ fn run(command: Command) -> anyhow::Result<Vec<String>> {
         } => {
             let out = out.unwrap_or_else(|| ca_dir.clone());
             let node = make_node(&ca_dir, &out, id, &names, days, force)?;
-            Ok(node_report(&ca_dir.join("ca.pem"), id, &node))
+            let mut lines = vec![format!(
+                "wrote {} and {}",
+                node.cert.display(),
+                node.key.display()
+            )];
+            lines.extend(node_report(&ca_dir.join("ca.pem"), id, &node));
+            Ok(lines)
         }
         Command::Cluster {
             nodes,
@@ -185,10 +191,18 @@ fn run(command: Command) -> anyhow::Result<Vec<String>> {
                     key: out.join("node1.key"),
                 },
             ));
-            lines.push(format!(
-                "(and the same for nodes 2..={nodes} with their own files); keep {} safe",
-                ca.key.display()
-            ));
+            let others = match nodes {
+                1 => None,
+                2 => Some("node 2".to_string()),
+                n => Some(format!("nodes 2 to {n}")),
+            };
+            lines.push(match others {
+                Some(others) => format!(
+                    "(and the same for {others} with their own files); keep {} safe",
+                    ca.key.display()
+                ),
+                None => format!("keep {} safe", ca.key.display()),
+            });
             Ok(lines)
         }
     }
@@ -197,7 +211,6 @@ fn run(command: Command) -> anyhow::Result<Vec<String>> {
 /// The settings that use a node's files.
 fn node_report(ca: &Path, id: u32, node: &Written) -> Vec<String> {
     vec![
-        format!("wrote {} and {}", node.cert.display(), node.key.display()),
         format!("node {id}, peer mutual TLS:"),
         format!("  QUORUM_PEER_TLS_CA_FILE={}", ca.display()),
         format!("  QUORUM_PEER_TLS_CERT_FILE={}", node.cert.display()),
@@ -500,6 +513,35 @@ mod tests {
             std::env::temp_dir().join(format!("quorum-certgen-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn the_cluster_report_names_each_file_once_and_the_other_nodes_in_words() {
+        for (nodes, last) in [
+            (1, "keep "),
+            (2, "(and the same for node 2 with their own files); keep "),
+            (
+                5,
+                "(and the same for nodes 2 to 5 with their own files); keep ",
+            ),
+        ] {
+            let dir = scratch(&format!("report-{nodes}"));
+            let lines = run(parse(&[
+                "cluster",
+                "--nodes",
+                &nodes.to_string(),
+                "--out",
+                dir.to_str().unwrap(),
+            ]))
+            .unwrap();
+            let node1 = lines.iter().filter(|l| l.contains("node1.pem and")).count();
+            assert_eq!(node1, 1, "{lines:#?}");
+            let wrote = lines.iter().filter(|l| l.starts_with("wrote ")).count();
+            assert_eq!(wrote, nodes as usize + 1, "the CA and each node, once");
+            assert!(lines.last().unwrap().starts_with(last), "{lines:#?}");
+            assert!(!lines.iter().any(|l| l.contains("..=")));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn parse(args: &[&str]) -> Command {

@@ -119,6 +119,28 @@ pub fn assess(rows: &[Row]) -> Vec<String> {
         .filter_map(|r| r.health.as_ref().ok().map(|h| (r, h)))
         .collect();
     let majority = rows.len() / 2 + 1;
+    // Nodes that answer but do not follow the one clear leader (cut off from it, or unable to
+    // talk to it, e.g. a peer certificate from another CA): up, yet no help to a majority.
+    let leader = sole_leader(&up);
+    let lost: Vec<(u32, u64)> = match leader {
+        Some((id, leader_health)) => up
+            .iter()
+            .filter(|(r, h)| r.id != id && h.leader_hint != Some(id))
+            .map(|(r, h)| {
+                (
+                    r.id,
+                    leader_health.commit_index.saturating_sub(h.commit_index),
+                )
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let working = up.len() - lost.len();
+    let spare = |working: usize| match working.checked_sub(majority) {
+        None => "without them no majority can commit writes".to_string(),
+        Some(0) => "one more failure stops all writes".to_string(),
+        Some(n) => format!("the cluster can lose {n} more before writes stop"),
+    };
     if up.len() < majority {
         findings.push(format!(
             "PROBLEM: only {} of {} nodes answered; without a majority no writes can commit",
@@ -132,13 +154,18 @@ pub fn assess(rows: &[Row]) -> Vec<String> {
             .filter(|r| r.health.is_err())
             .map(|r| r.id)
             .collect();
-        let spare = up.len() - majority;
         findings.push(format!(
             "degraded: node(s) {down:?} did not answer; {}",
-            match spare {
-                0 => "one more failure stops all writes".to_string(),
-                n => format!("the cluster can lose {n} more before writes stop"),
-            }
+            spare(working)
+        ));
+    }
+    if let (Some((id, _)), false) = (leader, lost.is_empty()) {
+        let ids: Vec<u32> = lost.iter().map(|(n, _)| *n).collect();
+        let behind = lost.iter().map(|(_, b)| *b).max().unwrap_or(0);
+        findings.push(format!(
+            "degraded: node(s) {ids:?} answer but do not follow leader {id} ({behind} entries behind): \
+             cut off from it, or unable to talk to it (a peer certificate from another CA?); {}",
+            spare(working)
         ));
     }
     let mut leaders_by_term: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
@@ -190,6 +217,22 @@ pub fn assess(rows: &[Row]) -> Vec<String> {
         }
     }
     findings
+}
+
+/// The leader, when exactly one node claims to lead the newest term any node claims.
+fn sole_leader<'a>(up: &[(&Row, &'a Health)]) -> Option<(u32, &'a Health)> {
+    let newest = up
+        .iter()
+        .filter(|(_, h)| h.role == "Leader")
+        .map(|(_, h)| h.current_term)
+        .max()?;
+    let mut leaders = up
+        .iter()
+        .filter(|(_, h)| h.role == "Leader" && h.current_term == newest);
+    match (leaders.next(), leaders.next()) {
+        (Some((row, health)), None) => Some((row.id, *health)),
+        _ => None,
+    }
 }
 
 /// The table, one line per node.
@@ -281,6 +324,40 @@ mod tests {
             assess(&three)[0],
             "degraded: node(s) [3] did not answer; one more failure stops all writes"
         );
+    }
+
+    #[test]
+    fn a_node_that_answers_but_does_not_follow_the_leader_is_reported() {
+        // Node 5 is up but shut out (say, a peer certificate from another CA): no leader known,
+        // stuck behind. It cannot help a majority, so it counts against the spare.
+        let mut shut_out = health("Follower", 4);
+        shut_out.leader_hint = None;
+        shut_out.commit_index = 3;
+        let five = [
+            row(1, Ok(health("Leader", 4))),
+            row(2, Ok(health("Follower", 4))),
+            row(3, Ok(health("Follower", 4))),
+            row(4, Ok(health("Follower", 4))),
+            row(5, Ok(shut_out.clone())),
+        ];
+        assert_eq!(
+            assess(&five),
+            [
+                "degraded: node(s) [5] answer but do not follow leader 1 (7 entries behind): \
+                 cut off from it, or unable to talk to it (a peer certificate from another CA?); \
+                 the cluster can lose 1 more before writes stop",
+                "ok: node 1 leads term 4"
+            ]
+        );
+        // Together with a dead node, the spare counts both.
+        let three = [
+            row(1, Ok(health("Leader", 4))),
+            row(2, Err("unreachable (timed out)".into())),
+            row(3, Ok(shut_out)),
+        ];
+        let findings = assess(&three);
+        assert!(findings[0].ends_with("did not answer; without them no majority can commit writes"));
+        assert!(findings[1].starts_with("degraded: node(s) [3] answer but do not follow leader 1"));
     }
 
     #[test]

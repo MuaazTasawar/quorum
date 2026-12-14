@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-665_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-670_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **665 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **670 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -780,7 +780,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **665 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **670 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -843,6 +843,10 @@ docker compose ps
 - **`restart: "no"`** is deliberate: a killed node stays down so you can watch the survivors elect a new leader. `docker compose start nodeN` brings it back, and its named volume means it rejoins with its log intact.
 - `docker compose down -v` removes the containers **and** the data volumes.
 - **Peer mutual TLS:** `cargo run -p certgen -- cluster --nodes 5 --out certs`, then `docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build`. Each node gets the CA certificate and its own certificate and key (never the CA key).
+  Run end to end: the nodes log `mutual TLS is on for the Raft peer port`, and kill, pause and partition behave as
+  without TLS. A node given a certificate from another CA is shut out while the other four carry on, and the logs say
+  why in words: the node that checks a certificate logs `its certificate is not signed by this cluster's CA`, the node
+  that was refused logs `it rejected this node's certificate (...); most likely the two nodes do not share a cluster CA`.
 
 ---
 
@@ -975,6 +979,13 @@ for example:
 ```text
 degraded: node(s) [3] did not answer; the cluster can lose 1 more before writes stop
 ok: node 1 leads term 4
+```
+
+A node that answers but does not follow the leader (cut off from it, or holding a peer certificate from another CA)
+is no help to a majority either, and is reported the same way:
+
+```text
+degraded: node(s) [5] answer but do not follow leader 2 (277 entries behind): cut off from it, or unable to talk to it (a peer certificate from another CA?); the cluster can lose 1 more before writes stop
 ```
 
 **Which cluster** (`--cluster` or `QUORUM_CHAOS_CLUSTER`): `local:N` is the
@@ -1203,7 +1214,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **665** |
+| Tests | **670** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

@@ -124,6 +124,23 @@ The same pattern as natively: an election timeout of 1-2 s, then the SDK finds t
 every write in flight at the crash is left "unknown", with one none is. `docker kill` itself took about 4 s to return
 on Docker Desktop, and the stall is timed from its return, so these stalls may be slightly understated.
 
+### With peer mutual TLS
+
+The same cluster with [`docker-compose.tls.yml`](../docker-compose.tls.yml) (certificates from `certgen`), measured
+in alternation with the plain cluster, two 20 s runs of each, on a quieter machine than the table above (so all of
+these numbers are higher than it):
+
+| Workload | Clients | Plain TCP | Mutual TLS |
+|---|---:|---:|---:|
+| Writes | 16 | 97-112 /s | 84-99 /s |
+| Writes | 64 | 260-423 /s | 223-353 /s |
+| Linearizable reads | 16 | 548-897 /s | 642-706 /s |
+
+Two runs of the same setup differed by up to 40%, more than any gap between the two columns, so this measures no
+reliable cost: TLS is at most about 20% slower for writes here. Peer TLS encrypts only the traffic between the nodes
+(the clients' HTTP API stays plain HTTP in this overlay); a read adds one small heartbeat round between them and no
+disk flush, and shows no difference beyond the noise.
+
 ## Reproducing
 
 ```bash
