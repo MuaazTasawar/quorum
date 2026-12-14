@@ -33,6 +33,7 @@ fn spawn_node_with(dir: &Path, envs: &[(&str, &str)]) -> Child {
         .env("QUORUM_STORAGE_DIR", dir)
         .env_remove("QUORUM_PEERS")
         .env_remove("QUORUM_ELECTION_TIMEOUT_MS")
+        .env_remove("QUORUM_HEARTBEAT_MS")
         .env_remove("QUORUM_TOKENS_FILE")
         .env_remove("QUORUM_AUTH_PROTECT_OBSERVABILITY")
         .stdout(Stdio::piped())
@@ -143,6 +144,69 @@ fn a_nonsense_election_timeout_stops_the_node_from_starting() {
             "{bad:?}: the error should name the variable, got {message:?}"
         );
     }
+}
+
+#[test]
+fn the_heartbeat_variable_reaches_the_running_node() {
+    let dir = scratch_dir("heartbeat");
+    let mut child = spawn_node_with(
+        &dir,
+        &[
+            ("QUORUM_ELECTION_TIMEOUT_MS", "1000"),
+            ("QUORUM_HEARTBEAT_MS", "100"),
+        ],
+    );
+    let line = election_timing_line(&mut child);
+    stop(child, &dir);
+
+    let line = line.expect("the node logs its election timing");
+    assert!(line.contains("\"election_timeout_min_ms\":1000"), "{line}");
+    assert!(line.contains("\"heartbeat_ms\":100"), "{line}");
+}
+
+#[test]
+fn a_heartbeat_too_slow_for_the_election_timeout_stops_the_node() {
+    let dir = scratch_dir("slowbeat");
+    let child = spawn_node_with(
+        &dir,
+        &[
+            ("QUORUM_ELECTION_TIMEOUT_MS", "1000"),
+            ("QUORUM_HEARTBEAT_MS", "800"),
+        ],
+    );
+    let (status, message) = exit_with_message(child, "a heartbeat of 800 ms");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!status.success());
+    assert!(message.contains("QUORUM_HEARTBEAT_MS"), "{message:?}");
+}
+
+// ---- storage directory -------------------------------------------------------------
+
+#[test]
+fn a_second_node_on_the_same_storage_directory_refuses_to_start() {
+    /// Stops the first node even when an assertion fails, so a failing run leaves no node behind.
+    struct StopOnDrop(Option<Child>, PathBuf);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.take() {
+                stop(child, &self.1);
+            }
+        }
+    }
+
+    let dir = scratch_dir("shared");
+    let mut first = StopOnDrop(Some(spawn_node(&dir, None)), dir.clone());
+    // Wait until the first holds the directory: it logs its timing after opening storage.
+    assert!(election_timing_line(first.0.as_mut().unwrap()).is_some());
+
+    let second = spawn_node(&dir, None);
+    let (status, message) = exit_with_message(second, "a second node on the same directory");
+    drop(first);
+    assert!(!status.success());
+    assert!(
+        message.contains("in use by another running node"),
+        "{message:?}"
+    );
 }
 
 // ---- API authentication ----------------------------------------------------------

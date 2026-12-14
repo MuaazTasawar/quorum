@@ -1,5 +1,6 @@
 use crate::hard_state::{load_hard_state, save_hard_state, HardStateError};
 use crate::kv_store::KvStore;
+use crate::lock::{DirLock, LockError};
 use crate::snapshot::{
     load_snapshot, save_snapshot, write_snapshot_bytes, SnapshotError, SnapshotMetadata,
     SNAPSHOT_FILE,
@@ -22,6 +23,9 @@ pub enum PersistenceError {
     Snapshot(#[from] SnapshotError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// Another running node holds this directory (or it could not be locked).
+    #[error(transparent)]
+    Lock(#[from] LockError),
     /// The log on disk is missing entries: it should continue at `expected` but
     /// continues at `found`. Carrying on would silently skip committed history.
     #[error("the log on disk has a gap: expected entry {expected}, found {found}")]
@@ -72,6 +76,8 @@ pub struct Persistence {
     snapshot_base: u64,
     /// What is currently on disk, so unchanged state never costs an fsync.
     last_saved: (Term, Option<NodeId>),
+    /// Held for as long as this node uses the directory: no second process can open it.
+    _lock: DirLock,
 }
 
 impl Persistence {
@@ -85,6 +91,8 @@ impl Persistence {
     pub fn open(dir: impl AsRef<Path>) -> Result<Recovered, PersistenceError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        // Before reading anything: another node writing here would make it all meaningless.
+        let lock = DirLock::acquire(&dir)?;
 
         let wal_path = dir.join(WAL_FILE);
         let hard_state_path = dir.join(HARD_STATE_FILE);
@@ -143,6 +151,7 @@ impl Persistence {
                 snapshot_path,
                 snapshot_base: base_index,
                 last_saved,
+                _lock: lock,
             },
             hard_state,
             snapshot,

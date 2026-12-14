@@ -13,6 +13,8 @@ use std::time::Duration;
 pub struct ElectionTimeoutConfig {
     pub min: Duration,
     pub max: Duration,
+    /// How often a leader sends heartbeats, when set; otherwise a quarter of `min`.
+    pub heartbeat: Option<Duration>,
 }
 
 impl Default for ElectionTimeoutConfig {
@@ -20,6 +22,7 @@ impl Default for ElectionTimeoutConfig {
         Self {
             min: Duration::from_millis(150),
             max: Duration::from_millis(300),
+            heartbeat: None,
         }
     }
 }
@@ -28,13 +31,27 @@ impl ElectionTimeoutConfig {
     /// Timeouts drawn from `min` up to twice `min`: the same 1:2 spread as the paper's
     /// 150-300 ms, so one number is enough to configure it.
     pub fn from_min(min: Duration) -> Self {
-        Self { min, max: min * 2 }
+        Self {
+            min,
+            max: min * 2,
+            heartbeat: None,
+        }
     }
 
-    /// How often a leader sends heartbeats: a quarter of the shortest election timeout, so
-    /// a follower hears from a healthy leader several times before it could give up on it.
+    /// The same timeouts with heartbeats every `interval` instead of a quarter of `min`.
+    /// Keep it well below `min`, or followers give up on a healthy leader.
+    pub fn with_heartbeat(self, interval: Duration) -> Self {
+        Self {
+            heartbeat: Some(interval),
+            ..self
+        }
+    }
+
+    /// How often a leader sends heartbeats: as set, or by default a quarter of the shortest
+    /// election timeout, so a follower hears from a healthy leader several times before it
+    /// could give up on it.
     pub fn heartbeat_interval(&self) -> Duration {
-        self.min / 4
+        self.heartbeat.unwrap_or(self.min / 4)
     }
 
     pub fn random_timeout(&self) -> Duration {
@@ -205,6 +222,15 @@ mod tests {
             let t = cfg.random_timeout();
             assert!(t >= cfg.min && t <= cfg.max, "{t:?}");
         }
+    }
+
+    #[test]
+    fn a_set_heartbeat_replaces_the_quarter_and_leaves_the_timeouts_alone() {
+        let cfg = ElectionTimeoutConfig::from_min(Duration::from_millis(1000))
+            .with_heartbeat(Duration::from_millis(100));
+        assert_eq!(cfg.heartbeat_interval(), Duration::from_millis(100));
+        assert_eq!(cfg.min, Duration::from_millis(1000));
+        assert_eq!(cfg.max, Duration::from_millis(2000));
     }
 
     #[test]

@@ -159,6 +159,9 @@ impl NodeConfig {
     ///                                     (to twice this) for its leader before electing;
     ///                                     heartbeats are sent at a quarter of it. Keep it well
     ///                                     above the slowest disk flush on the machine)
+    ///   QUORUM_HEARTBEAT_MS=250          (optional; how often the leader sends heartbeats,
+    ///                                     10 ms up to half the election timeout; default a
+    ///                                     quarter of it)
     ///   QUORUM_SNAPSHOT_THRESHOLD=10000  (optional; snapshot after this many applied
     ///                                     entries; 0 = never)
     ///   QUORUM_SNAPSHOT_CHUNK_BYTES=65536 (optional; size of each piece of a snapshot
@@ -195,6 +198,10 @@ impl NodeConfig {
 
         let election_timeout =
             parse_election_timeout(std::env::var("QUORUM_ELECTION_TIMEOUT_MS").ok().as_deref())?;
+        let election_timeout = parse_heartbeat(
+            std::env::var("QUORUM_HEARTBEAT_MS").ok().as_deref(),
+            election_timeout,
+        )?;
 
         let snapshot_threshold = parse_count(
             "QUORUM_SNAPSHOT_THRESHOLD",
@@ -525,6 +532,35 @@ pub fn parse_election_timeout(raw: Option<&str>) -> anyhow::Result<ElectionTimeo
     )))
 }
 
+/// Applies `QUORUM_HEARTBEAT_MS` to the election timing; unset keeps a quarter of the timeout.
+///
+/// At most half the shortest election timeout, so a follower hears from a healthy leader at least
+/// twice before it could give up on it; at least 10 ms, which a network and scheduler can keep.
+/// More often than the default costs messages and wakeups; less often makes a lost heartbeat
+/// likelier to cost an election, and makes linearizable reads (which wait for a heartbeat round)
+/// no slower, since a read starts its own round.
+pub fn parse_heartbeat(
+    raw: Option<&str>,
+    election: ElectionTimeoutConfig,
+) -> anyhow::Result<ElectionTimeoutConfig> {
+    let Some(raw) = raw else {
+        return Ok(election);
+    };
+    let millis: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("QUORUM_HEARTBEAT_MS must be a whole number, got {raw:?}"))?;
+    let half = election.min.as_millis() as u64 / 2;
+    if millis < 10 || millis > half {
+        anyhow::bail!(
+            "QUORUM_HEARTBEAT_MS must be between 10 and {half} (half the election timeout of {} ms, \
+             so a follower hears from its leader at least twice before giving up on it), got {millis}",
+            election.min.as_millis()
+        );
+    }
+    Ok(election.with_heartbeat(Duration::from_millis(millis)))
+}
+
 /// Reads `QUORUM_REQUEST_TIMEOUT_MS` (milliseconds), defaulting to
 /// [`DEFAULT_REQUEST_TIMEOUT`].
 pub fn request_timeout_from_env() -> anyhow::Result<Duration> {
@@ -667,6 +703,33 @@ mod tests {
         assert_eq!(cfg.min, Duration::from_millis(1000));
         assert_eq!(cfg.max, Duration::from_millis(2000));
         assert_eq!(cfg.heartbeat_interval(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn the_heartbeat_can_be_set_between_ten_ms_and_half_the_election_timeout() {
+        let election = parse_election_timeout(Some("1000")).unwrap();
+        assert_eq!(
+            parse_heartbeat(None, election)
+                .unwrap()
+                .heartbeat_interval(),
+            Duration::from_millis(250),
+            "unset keeps a quarter"
+        );
+        let cfg = parse_heartbeat(Some(" 100 "), election).unwrap();
+        assert_eq!(cfg.heartbeat_interval(), Duration::from_millis(100));
+        assert_eq!(cfg.min, Duration::from_millis(1000));
+        assert!(parse_heartbeat(Some("10"), election).is_ok());
+        assert!(parse_heartbeat(Some("500"), election).is_ok());
+        for bad in ["9", "501", "0", "-5", "fast", ""] {
+            let e = parse_heartbeat(Some(bad), election)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("QUORUM_HEARTBEAT_MS"), "{bad:?}: {e}");
+        }
+        let e = parse_heartbeat(Some("501"), election)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("between 10 and 500"), "{e}");
     }
 
     #[test]

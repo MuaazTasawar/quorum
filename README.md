@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-670_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-677_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **670 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **677 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -512,7 +512,7 @@ After `QUORUM_SNAPSHOT_THRESHOLD` applied entries a node snapshots its state mac
 | Parameter | Value | Where | Rationale |
 |---|---|---|---|
 | Election timeout | random 1–2 s (`QUORUM_ELECTION_TIMEOUT_MS` to 2×) | `ElectionTimeoutConfig::from_min` | Must stay well above the slowest `fsync` on the machine (see [bugs](#bugs-this-project-found-and-fixed)) |
-| Heartbeat interval | election timeout / 4 (250 ms by default) | `heartbeat_interval` | Well below the minimum election timeout |
+| Heartbeat interval | election timeout / 4 (250 ms by default), or `QUORUM_HEARTBEAT_MS` | `heartbeat_interval` | At most half the minimum election timeout (checked at startup) |
 | Check-quorum window | 2 × election timeout | `Cluster::check_quorum` | A cut-off leader steps down |
 | Request deadline | 3 s (`QUORUM_REQUEST_TIMEOUT_MS`) | `config.rs` | Then `504` with `outcome_unknown` for writes |
 | Peer reconnect backoff | 500 ms fixed | `network.rs` | Nodes can start in any order |
@@ -738,9 +738,10 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_LISTEN_ADDR` | `0.0.0.0:7000` | Raft RPC listener (peer to peer) |
 | `QUORUM_METRICS_ADDR` | `0.0.0.0:8000` | HTTP API, metrics, WebSocket and dashboard |
 | `QUORUM_PEERS` | *(empty = single node)* | `id=host:port,...` of the **other** members, Raft ports |
-| `QUORUM_STORAGE_DIR` | `./data` | WAL, hard state and snapshots |
+| `QUORUM_STORAGE_DIR` | `./data` | WAL, hard state and snapshots. Locked while the node runs: a second node on the same directory refuses to start |
 | `QUORUM_JOIN` | `false` | `true` for a node being added to a running cluster |
-| `QUORUM_ELECTION_TIMEOUT_MS` | `1000` | 50–60000. Followers wait this to 2× this; heartbeat is a quarter of it |
+| `QUORUM_ELECTION_TIMEOUT_MS` | `1000` | 50–60000. Followers wait this to 2× this; heartbeat is a quarter of it unless `QUORUM_HEARTBEAT_MS` is set |
+| `QUORUM_HEARTBEAT_MS` | *(timeout / 4)* | How often a leader contacts its followers: 10 up to half the election timeout, so a follower hears from its leader at least twice before it gives up on it |
 | `QUORUM_REQUEST_TIMEOUT_MS` | `3000` | Deadline for a client request (admin requests get 10×) |
 | `QUORUM_LOCAL_READS` | `false` | `true` = fast but possibly stale reads, skipping ReadIndex |
 | `QUORUM_CHANNEL_CAPACITY` | `1024` | Size of every internal queue |
@@ -780,7 +781,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **670 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **677 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1163,8 +1164,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - **Snapshot work runs inside the event loop.** Writing, decoding and sending a snapshot stalls the node in proportion to state size, and a snapshot is held fully in memory while transferred (1 GiB cap). Transfer is stop-and-wait, one chunk per round trip.
 - **A dead member pins the leader's log** (it will not compact past it) until the member is removed.
 - **No per-record checksums in the WAL**; a torn tail is detected by framing, not by checksum.
-- **No directory lock** on `QUORUM_STORAGE_DIR`: two processes pointed at the same directory are not prevented.
-- **Election timing has no separate heartbeat setting** (always a quarter of the timeout) and must stay above the slowest `fsync`.
+- **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
 - **Local partitions are partial.** On one host, iptables cannot tell which process opened a connection and Windows Firewall ignores loopback; the Docker backend is the real partition. macOS local partitions and Windows pause are not supported.
 
 ---
@@ -1189,6 +1189,15 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Seeded simulation and a linearizability checker
 - [x] Cross-platform chaos CLI (Linux, macOS, Docker, any cluster size)
 - [x] Published benchmarks: throughput, p99 latency, failover time ([docs/benchmarks.md](docs/benchmarks.md))
+- [x] Reliable timing-sensitive tests
+- [x] Docker end to end: chaos and benchmarks against the Compose cluster, with and without peer mutual TLS
+- [x] Readable certificate errors in the logs
+- [x] A lock on the storage directory and a separate heartbeat setting
+- [ ] Per-record checksums in the WAL
+- [ ] Peer certificates tied to node ids
+- [ ] Snapshots built and sent off the event loop, as a stream
+- [ ] Certificate reload without a restart
+- [ ] Time-based expiry of client sessions
 
 ---
 
@@ -1214,7 +1223,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **670** |
+| Tests | **677** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

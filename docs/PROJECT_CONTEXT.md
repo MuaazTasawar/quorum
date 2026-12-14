@@ -384,6 +384,17 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - The E: HDD began reporting bad blocks (255 events, 16 uncorrected read errors): the repo moved to C:\Goooo\quorum
   (fresh clone + the uncommitted work as a patch). Keep working there.
 
+## Phase 37 (done): small fixes (677 tests)
+- storage::lock::DirLock: Persistence::open takes an exclusive lock on <dir>/LOCK before reading anything (Windows: open with
+  share_mode(0), "in use" = OS error 32/33; Unix: flock LOCK_EX|LOCK_NB via libc, target-only dependency). Held for the life
+  of Persistence; the OS drops it when the process dies, so a crash never leaves a stale lock. File::try_lock was avoided
+  (Rust 1.89; the project says 1.85). Tests: storage lock unit tests + a real second node on the same directory exits with
+  "in use by another running node" (mutation share_mode(7) fails the unit test).
+- QUORUM_HEARTBEAT_MS: ElectionTimeoutConfig::heartbeat overrides min/4; parse_heartbeat accepts 10..=min/2 and the node
+  refuses to start otherwise. /health shows heartbeat_ms.
+- Time-based session expiry NOT done here: the session table is replicated state, so expiry must be decided identically on
+  every node, which needs a leader-assigned time in log entries (log + snapshot format change). Its own phase.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -392,6 +403,9 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 33 benchmarks: load generator, throughput / p99 / failover numbers (done)
 34 reliable timing-sensitive tests (done) | 35 Docker end to end: chaos + bench on Compose (done)
 36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
+37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
+38 per-record WAL checksums | 39 peer certificates tied to node ids | 40 snapshots off the event loop, streamed
+41 certificate reload without restart | 42 time-based session expiry (leader-assigned time in log entries)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -455,4 +469,4 @@ A dead member pins the leader's log until it is removed; snapshot work runs insi
 and the leader reading the file all stall it in proportion to state size + fsync); a snapshot is held fully in memory while being sent or
 received (1 GiB cap) and a transfer interrupted by a restart starts over; transfer is stop-and-wait (one chunk per round trip);
 WAL has no per-record checksums; no TLS/auth; the SDK has no request de-duplication (hence no automatic retry of unknown writes); chaos CLI is Windows and 3-node only.
-No directory lock on STORAGE_DIR: a second process started on the same directory recovers (opens) the WAL before it fails to bind its ports. The dashboard's rendering has never been viewed in a browser.
+The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

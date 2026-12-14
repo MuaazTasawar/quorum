@@ -1676,6 +1676,7 @@ name = "storage"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "libc",
  "raft-core",
  "serde",
  "thiserror 1.0.69",
