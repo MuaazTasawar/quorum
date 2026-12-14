@@ -162,7 +162,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Ok(done) => done.iter().for_each(|line| println!("{line}")),
             // Healing everything also visits nodes that were never cut off; their "rule not
             // found" is expected, not a failure.
-            Err(error) if heal_all => println!("node {target:?}: nothing to undo ({error})"),
+            Err(error) if heal_all => println!("{}", heal_all_skip(target, &format!("{error:#}"))),
             Err(error) => return Err(error),
         }
         if let Some(note) = note {
@@ -170,4 +170,47 @@ fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The line for a node that `heal --all` could not heal. Most of them were simply never cut
+/// off, and each backend says so in its own words; anything else is a real failure and is
+/// shown in full.
+fn heal_all_skip(target: Target, error: &str) -> String {
+    const NOT_CUT_OFF: [&str; 3] = [
+        "already exists in network",  // docker network connect: still connected
+        "No rules match",             // netsh: no firewall rule to delete
+        "does a matching rule exist", // iptables -D: no such rule
+    ];
+    let Target::Node(id) = target else {
+        return format!("could not heal: {error}");
+    };
+    if NOT_CUT_OFF.iter().any(|marker| error.contains(marker)) {
+        format!("node {id}: not cut off, nothing to undo")
+    } else {
+        format!("node {id}: could not heal: {error}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heal_all_names_nodes_that_were_never_cut_off_briefly_and_keeps_real_errors() {
+        let docker = "`docker network connect --alias node1 quorum-net quorum-node1` failed (exit code: 1): \
+                      Error response from daemon: endpoint with name quorum-node1 already exists in network quorum-net";
+        assert_eq!(
+            heal_all_skip(Target::Node(1), docker),
+            "node 1: not cut off, nothing to undo"
+        );
+        assert_eq!(
+            heal_all_skip(Target::Node(2), "No rules match the specified criteria."),
+            "node 2: not cut off, nothing to undo"
+        );
+        let daemon_down = "Cannot connect to the Docker daemon";
+        assert_eq!(
+            heal_all_skip(Target::Node(3), daemon_down),
+            format!("node 3: could not heal: {daemon_down}")
+        );
+    }
 }

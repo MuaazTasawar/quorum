@@ -86,6 +86,44 @@ A 25 s write run with 16 clients; 10 s in, the bench tool finds the leader and k
   the election. (The benchmark does not read its data back; that writes survive a leader crash is what
   `cluster_integration_test` and the linearizability-checked simulation show.)
 
+## Results: the Docker Compose cluster
+
+The 5-node cluster from [`docker-compose.yml`](../docker-compose.yml) (release image, one named volume per node), on the
+same laptop under Docker Desktop (WSL2 VM with 4 CPUs and 6 GB; its virtual disk sits on the SSD). The bench tool ran on
+Windows, so every request crossed Docker Desktop's port forwarding.
+
+| Workload | Clients | Throughput | p50 | p90 | p99 | max |
+|---|---:|---:|---:|---:|---:|---:|
+| Writes | 1 | 2.8 /s | 253 ms | 680 ms | 1,880 ms | 1,880 ms |
+| Writes | 16 | 42.2 /s | 336 ms | 680 ms | 853 ms | 1,073 ms |
+| Writes | 64 | 129 /s | 424 ms | 823 ms | 1,449 ms | 1,515 ms |
+| Linearizable reads | 16 | 182 /s | 66 ms | 163 ms | 364 ms | 482 ms |
+
+These are about **100 times slower** than the same software run natively, and the two causes were measured, not
+guessed:
+
+- **Disk.** A 4 KB write with `fsync` inside a container took **38-118 ms** (`dd oflag=dsync` on the node's volume),
+  against about 3 ms natively on the same SSD: each flush crosses the VM's virtual disk and the host file system. A
+  write waits for the leader's flush and a majority's, so one client gets a few writes a second. Group commit still
+  multiplies throughput by about 45 from 1 to 64 clients.
+- **Port forwarding.** A bare `GET /health`, which does no Raft work at all, took **30-320 ms** from Windows to a
+  container, against well under a millisecond natively. That is most of a read's 66 ms median.
+
+So these numbers describe Docker Desktop on a laptop, not Quorum: on Linux, where containers use the host's disk and
+network directly, Docker adds little.
+
+**Failover** (16 writing clients, `--kill-cmd "docker kill quorum-node{id}"`, the leader killed about 10 s in):
+
+| Run | Client session | Writes resume after | Writes with an unknown outcome |
+|---|---|---:|---:|
+| 1 | no | 3.18 s | 16 |
+| 2 | no | 2.67 s | 16 |
+| 3 | yes | 1.50 s | **0** |
+
+The same pattern as natively: an election timeout of 1-2 s, then the SDK finds the new leader; without a session
+every write in flight at the crash is left "unknown", with one none is. `docker kill` itself took about 4 s to return
+on Docker Desktop, and the stall is timed from its return, so these stalls may be slightly understated.
+
 ## Reproducing
 
 ```bash

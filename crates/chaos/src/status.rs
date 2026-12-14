@@ -125,6 +125,21 @@ pub fn assess(rows: &[Row]) -> Vec<String> {
             up.len(),
             rows.len()
         ));
+    } else if up.len() < rows.len() {
+        // Still working, but with less to spare: say so, or a summary of "ok" hides a dead node.
+        let down: Vec<u32> = rows
+            .iter()
+            .filter(|r| r.health.is_err())
+            .map(|r| r.id)
+            .collect();
+        let spare = up.len() - majority;
+        findings.push(format!(
+            "degraded: node(s) {down:?} did not answer; {}",
+            match spare {
+                0 => "one more failure stops all writes".to_string(),
+                n => format!("the cluster can lose {n} more before writes stop"),
+            }
+        ));
     }
     let mut leaders_by_term: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for (row, health) in &up {
@@ -241,6 +256,34 @@ mod tests {
     }
 
     #[test]
+    fn a_working_cluster_with_a_node_down_is_reported_as_degraded() {
+        let down = || Err("unreachable (timed out)".to_string());
+        let five = [
+            row(1, Ok(health("Leader", 4))),
+            row(2, down()),
+            row(3, Ok(health("Follower", 4))),
+            row(4, Ok(health("Follower", 4))),
+            row(5, Ok(health("Follower", 4))),
+        ];
+        assert_eq!(
+            assess(&five),
+            [
+                "degraded: node(s) [2] did not answer; the cluster can lose 1 more before writes stop",
+                "ok: node 1 leads term 4"
+            ]
+        );
+        let three = [
+            row(1, Ok(health("Leader", 4))),
+            row(2, Ok(health("Follower", 4))),
+            row(3, down()),
+        ];
+        assert_eq!(
+            assess(&three)[0],
+            "degraded: node(s) [3] did not answer; one more failure stops all writes"
+        );
+    }
+
+    #[test]
     fn two_leaders_in_one_term_is_flagged_as_a_safety_violation() {
         let rows = [
             row(1, Ok(health("Leader", 4))),
@@ -353,7 +396,8 @@ mod tests {
             https: false,
             ca_pem: None,
             token: Some("s3cret".into()),
-            timeout: Duration::from_secs(2),
+            // Roomy: on a loaded machine even a local server can take a while to answer.
+            timeout: Duration::from_secs(10),
         };
         let rows = collect(&cluster_of(&[leader, dead]), &access).unwrap();
         assert_eq!(rows[0].health.as_ref().unwrap().role, "Leader");
@@ -376,7 +420,8 @@ mod tests {
             https: false,
             ca_pem: None,
             token: None,
-            timeout: Duration::from_secs(2),
+            // Roomy: on a loaded machine even a local server can take a while to answer.
+            timeout: Duration::from_secs(10),
         };
         let rows = collect(&cluster_of(&[node]), &access).unwrap();
         assert!(rows[0].health.as_ref().unwrap_err().contains("--token"));

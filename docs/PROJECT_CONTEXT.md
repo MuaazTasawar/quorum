@@ -313,7 +313,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   refuse with a pointer to the docker backend.
 - Tests: 29 (presets checked against docker-compose.yml, plans per platform, pid parsing, dry run, failing commands,
   status against fake HTTP nodes incl. token and 401). Verified for real on Windows: 3 local nodes, status, kill
-  --node 2 (netstat + taskkill), leader kill, lost-majority report. Docker backend NOT run end to end.
+  --node 2 (netstat + taskkill), leader kill, lost-majority report. Docker backend run end to end in Phase 35.
 - Mutation checks: heal without alias, netstat ignoring the port, split brain not flagged (each caught).
 
 ## Phase 33 (done): benchmarks
@@ -326,7 +326,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   resume after 1 ms" nonsense).
 - Results in docs/benchmarks.md (i7-7500U, Win10, release, 3 nodes on loopback): SSD writes 340/s (c=1, p50 2.8 ms)
   to 2757/s (c=64); reads 12.3k/s; HDD writes 2.9/s (c=1) to 84/s (c=64); failover 1.8-2.3 s, 16 unknown outcomes
-  without a session, 0 with one. Docker numbers not measured.
+  without a session, 0 with one. Docker numbers: Phase 35.
 - Tests: 10 (percentiles, tail vs median, failover gaps, rates, node lists, durations, kill command splitting).
   Mutation checks: percentile rounding down, stall-until-end ignored (both caught).
 
@@ -348,13 +348,30 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   round); backpressure refusal bound 300 ms -> 1.5 s against a 3 s stuck deadline (was 600 ms).
 - Result: stress (all binaries at once) 26 -> 0 failures, 3 rounds; full workspace suite 3 runs, see verification.
 
+## Phase 35 (done): Docker end to end
+- Built the image and ran the 5-node Compose cluster for real (Docker Desktop 29.7, WSL2, 4 CPUs / 6 GB, vhdx on C: SSD).
+  Never `docker compose down -v` without asking: it deletes the nodes' volumes.
+- chaos on compose:5, all for real: kill leader -> new leader; restart -> rejoins from its volume, catches up; pause
+  follower -> unreachable, writes go on; resume -> catches up; partition the leader -> majority elects, writes go on;
+  heal -> old leader is a follower at the same commit; data checked through the leader.
+- Found and fixed in real use: (1) status said only "ok: node N leads" with a node down -> new "degraded: node(s) [..]
+  did not answer; the cluster can lose K more / one more failure stops all writes" line (test + mutation check);
+  (2) heal --all printed `Node(1)` (Debug) and the whole docker error for every never-cut-off node -> heal_all_skip():
+  "node 1: not cut off, nothing to undo" for known markers (docker "already exists in network", netsh "No rules
+  match", iptables "does a matching rule exist"), any other error shown in full (test).
+- bench on Docker: writes 2.8/s (c=1) to 129/s (c=64), reads 182/s; ~100x slower than native, measured causes: fsync
+  in a container 38-118 ms (dd oflag=dsync), GET /health through port forwarding 30-320 ms. Failover 2.7-3.2 s
+  without a session (16 unknown), 1.5 s with one (0). docker kill takes ~4 s to return on Docker Desktop.
+- The image has no HTTP client, so in-network latency could not be measured without pulling another image.
+- Still not run end to end: docker-compose.tls.yml (peer mTLS overlay).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
 29 certgen: CA + node certificates (was 25d, done) | 30 client sessions: exactly-once writes, safe SDK retries (done)
 31 seeded simulation + linearizability checker (done) | 32 cross-platform chaos CLI (Linux/macOS/Docker, any node count, done)
 33 benchmarks: load generator, throughput / p99 / failover numbers (done)
-34 reliable timing-sensitive tests (done)
+34 reliable timing-sensitive tests (done) | 35 Docker end to end: chaos + bench on Compose (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

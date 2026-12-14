@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-663_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-665_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **663 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **665 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -780,7 +780,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **663 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **665 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -967,6 +967,16 @@ cargo run -p chaos -- --cluster local:5 kill --node 4        # local process, fo
 cargo run -p chaos -- --cluster local kill --node 2 --dry-run   # show the commands, run nothing
 ```
 
+Every Docker command above has been run against the real Compose cluster: kill and restart (the node rejoins from its
+volume and catches up), pause and resume, partition of the leader (the majority elects another and keeps writing; after
+`heal` the old leader rejoins as a follower at the same commit index). `status` ends with what the table adds up to,
+for example:
+
+```text
+degraded: node(s) [3] did not answer; the cluster can lose 1 more before writes stop
+ok: node 1 leads term 4
+```
+
 **Which cluster** (`--cluster` or `QUORUM_CHAOS_CLUSTER`): `local:N` is the
 [local layout](#run-a-3-node-cluster-locally) with N nodes (API `800i`, Raft `700i`; default `local:3`),
 `compose:N` is the Docker Compose cluster (containers `quorum-nodeI` on `quorum-net`; default 5), and anything else is
@@ -1124,6 +1134,10 @@ method, HDD numbers and caveats in [docs/benchmarks.md](docs/benchmarks.md).
 | Linearizable reads, 16 clients | 12,292 /s | 1.0 ms | 5.4 ms |
 | Leader killed under load | writes resume in **1.8-2.3 s**; with a client session no write is left "unknown" | | |
 
+The 5-node Docker Compose cluster under Docker Desktop is about 100 times slower on the same laptop (2.8 to 129 writes/s,
+182 reads/s): flushes through the WSL2 virtual disk take 38-118 ms and port forwarding adds 30-320 ms per request,
+both measured. Failover there took 1.5-3.2 s. Details in [docs/benchmarks.md](docs/benchmarks.md#results-the-docker-compose-cluster).
+
 ```bash
 cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003 --concurrency 16
 ```
@@ -1189,7 +1203,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **663** |
+| Tests | **665** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |
