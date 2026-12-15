@@ -117,6 +117,7 @@ fn send_snapshot(
                 end == bytes.len(),
             ),
         );
+        run_jobs(cluster); // the last piece starts the installation
         let responses = install_responses(outputs, 2);
         let last = responses.last().cloned().expect("every chunk is answered");
         answers.extend(responses);
@@ -141,6 +142,15 @@ fn a_peer_behind_the_start_of_the_log_is_sent_the_snapshot_not_entries() {
     cluster.leader_state.next_index.insert(3, 4);
     cluster.broadcast_append_entries();
 
+    // The snapshot has to be read first; until then the peer hears an empty chunk.
+    let waiting = install_requests(drain(&mut outputs, 3));
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].data.is_empty() && !waiting[0].done && waiting[0].offset == 0);
+    assert_eq!(waiting[0].seq, cluster.heartbeat_seq);
+    cluster.broadcast_append_entries();
+    assert!(run_job(&mut cluster));
+    assert!(!run_job(&mut cluster), "asking twice reads it once");
+
     assert!(
         drain(&mut outputs, 2)
             .iter()
@@ -154,7 +164,10 @@ fn a_peer_behind_the_start_of_the_log_is_sent_the_snapshot_not_entries() {
             .any(|m| matches!(m, RpcMessage::AppendEntries(_))),
         "and nothing with a gap in front of it goes to the lagging one"
     );
-    let chunks = install_requests(sent);
+    let chunks: Vec<_> = install_requests(sent)
+        .into_iter()
+        .filter(|c| !c.data.is_empty())
+        .collect();
     assert_eq!(chunks.len(), 1);
     let file = std::fs::read(dir.path().join(storage::SNAPSHOT_FILE)).unwrap();
     let chunk = &chunks[0];
@@ -184,18 +197,22 @@ fn a_snapshot_is_sent_piece_by_piece_and_resumes_where_the_follower_is() {
     cluster.persistent.current_term = 2;
     cluster.become_leader();
     cluster.leader_state.next_index.insert(3, 4);
-    drain(&mut outputs, 3);
     cluster.broadcast_append_entries();
+    drain(&mut outputs, 3);
+    run_jobs(&mut cluster);
     let first = install_requests(drain(&mut outputs, 3));
     assert_eq!(
         (first[0].offset, first[0].data.len(), first[0].done),
         (0, 16, false)
     );
 
-    // The follower took it: the next piece goes out at once.
+    // The follower took it: the next pieces go out at once, now two at a time.
     cluster.handle_rpc(3, install_answer(2, 16, false, 5));
     let next = install_requests(drain(&mut outputs, 3));
-    assert_eq!((next.len(), next[0].offset), (1, 16));
+    assert_eq!(
+        next.iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![16, 32]
+    );
 
     // The same answer again (to a duplicate) must not send anything more.
     cluster.handle_rpc(3, install_answer(2, 16, false, 5));
@@ -204,10 +221,26 @@ fn a_snapshot_is_sent_piece_by_piece_and_resumes_where_the_follower_is() {
         "duplicates must not multiply the traffic"
     );
 
-    // A lost piece is simply sent again on the next heartbeat tick.
-    cluster.broadcast_append_entries();
+    // While the answer is awaited, heartbeats carry no data...
+    cluster.heartbeat_tick();
+    let probe = install_requests(drain(&mut outputs, 3));
+    assert_eq!(
+        (probe.len(), probe[0].offset, probe[0].data.len()),
+        (1, 48, 0)
+    );
+    assert_eq!(probe[0].seq, cluster.heartbeat_seq);
+
+    // ...and if none comes, the pieces were lost: from the confirmed position again.
+    for _ in 0..2 {
+        cluster.heartbeat_tick();
+    }
+    drain(&mut outputs, 3);
+    cluster.heartbeat_tick();
     let again = install_requests(drain(&mut outputs, 3));
-    assert_eq!((again.len(), again[0].offset), (1, 16));
+    assert_eq!(
+        (again.len(), again[0].offset, again[0].data.len()),
+        (1, 16, 16)
+    );
 
     // A follower that lost its progress sends the transfer back to the start.
     cluster.handle_rpc(3, install_answer(2, 0, false, 5));
@@ -223,8 +256,8 @@ fn once_the_follower_has_installed_it_replication_resumes_after_the_snapshot() {
     cluster.persistent.current_term = 2;
     cluster.become_leader();
     cluster.leader_state.next_index.insert(3, 4);
-    drain(&mut outputs, 3);
     cluster.broadcast_append_entries();
+    run_jobs(&mut cluster);
     drain(&mut outputs, 3);
     assert!(cluster.snapshot_sends.contains_key(&3));
 
@@ -257,6 +290,7 @@ fn an_answer_about_a_different_snapshot_is_ignored() {
     cluster.become_leader();
     cluster.leader_state.next_index.insert(3, 4);
     cluster.broadcast_append_entries();
+    run_jobs(&mut cluster);
     drain(&mut outputs, 3);
 
     cluster.handle_rpc(3, install_answer(2, 9999, true, 3)); // some older transfer
@@ -281,6 +315,7 @@ fn losing_leadership_abandons_every_transfer() {
     cluster.become_leader();
     cluster.leader_state.next_index.insert(3, 4);
     cluster.broadcast_append_entries();
+    run_jobs(&mut cluster);
     assert!(!cluster.snapshot_sends.is_empty());
 
     cluster.handle_rpc(2, higher_term_response(9));
@@ -331,8 +366,12 @@ fn a_node_can_be_added_after_the_log_was_compacted_and_is_caught_up_by_snapshot(
     );
     // ...so the snapshot is what it is sent.
     cluster.broadcast_append_entries();
+    run_jobs(&mut cluster);
     let chunks = install_requests(drain_connection(&connections, 2));
-    assert!(!chunks.is_empty(), "the learner is sent the snapshot");
+    assert!(
+        chunks.iter().any(|c| !c.data.is_empty()),
+        "the learner is sent the snapshot"
+    );
     assert_eq!(
         chunks[0].last_included_index,
         cluster.persistence.snapshot_base()
@@ -694,6 +733,7 @@ fn a_follower_receiving_a_snapshot_still_counts_as_reachable() {
     cluster.become_leader();
     cluster.leader_state.next_index.insert(3, 4);
     cluster.broadcast_append_entries();
+    run_jobs(&mut cluster);
     drain(&mut outputs, 3);
     cluster.leader_state.last_ack.remove(&3);
     cluster.leader_state.ack_seq.remove(&3);
@@ -708,4 +748,198 @@ fn a_follower_receiving_a_snapshot_still_counts_as_reachable() {
         cluster.leader_state.ack_seq.contains_key(&3),
         "and names the round it answered"
     );
+}
+
+// ---- the node carries on while a snapshot is being dealt with --------------------
+
+/// Delivers a whole snapshot (index 9, term 1, one key) in one piece, and stops there: the job
+/// that installs it is waiting.
+fn deliver_all(cluster: &mut Cluster) {
+    let bytes = snapshot_bytes(9, 1, &[(1, ""), (2, ""), (3, "")], &[("alpha", "1")]);
+    let total = bytes.len() as u64;
+    cluster.handle_rpc(2, chunk_from_leader(1, 9, 1, 0, total, &bytes, true));
+}
+
+#[test]
+fn a_node_answers_its_leader_while_it_installs_a_snapshot() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    deliver_all(&mut cluster);
+    let answer = install_responses(&mut outputs, 2).remove(0);
+    let total = answer.next_offset;
+    assert!(total > 0 && !answer.installed, "all here, not installed");
+    assert!(cluster.kv_store.is_empty());
+
+    // A later heartbeat round (a repeat of the last piece, or an empty one) is answered too.
+    forget_leader_contact(&mut cluster);
+    for (data, done) in [(&[][..], false), (&[][..], true)] {
+        let mut chunk = chunk_from_leader(1, 9, 1, total, total, data, done);
+        if let RpcMessage::InstallSnapshot(r) = &mut chunk {
+            r.seq = 44;
+        }
+        cluster.handle_rpc(2, chunk);
+        let answer = install_responses(&mut outputs, 2).remove(0);
+        assert_eq!(
+            (answer.next_offset, answer.installed, answer.seq),
+            (total, false, 44)
+        );
+    }
+    assert!(cluster.volatile.last_heartbeat.elapsed() < Duration::from_millis(500));
+
+    // A different snapshot has to wait its turn.
+    cluster.handle_rpc(2, chunk_from_leader(1, 12, 1, 0, 100, &[0; 10], false));
+    let answer = install_responses(&mut outputs, 2).remove(0);
+    assert_eq!((answer.next_offset, answer.installed), (0, false));
+
+    // The leader is told as soon as it is done, without having to ask.
+    assert!(run_job(&mut cluster));
+    let answer = install_responses(&mut outputs, 2).remove(0);
+    assert_eq!(
+        (answer.installed, answer.last_included_index, answer.seq),
+        (true, 9, 44)
+    );
+    assert_eq!(cluster.kv_store.get("alpha"), Some(&b"1".to_vec()));
+    assert_eq!(cluster.snapshots_installed, 1);
+}
+
+#[test]
+fn a_received_snapshot_overtaken_by_the_log_is_not_put_in_place() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    deliver_all(&mut cluster);
+    drain(&mut outputs, 2);
+
+    // Meanwhile a leader sent everything through 11 as ordinary entries.
+    let entries: Vec<LogEntry> = (1..=11).map(|i| put_log_entry(i, 1)).collect();
+    cluster.handle_rpc(2, append_request_committing(1, 2, 0, 0, entries, 11));
+    after_event(&mut cluster);
+    drain(&mut outputs, 2);
+    run_jobs(&mut cluster);
+
+    let answer = install_responses(&mut outputs, 2).remove(0);
+    assert!(answer.installed, "it does have everything the snapshot has");
+    assert_eq!(cluster.volatile.last_applied, 11, "and did not go back");
+    assert!(cluster.kv_store.get("k11").is_some());
+    assert_eq!(cluster.persistence.snapshot_base(), 0);
+    assert_eq!(snapshot_files(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn a_node_elected_while_installing_keeps_its_own_state() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    deliver_all(&mut cluster);
+    cluster.persistent.current_term = 2;
+    cluster.become_leader();
+    drain(&mut outputs, 2);
+    run_jobs(&mut cluster);
+    assert_eq!(cluster.snapshots_installed, 0);
+    assert_eq!((cluster.log.base_index(), cluster.log.last_index()), (0, 1));
+    assert!(install_responses(&mut outputs, 2).is_empty());
+    assert!(cluster.installing.is_none(), "and nothing is left pending");
+}
+
+#[test]
+fn a_node_does_not_snapshot_itself_while_it_installs_one() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    deliver_all(&mut cluster);
+    cluster.config.snapshot_threshold = 2;
+    let entries: Vec<LogEntry> = (1..=3).map(|i| put_log_entry(i, 1)).collect();
+    cluster.handle_rpc(2, append_request_committing(1, 2, 0, 0, entries, 3));
+    after_event(&mut cluster);
+    assert!(!cluster.taking_snapshot);
+    settle(&mut cluster);
+    assert_eq!(
+        (cluster.snapshots_installed, cluster.snapshots_taken),
+        (1, 0)
+    );
+    assert_eq!(cluster.persistence.snapshot_base(), 9);
+}
+
+#[test]
+fn a_snapshot_damaged_on_the_leaders_disk_is_not_sent_and_is_tried_again() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 5, 7, Membership::of_ids([1, 2, 3]));
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    let path = dir.path().join(storage::SNAPSHOT_FILE);
+    let good = std::fs::read(&path).unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 0xFF;
+    std::fs::write(&path, bad).unwrap();
+    cluster.persistent.current_term = 2;
+    cluster.become_leader();
+    cluster.leader_state.next_index.insert(3, 4);
+    cluster.broadcast_append_entries();
+    run_jobs(&mut cluster);
+    assert!(cluster.snapshot_sends.is_empty());
+    assert!(install_requests(drain(&mut outputs, 3))
+        .iter()
+        .all(|c| c.data.is_empty()));
+
+    std::fs::write(&path, good).unwrap();
+    cluster.broadcast_append_entries();
+    run_jobs(&mut cluster);
+    assert!(install_requests(drain(&mut outputs, 3))
+        .iter()
+        .any(|c| !c.data.is_empty()));
+}
+
+#[test]
+fn a_snapshot_read_after_leadership_was_lost_is_dropped() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 5, 7, Membership::of_ids([1, 2, 3]));
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.persistent.current_term = 2;
+    cluster.become_leader();
+    cluster.leader_state.next_index.insert(3, 4);
+    cluster.broadcast_append_entries();
+    cluster.handle_rpc(2, higher_term_response(9));
+    drain(&mut outputs, 3);
+    run_jobs(&mut cluster);
+    assert!(cluster.snapshot_sends.is_empty() && cluster.snapshot_cache.is_none());
+    assert!(drain(&mut outputs, 3).is_empty());
+}
+
+#[test]
+fn a_full_queue_to_a_peer_pauses_the_stream_without_leaving_a_gap() {
+    let dir = TestDir::new();
+    write_snapshot_fixture(dir.path(), 5, 7, Membership::of_ids([1, 2, 3]));
+    let (mut cluster, mut outputs) = make_cluster_with_limits(
+        dir.path(),
+        &[2, 3],
+        Limits {
+            channel_capacity: 12,
+            ..Limits::default()
+        },
+    );
+    cluster.config.snapshot_chunk_bytes = 8;
+    cluster.persistent.current_term = 2;
+    cluster.become_leader();
+    cluster.leader_state.next_index.insert(3, 4);
+    cluster.broadcast_append_entries();
+    drain(&mut outputs, 3);
+    run_jobs(&mut cluster);
+    cluster.handle_rpc(3, install_answer(2, 8, false, 5));
+    drain(&mut outputs, 3);
+
+    // Room for one more message only, though the window has room for more.
+    for _ in 0..11 {
+        assert!(cluster.send_to(3, higher_term_response(1)));
+    }
+    cluster.handle_rpc(3, install_answer(2, 24, false, 5));
+    let sent = install_requests(drain(&mut outputs, 3));
+    assert_eq!(sent.iter().map(|c| c.offset).collect::<Vec<_>>(), vec![24]);
+    cluster.handle_rpc(3, install_answer(2, 32, false, 5));
+    let next = install_requests(drain(&mut outputs, 3));
+    assert_eq!(next[0].offset, 32, "carries on where the queue was full");
+}
+
+/// Everything in the directory that is a snapshot, finished or not.
+fn snapshot_files(dir: &TestDir) -> Vec<String> {
+    std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("snap"))
+        .collect()
 }

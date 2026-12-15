@@ -34,6 +34,7 @@ use crate::config::{NodeConfig, ReadMode};
 use crate::metrics::Histogram;
 
 mod election;
+mod jobs;
 mod membership;
 mod replication;
 mod requests;
@@ -179,8 +180,16 @@ pub struct Cluster {
     /// The snapshot file's bytes while any transfer is using them, shared by every
     /// follower being sent that snapshot. Dropped once no transfer needs it.
     snapshot_cache: Option<(u64, Term, Arc<Vec<u8>>)>,
+    /// The snapshot file is being read, to send it.
+    loading_snapshot: bool,
     /// Follower only: the snapshot being received.
     incoming_snapshot: Option<SnapshotAssembler>,
+    /// Follower only: the snapshot that was received in full and is being made ready.
+    installing: Option<snapshot::Installing>,
+    /// A snapshot of this node's own state is being written; `kv_store` is frozen meanwhile.
+    taking_snapshot: bool,
+    /// Work in proportion to the size of the state, done away from the event loop.
+    jobs: jobs::Jobs,
     /// After a failed snapshot, do not try again until this many entries are applied,
     /// so a full disk is not retried (and logged) on every event.
     snapshot_retry_after: u64,
@@ -304,7 +313,11 @@ impl Cluster {
             snapshot_write: Histogram::default(),
             snapshot_sends: HashMap::new(),
             snapshot_cache: None,
+            loading_snapshot: false,
             incoming_snapshot: None,
+            installing: None,
+            taking_snapshot: false,
+            jobs: jobs::Jobs::new(jobs::Runner::BlockingThreads),
             snapshot_retry_after: 0,
             dropped_messages: 0,
             pending_commands: HashMap::new(),
@@ -358,12 +371,11 @@ impl Cluster {
                 Some(admin) = self.admin_rx.recv() => {
                     self.handle_client_admin(admin);
                 }
+                result = self.jobs.done() => {
+                    self.handle_job_result(result);
+                }
                 _ = heartbeat_ticker.tick(), if self.volatile.role == Role::Leader => {
-                    self.check_quorum();
-                    if self.volatile.role == Role::Leader {
-                        self.prune_abandoned_requests();
-                        self.broadcast_append_entries();
-                    }
+                    self.heartbeat_tick();
                 }
                 _ = election_sleep, if self.volatile.role != Role::Leader => {
                     self.begin_pre_vote();

@@ -280,12 +280,14 @@ impl Cluster {
     /// safe: Raft is built to tolerate lost messages, and the leader resends what
     /// matters on its next heartbeat. What must never happen is the event loop
     /// stalling on one slow peer while the rest of the cluster waits.
-    pub(super) fn send_to(&mut self, peer_id: NodeId, msg: RpcMessage) {
+    ///
+    /// Returns whether the message was queued.
+    pub(super) fn send_to(&mut self, peer_id: NodeId, msg: RpcMessage) -> bool {
         let Some(tx) = self.peer_outboxes.get(&peer_id) else {
-            return;
+            return false;
         };
         match tx.try_send(msg) {
-            Ok(()) => {}
+            Ok(()) => return true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.dropped_messages += 1;
                 // Log on the 1st, 2nd, 4th, 8th... drop: visible, but not a flood.
@@ -300,5 +302,6 @@ impl Cluster {
             // The peer's connection task is gone (node shutting down).
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
+        false
     }
 }

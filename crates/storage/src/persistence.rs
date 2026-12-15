@@ -2,8 +2,8 @@ use crate::hard_state::{load_hard_state, save_hard_state, HardStateError};
 use crate::kv_store::KvStore;
 use crate::lock::{DirLock, LockError};
 use crate::snapshot::{
-    load_snapshot, save_snapshot, write_snapshot_bytes, SnapshotError, SnapshotMetadata,
-    SNAPSHOT_FILE,
+    load_snapshot, remove_leftovers, save_snapshot, PreparedSnapshot, SnapshotError,
+    SnapshotMetadata, SNAPSHOT_FILE,
 };
 use crate::wal::{Wal, WalError, WalRecovery};
 use raft_core::{LogEntry, NodeId, PersistentState, Term};
@@ -38,6 +38,19 @@ pub enum PersistenceError {
     /// exist nowhere afterwards.
     #[error("cannot discard the log through {requested}: the snapshot only reaches {snapshot}")]
     CompactBeyondSnapshot { requested: u64, snapshot: u64 },
+}
+
+/// Refuses a log that does not continue right after `index`: it would not be readable again.
+fn check_continues_after(index: u64, entries: &[LogEntry]) -> Result<(), PersistenceError> {
+    for (expected, entry) in (index + 1..).zip(entries) {
+        if entry.index != expected {
+            return Err(PersistenceError::LogGap {
+                expected,
+                found: entry.index,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A snapshot found on disk at startup.
@@ -93,6 +106,7 @@ impl Persistence {
         std::fs::create_dir_all(&dir)?;
         // Before reading anything: another node writing here would make it all meaningless.
         let lock = DirLock::acquire(&dir)?;
+        remove_leftovers(&dir);
 
         let wal_path = dir.join(WAL_FILE);
         let hard_state_path = dir.join(HARD_STATE_FILE);
@@ -175,7 +189,8 @@ impl Persistence {
     ) -> Result<(), PersistenceError> {
         let index = metadata.last_included_index;
         self.save_snapshot_only(metadata, state)?;
-        self.compact_log_through(index)
+        self.wal.compact_through(index)?;
+        Ok(())
     }
 
     /// Makes a snapshot durable and leaves the log alone. Taking a snapshot and
@@ -205,14 +220,52 @@ impl Persistence {
     /// and `open` finishes or ignores whatever was in flight. Entries between the
     /// point trimmed here and the snapshot's own index are dropped the next time
     /// the node starts, since the snapshot makes them redundant.
-    pub fn compact_log_through(&mut self, index: u64) -> Result<(), PersistenceError> {
+    ///
+    /// `kept` is every entry after `index`, which the caller has in memory: reading them back
+    /// would mean going through the whole file, most of which is about to be thrown away.
+    pub fn compact_log_through(
+        &mut self,
+        index: u64,
+        kept: &[LogEntry],
+    ) -> Result<(), PersistenceError> {
         if index > self.snapshot_base {
             return Err(PersistenceError::CompactBeyondSnapshot {
                 requested: index,
                 snapshot: self.snapshot_base,
             });
         }
-        self.wal.compact_through(index)?;
+        self.keep_only(index, kept)
+    }
+
+    /// Rewrites the log as `kept`, which must continue right after `index`.
+    fn keep_only(&mut self, index: u64, kept: &[LogEntry]) -> Result<(), PersistenceError> {
+        check_continues_after(index, kept)?;
+        self.wal.replace_with(kept)?;
+        Ok(())
+    }
+
+    /// Where the snapshot file is: what a [`PreparedSnapshot`] is written for, by a thread that
+    /// does not have this `Persistence`.
+    pub fn snapshot_path(&self) -> &Path {
+        &self.snapshot_path
+    }
+
+    /// Makes a snapshot that was written elsewhere (covering the log through `index`) this
+    /// node's snapshot. Only a rename, so it is quick whatever its size. One older than the
+    /// snapshot already stored is refused. Leaves the log alone (see `compact_log_through`).
+    pub fn adopt_snapshot(
+        &mut self,
+        prepared: PreparedSnapshot,
+        index: u64,
+    ) -> Result<(), PersistenceError> {
+        if index < self.snapshot_base {
+            return Err(PersistenceError::StaleSnapshot {
+                requested: index,
+                current: self.snapshot_base,
+            });
+        }
+        prepared.adopt(&self.snapshot_path)?;
+        self.snapshot_base = index;
         Ok(())
     }
 
@@ -228,9 +281,9 @@ impl Persistence {
     /// Adopts a snapshot received from the leader: its bytes become this node's
     /// snapshot file, and the log is trimmed to match.
     ///
-    /// `keep_log_suffix` says whether the log already held the snapshot's last entry
-    /// (same index and term), in which case the entries after it are still valid and
-    /// are kept; otherwise the whole log is discarded (Raft paper §7). As everywhere,
+    /// `kept` is what the log holds after it. If the log already held the snapshot's last entry
+    /// (same index and term) the entries after it are still valid and should all be
+    /// in it; otherwise the whole log goes and it is empty (Raft paper §7). As everywhere,
     /// the snapshot is made durable FIRST. If the process dies before the log is
     /// trimmed, entries that are not part of the snapshot's history may remain after
     /// it, which is harmless: each (index, term) names one entry cluster-wide, so a
@@ -240,20 +293,22 @@ impl Persistence {
         &mut self,
         bytes: &[u8],
         metadata: &SnapshotMetadata,
-        keep_log_suffix: bool,
+        kept: &[LogEntry],
     ) -> Result<(), PersistenceError> {
-        let index = metadata.last_included_index;
-        if index < self.snapshot_base {
-            return Err(PersistenceError::StaleSnapshot {
-                requested: index,
-                current: self.snapshot_base,
-            });
-        }
-        write_snapshot_bytes(&self.snapshot_path, bytes)?;
-        self.snapshot_base = index;
-        self.wal
-            .compact_through(if keep_log_suffix { index } else { u64::MAX })?;
-        Ok(())
+        let prepared = PreparedSnapshot::write_bytes(&self.snapshot_path, bytes)?;
+        self.install_prepared_snapshot(prepared, metadata.last_included_index, kept)
+    }
+
+    /// The same, for a received snapshot whose file was already written elsewhere.
+    pub fn install_prepared_snapshot(
+        &mut self,
+        prepared: PreparedSnapshot,
+        index: u64,
+        kept: &[LogEntry],
+    ) -> Result<(), PersistenceError> {
+        check_continues_after(index, kept)?;
+        self.adopt_snapshot(prepared, index)?;
+        self.keep_only(index, kept)
     }
 
     /// Index the snapshot on disk reaches (0 if there is none).
@@ -754,7 +809,9 @@ mod tests {
             "the log is untouched"
         );
 
-        p.compact_log_through(4).unwrap(); // a slow follower still needs 5 onward
+        // A slow follower still needs 5 onward.
+        let kept: Vec<LogEntry> = (5..=8).map(|i| entry(1, i, "x")).collect();
+        p.compact_log_through(4, &kept).unwrap();
         let kept: Vec<u64> = Wal::replay(dir.0.join(WAL_FILE))
             .unwrap()
             .iter()
@@ -776,7 +833,7 @@ mod tests {
         p.append_batch(&(1..=8).map(|i| entry(1, i, "x")).collect::<Vec<_>>())
             .unwrap();
         assert!(matches!(
-            p.compact_log_through(1),
+            p.compact_log_through(1, &[]),
             Err(PersistenceError::CompactBeyondSnapshot {
                 requested: 1,
                 snapshot: 0
@@ -784,7 +841,7 @@ mod tests {
         ));
         p.save_snapshot_only(meta(5, 1), &KvStore::new()).unwrap();
         assert!(matches!(
-            p.compact_log_through(6),
+            p.compact_log_through(6, &[]),
             Err(PersistenceError::CompactBeyondSnapshot {
                 requested: 6,
                 snapshot: 5
@@ -795,6 +852,43 @@ mod tests {
             8,
             "nothing was lost"
         );
+    }
+
+    #[test]
+    fn a_snapshot_a_crash_left_half_written_is_removed_on_open() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let leftover = dir.0.join("snapshot.1234-5.snap.tmp");
+        std::fs::write(&leftover, b"half a snapshot").unwrap();
+        let recovered = Persistence::open(&dir.0).unwrap();
+        assert!(recovered.snapshot.is_none());
+        assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn a_log_with_a_hole_is_never_written() {
+        let dir = TestDir::new();
+        let mut p = Persistence::open(&dir.0).unwrap().persistence;
+        p.append_batch(&(1..=8).map(|i| entry(1, i, "x")).collect::<Vec<_>>())
+            .unwrap();
+        p.save_snapshot_only(meta(5, 1), &KvStore::new()).unwrap();
+        for kept in [vec![7, 8], vec![6, 8]] {
+            let kept: Vec<LogEntry> = kept.into_iter().map(|i| entry(1, i, "x")).collect();
+            assert!(matches!(
+                p.compact_log_through(5, &kept),
+                Err(PersistenceError::LogGap { .. })
+            ));
+            let (metadata, bytes) = encoded(5, "from-leader");
+            assert!(matches!(
+                p.install_snapshot_bytes(&bytes, &metadata, &kept),
+                Err(PersistenceError::LogGap { .. })
+            ));
+        }
+        drop(p);
+        let recovered = Persistence::open(&dir.0).unwrap();
+        assert_eq!(indices(&recovered), vec![6, 7, 8], "nothing was lost");
+        let state = recovered.snapshot.unwrap().state;
+        assert!(state.get("from-leader").is_none(), "nor replaced");
     }
 
     #[test]
@@ -823,7 +917,8 @@ mod tests {
         p.append_batch(&(1..=9).map(|i| entry(1, i, "x")).collect::<Vec<_>>())
             .unwrap();
         let (metadata, bytes) = encoded(6, "from-leader");
-        p.install_snapshot_bytes(&bytes, &metadata, true).unwrap();
+        let kept: Vec<LogEntry> = (7..=9).map(|i| entry(1, i, "x")).collect();
+        p.install_snapshot_bytes(&bytes, &metadata, &kept).unwrap();
         assert_eq!(p.snapshot_base(), 6);
         drop(p);
 
@@ -841,7 +936,7 @@ mod tests {
         p.append_batch(&(1..=9).map(|i| entry(1, i, "x")).collect::<Vec<_>>())
             .unwrap();
         let (metadata, bytes) = encoded(4, "from-leader");
-        p.install_snapshot_bytes(&bytes, &metadata, false).unwrap();
+        p.install_snapshot_bytes(&bytes, &metadata, &[]).unwrap();
         assert!(
             Wal::replay(dir.0.join(WAL_FILE)).unwrap().is_empty(),
             "nothing is left"
@@ -857,7 +952,7 @@ mod tests {
         p.save_snapshot_only(meta(8, 1), &KvStore::new()).unwrap();
         let (metadata, bytes) = encoded(5, "old");
         assert!(matches!(
-            p.install_snapshot_bytes(&bytes, &metadata, true),
+            p.install_snapshot_bytes(&bytes, &metadata, &[]),
             Err(PersistenceError::StaleSnapshot {
                 requested: 5,
                 current: 8

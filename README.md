@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-708_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-731_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -63,13 +63,13 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Raft from scratch**: leader election with **pre-vote** and **check-quorum**, log replication with conflict-index backtracking, conflict-only truncation, the current-term-only commit rule, and a leader no-op on election.
 - **Linearizable reads** via the ReadIndex protocol (§6.4 of the dissertation): a leader proves it is still the leader with a heartbeat round before answering. Fast, possibly-stale local reads are an explicit opt-in.
 - **Membership changes** through the log: single-server add/remove, with new nodes catching up as non-voting **learners** before they count toward a majority.
-- **Log compaction**: automatic snapshots, log trimming, and chunked **InstallSnapshot** transfer to followers that fall behind the compacted prefix.
+- **Log compaction**: automatic snapshots, log trimming, and streamed **InstallSnapshot** transfer to followers that fall behind the compacted prefix, all of it done off the event loop so the node keeps answering.
 - **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), a checksum on every record, torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
 - **Pure core**: `raft-core` performs zero I/O. No sockets, no timers, no disk. Its logic is deterministic functions over plain data, unit-tested in isolation.
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **708 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **731 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -92,7 +92,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Backpressure | ✅ | Bounded queues, `503` + `Retry-After` |
 | Membership changes | ✅ | Single-server add/remove through the log, learner catch-up, self-removal |
 | Snapshots + log compaction | ✅ | Every 10 000 applied entries by default |
-| `InstallSnapshot` RPC | ✅ | Chunked, stop-and-wait, checksummed |
+| `InstallSnapshot` RPC | ✅ | Streamed in chunks (sliding window), checksummed |
 | Binary-safe values | ✅ | Raw `application/octet-stream` or JSON with `value_b64` |
 | API authentication | ✅ | Bearer tokens, read < write < admin, fails closed |
 | TLS for the HTTP API | ✅ | rustls, TLS 1.2 / 1.3 |
@@ -201,6 +201,7 @@ quorum/
 │   │   │   │   ├── replication.rs  # AppendEntries, WAL, commit and apply
 │   │   │   │   ├── requests.rs #     group-committed writes, ReadIndex reads
 │   │   │   │   ├── snapshot.rs #     snapshots, compaction, InstallSnapshot
+│   │   │   │   ├── jobs.rs     #     slow snapshot work, run on a blocking thread
 │   │   │   │   ├── membership.rs   # membership changes, learners, peer links
 │   │   │   │   ├── status.rs   #     the published ClusterSnapshot
 │   │   │   │   └── tests/      #     unit tests, one file per topic
@@ -319,6 +320,7 @@ loop {
         Some(cmd)   = command_rx.recv()       => handle_client_commands(batch),  // up to QUORUM_MAX_BATCH
         Some(query) = query_rx.recv()         => handle_client_queries(batch),
         Some(admin) = admin_rx.recv()         => handle_client_admin(admin),
+        result = jobs.done()                  => handle_job_result(result),     // a snapshot was written, read or received
         _ = heartbeat_ticker.tick(), if leader => {
             check_quorum();                    // step down if cut off from a majority
             prune_abandoned_requests();        // drop requests whose HTTP caller gave up
@@ -327,7 +329,7 @@ loop {
         _ = election_sleep, if !leader        => begin_pre_vote(),
     }
     apply_committed_entries();   // last_applied -> commit_index, resolving pending writes
-    maybe_snapshot();            // every QUORUM_SNAPSHOT_THRESHOLD applied entries
+    maybe_snapshot();            // every QUORUM_SNAPSHOT_THRESHOLD applied entries: starts a job
     drive_admin();               // learner catch-up and membership changes
     complete_ready_reads();      // ReadIndex reads whose heartbeat round has been confirmed
     publish_snapshot();          // push state to /health, /metrics and /ws watchers
@@ -505,7 +507,15 @@ Implemented in [`raft-core/src/membership.rs`](crates/raft-core/src/membership.r
 
 ### Snapshots and InstallSnapshot (§7)
 
-After `QUORUM_SNAPSHOT_THRESHOLD` applied entries a node snapshots its state machine (with the membership at that index) and trims its log, keeping `QUORUM_SNAPSHOT_RETAIN` entries behind the snapshot. A leader never trims past the slowest peer's `match_index`. When a follower needs entries the leader has already compacted away, the leader sends the snapshot file in `QUORUM_SNAPSHOT_CHUNK_BYTES` chunks (stop-and-wait, retransmitted on each heartbeat); the follower checks the checksum and the announced index/term, writes it to disk **before** changing any in-memory state, and keeps any log suffix that still matches.
+After `QUORUM_SNAPSHOT_THRESHOLD` applied entries a node snapshots its state machine (with the membership at that index) and trims its log, keeping `QUORUM_SNAPSHOT_RETAIN` entries behind the snapshot. A leader never trims past the slowest peer's `match_index`. When a follower needs entries the leader has already compacted away, the leader streams the snapshot file in `QUORUM_SNAPSHOT_CHUNK_BYTES` chunks; the follower checks the checksum and the announced index/term, writes it to disk **before** changing any in-memory state, and keeps any log suffix that still matches.
+
+Everything that takes time in proportion to the size of the state runs on a separate thread, so the node keeps sending heartbeats and answering clients meanwhile:
+
+- **Taking a snapshot** freezes the state machine instead of copying it: the writer thread shares the map as it is, new writes are kept aside, and they are folded back in when the file is ready. The finished file waits under a temporary name; the event loop renames it into place and only then trims the log. The file is flushed to disk every 4 MiB, so that the log's own `fsync` never waits behind all of it.
+- **Sending** starts once the file has been read and checked. The window opens by one chunk with every answer that shows progress, up to 16 chunks or 4 MiB, and falls back to one chunk when nothing has been confirmed for four heartbeats. The follower takes chunks strictly in order and always answers with its position, so a lost chunk is simply sent again from there.
+- **Installing** checks, decodes and writes the file on the separate thread. The follower answers "all of it is here, not installed yet" until the event loop has put it in place, then tells the leader at once. If the log overtook the snapshot meanwhile, or the node was elected leader, the snapshot is dropped.
+
+With 100 MB of state the slowest write while a snapshot is taken went from about 3 s (long enough to lose the leader) to under 0.2 s: see [docs/benchmarks.md](docs/benchmarks.md#results-writes-during-a-snapshot).
 
 ### Timing parameters
 
@@ -786,7 +796,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **708 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **731 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1166,7 +1176,8 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, a certificate from the cluster CA is accepted as the node it names; whoever holds the CA key can make one for any node.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Sessions are not refreshed by time: an idle session stays until 50,000 newer ones push it out.
 - **Snapshot format 2 is not read by older builds**: upgrade every node before snapshots are sent between them.
-- **Snapshot work runs inside the event loop.** Writing, decoding and sending a snapshot stalls the node in proportion to state size, and a snapshot is held fully in memory while transferred (1 GiB cap). Transfer is stop-and-wait, one chunk per round trip.
+- **A snapshot is held fully in memory while it is transferred** (1 GiB cap), on both sides, and a transfer interrupted by a restart starts over. A node installing one holds the old and the new state for a moment.
+- **`AppendEntries` is not limited in size.** Each message to a follower carries every entry it is missing. With large values and a slow follower the leader can queue many copies of them (gigabytes, in one overloaded run), and a gap of more than 64 MiB that is still in the log does not fit in a message at all.
 - **A dead member pins the leader's log** (it will not compact past it) until the member is removed.
 - **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
 - **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
@@ -1200,7 +1211,8 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] A lock on the storage directory and a separate heartbeat setting
 - [x] Per-record checksums in the WAL
 - [x] Peer certificates tied to node ids
-- [ ] Snapshots built and sent off the event loop, as a stream
+- [x] Snapshots built and sent off the event loop, as a stream
+- [ ] `AppendEntries` messages limited in size
 - [ ] Certificate reload without a restart
 - [ ] Time-based expiry of client sessions
 
@@ -1229,7 +1241,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **708** |
+| Tests | **731** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

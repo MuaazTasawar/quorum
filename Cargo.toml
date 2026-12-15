@@ -13,7 +13,7 @@ members = [
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1"
 thiserror = "1"
 anyhow = "1"

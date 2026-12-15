@@ -1,11 +1,12 @@
-use crate::checksum::crc32;
-use crate::kv_store::KvStore;
+use crate::checksum::{crc32, Crc32};
+use crate::kv_store::{FrozenState, KvStore};
 use raft_core::Membership;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Name of the snapshot file inside a node's storage directory.
 pub const SNAPSHOT_FILE: &str = "snapshot.snap";
@@ -46,9 +47,9 @@ pub struct SnapshotMetadata {
 }
 
 #[derive(Serialize)]
-struct SnapshotPayloadRef<'a> {
+struct SnapshotPayloadRef<'a, S> {
     metadata: &'a SnapshotMetadata,
-    state: &'a KvStore,
+    state: &'a S,
 }
 
 #[derive(Deserialize)]
@@ -98,31 +99,180 @@ pub fn encode_snapshot(
 ) -> Result<Vec<u8>, SnapshotError> {
     let payload = bincode::serialize(&SnapshotPayloadRef { metadata, state })?;
     let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
-    encoded.extend_from_slice(&MAGIC);
-    encoded.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-    encoded.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    encoded.extend_from_slice(&crc32(&payload).to_le_bytes());
+    encoded.extend_from_slice(&header(payload.len() as u64, crc32(&payload)));
     encoded.extend_from_slice(&payload);
     Ok(encoded)
+}
+
+fn header(payload_len: u64, payload_crc: u32) -> [u8; HEADER_LEN] {
+    let mut header = [0u8; HEADER_LEN];
+    header[..4].copy_from_slice(&MAGIC);
+    header[4..8].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&payload_len.to_le_bytes());
+    header[16..].copy_from_slice(&payload_crc.to_le_bytes());
+    header
+}
+
+/// A complete, durable snapshot file that is not the node's snapshot yet: it sits next to the
+/// real one under a temporary name until [`adopt`](Self::adopt) renames it into place.
+///
+/// Writing (slow, proportional to the state) and adopting (a rename) are separate so that the
+/// first can be done by another thread, while the thread that owns the node's storage keeps the
+/// decision: by the time the file is ready a newer snapshot may have arrived from the leader.
+/// Dropped without being adopted, the file is deleted.
+#[derive(Debug)]
+pub struct PreparedSnapshot {
+    tmp_path: PathBuf,
+    adopted: bool,
+}
+
+impl PreparedSnapshot {
+    /// Writes a snapshot of `state` for the snapshot file `path`. The state is encoded straight
+    /// into the file, so nothing but a write buffer is held in memory for it. The file is the
+    /// same, byte for byte, as [`encode_snapshot`] would give.
+    pub fn write(
+        path: &Path,
+        metadata: &SnapshotMetadata,
+        state: &FrozenState,
+    ) -> Result<Self, SnapshotError> {
+        Self::create(path, |file| {
+            // The length and checksum are known only at the end: leave room, then come back.
+            file.write_all(&[0; HEADER_LEN])?;
+            let mut out = BufWriter::with_capacity(
+                WRITE_BUFFER,
+                Checksummed {
+                    inner: SteadyWriter::new(&mut *file),
+                    crc: Crc32::new(),
+                    len: 0,
+                },
+            );
+            bincode::serialize_into(&mut out, &SnapshotPayloadRef { metadata, state })?;
+            let payload = out.into_inner().map_err(|e| e.into_error())?;
+            let header = header(payload.len, payload.crc.finish());
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&header)?;
+            Ok(())
+        })
+    }
+
+    /// Writes snapshot file bytes received from another node for the snapshot file `path`.
+    pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<Self, SnapshotError> {
+        Self::create(path, |file| Ok(SteadyWriter::new(file).write_all(bytes)?))
+    }
+
+    fn create(
+        path: &Path,
+        fill: impl FnOnce(&mut File) -> Result<(), SnapshotError>,
+    ) -> Result<Self, SnapshotError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("{}-{n}.{TMP_EXTENSION}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        // From here on a failure deletes the half-written file.
+        let prepared = Self {
+            tmp_path,
+            adopted: false,
+        };
+        let written = fill(&mut file).and_then(|()| Ok(file.sync_all()?));
+        drop(file); // before the file is renamed or, on failure, deleted
+        written.map(|()| prepared)
+    }
+
+    /// Makes this the snapshot file `path`, atomically replacing the one before it: a reader
+    /// sees the old file or the new one, never a mixture.
+    pub fn adopt(mut self, path: &Path) -> Result<(), SnapshotError> {
+        std::fs::rename(&self.tmp_path, path)?;
+        self.adopted = true;
+        Ok(())
+    }
+}
+
+impl Drop for PreparedSnapshot {
+    fn drop(&mut self) {
+        if !self.adopted {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+const TMP_EXTENSION: &str = "snap.tmp";
+const WRITE_BUFFER: usize = 1 << 20;
+
+/// Deletes the temporary snapshot files a process left in `dir` when it died while writing one.
+pub(crate) fn remove_leftovers(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("snapshot.") && name.ends_with(TMP_EXTENSION) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Writes a large file a piece at a time, each on the disk before the next is begun.
+///
+/// Left to itself the system collects hundreds of megabytes in memory and writes them out in one
+/// go, and the node's log, which has to reach the same disk before a write is acknowledged, waits
+/// behind all of it. This way it never waits behind more than one piece.
+struct SteadyWriter<'a> {
+    file: &'a mut File,
+    unsynced: usize,
+}
+
+const SYNC_EVERY: usize = 4 << 20;
+
+impl<'a> SteadyWriter<'a> {
+    fn new(file: &'a mut File) -> Self {
+        Self { file, unsynced: 0 }
+    }
+}
+
+impl Write for SteadyWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = SYNC_EVERY - self.unsynced;
+        let written = self.file.write(&buf[..buf.len().min(room)])?;
+        self.unsynced += written;
+        if self.unsynced >= SYNC_EVERY {
+            self.file.sync_data()?;
+            self.unsynced = 0;
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Counts and checksums what is written through it.
+struct Checksummed<W> {
+    inner: W,
+    crc: Crc32,
+    len: u64,
+}
+
+impl<W: Write> Write for Checksummed<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.crc.update(&buf[..written]);
+        self.len += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Writes snapshot file bytes atomically: to a temp file, fsync, then rename over the
 /// real path. Same crash-safety reasoning as `Wal::truncate_from` - a reader must
 /// never observe a half-written snapshot.
 pub fn write_snapshot_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), SnapshotError> {
-    let path = path.as_ref();
-    let tmp_path = path.with_extension("snap.tmp");
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
+    PreparedSnapshot::write_bytes(path.as_ref(), bytes)?.adopt(path.as_ref())
 }
 
 /// Writes a snapshot atomically (see `write_snapshot_bytes`). The file carries a magic
@@ -264,6 +414,81 @@ mod tests {
             value: vec![0, 159, 146, 150, 255],
         });
         store
+    }
+
+    fn files_in(dir: &TestDir) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_streamed_snapshot_is_the_same_file_as_one_encoded_in_memory() {
+        let dir = TestDir::new();
+        let mut store = state();
+        store.apply_entry(7, &Command::RegisterSession);
+        let expected = encode_snapshot(&metadata(42, 3), &store).unwrap();
+        let frozen = store.freeze();
+        PreparedSnapshot::write(&dir.path(), &metadata(42, 3), &frozen)
+            .unwrap()
+            .adopt(&dir.path())
+            .unwrap();
+        assert_eq!(std::fs::read(dir.path()).unwrap(), expected);
+        assert_eq!(files_in(&dir), vec![SNAPSHOT_FILE]);
+        let (loaded, store) = load_snapshot(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded, metadata(42, 3));
+        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert!(store.session(7).is_some());
+    }
+
+    #[test]
+    fn a_snapshot_of_many_pieces_is_written_whole() {
+        let dir = TestDir::new();
+        let mut store = KvStore::new();
+        let value: Vec<u8> = (0..2 * SYNC_EVERY + 12_345)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        store.apply(&Command::Put {
+            key: "big".into(),
+            value,
+        });
+        let expected = encode_snapshot(&metadata(1, 1), &store).unwrap();
+        PreparedSnapshot::write(&dir.path(), &metadata(1, 1), &store.freeze())
+            .unwrap()
+            .adopt(&dir.path())
+            .unwrap();
+        assert!(std::fs::read(dir.path()).unwrap() == expected);
+        write_snapshot_bytes(dir.path(), &expected).unwrap();
+        assert!(std::fs::read(dir.path()).unwrap() == expected);
+    }
+
+    #[test]
+    fn a_prepared_snapshot_changes_nothing_until_adopted_and_cleans_up_if_it_never_is() {
+        let dir = TestDir::new();
+        save_snapshot(dir.path(), metadata(1, 1), &state()).unwrap();
+        let before = std::fs::read(dir.path()).unwrap();
+
+        let prepared =
+            PreparedSnapshot::write(&dir.path(), &metadata(2, 1), &state().freeze()).unwrap();
+        assert_eq!(std::fs::read(dir.path()).unwrap(), before);
+        assert_eq!(files_in(&dir).len(), 2, "the new one waits next to it");
+        drop(prepared);
+        assert_eq!(files_in(&dir), vec![SNAPSHOT_FILE]);
+        assert_eq!(std::fs::read(dir.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn files_left_by_a_crash_are_removed_and_nothing_else() {
+        let dir = TestDir::new();
+        save_snapshot(dir.path(), metadata(1, 1), &state()).unwrap();
+        for name in ["snapshot.snap.tmp", "snapshot.99-3.snap.tmp", "wal.log"] {
+            std::fs::write(dir.0.join(name), b"x").unwrap();
+        }
+        remove_leftovers(&dir.0);
+        assert_eq!(files_in(&dir), vec![SNAPSHOT_FILE, "wal.log"]);
     }
 
     #[test]

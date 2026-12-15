@@ -30,6 +30,16 @@ impl Cluster {
         }
     }
 
+    /// What a leader does every heartbeat interval.
+    pub(super) fn heartbeat_tick(&mut self) {
+        self.check_quorum(); // may step down
+        if self.volatile.role == Role::Leader {
+            self.prune_abandoned_requests();
+            self.tick_snapshot_sends();
+            self.broadcast_append_entries();
+        }
+    }
+
     /// Sends AppendEntries (which doubles as a heartbeat) to every peer. Each call
     /// is one numbered "round"; followers echo the number back.
     pub(super) fn broadcast_append_entries(&mut self) {
@@ -47,18 +57,18 @@ impl Cluster {
     /// Sends one peer what it needs next: the log entries after its `next_index`, or,
     /// if those entries have been compacted away, the next piece of the snapshot.
     pub(super) fn send_append_entries_to(&mut self, peer_id: NodeId, seq: u64) {
-        let next_index = *self.leader_state.next_index.get(&peer_id).unwrap_or(&1);
-        if !self.log.can_send_after(next_index.saturating_sub(1)) {
+        if self.needs_snapshot(peer_id) {
             // Entries before this node's log starts exist only in its snapshot. Only
             // voters and learners are worth the trouble: a node that is on its way out
             // of the cluster is not sent a snapshot.
             if self.membership.contains(peer_id) || self.learners.contains_key(&peer_id) {
-                self.send_snapshot_chunk(peer_id, seq);
+                self.send_snapshot(peer_id, seq);
             }
             return;
         }
         // The peer is within reach of the log again, so any transfer is over.
         self.snapshot_sends.remove(&peer_id);
+        let next_index = *self.leader_state.next_index.get(&peer_id).unwrap_or(&1);
         let req = build_append_entries(
             &self.persistent,
             &self.log,

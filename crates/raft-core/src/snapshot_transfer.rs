@@ -7,9 +7,20 @@ use std::sync::Arc;
 /// is refused, so a bug or a hostile peer cannot make a node allocate without limit.
 pub const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
 
-/// The sending side of one snapshot transfer to one follower: which snapshot, and how
-/// much of it the follower has confirmed. Pure bookkeeping: it builds the next chunk
-/// to send and moves its position from the follower's answers.
+/// How many heartbeats in a row may pass with nothing confirmed before what was sent is taken for
+/// lost. More than one, so that a link whose round trip is longer than a heartbeat can still keep
+/// its window open.
+const STALLED_AFTER_TICKS: u32 = 4;
+
+/// The sending side of one snapshot transfer to one follower: which snapshot, how much of it
+/// has been sent, and how much the follower has confirmed. Pure bookkeeping: it builds the next
+/// chunk to send and moves its position from the follower's answers.
+///
+/// Chunks are streamed: up to a window of them may be on their way at once, so the transfer is
+/// not held to one chunk per round trip. The window starts at one chunk, grows by one with every
+/// answer that shows progress, and falls back to one when the follower stops making progress
+/// (a lost chunk, a slow link), at which point sending resumes from what it last confirmed. The
+/// receiver takes chunks strictly in order, so nothing more is needed to recover from a loss.
 ///
 /// It owns its bytes (shared by every follower being sent the same snapshot) for the
 /// whole transfer, so a newer snapshot taken on the leader meanwhile cannot change
@@ -19,16 +30,36 @@ pub struct SnapshotSender {
     last_included_index: u64,
     last_included_term: Term,
     data: Arc<Vec<u8>>,
-    offset: u64,
+    /// Everything before this is confirmed by the follower.
+    confirmed: u64,
+    /// Everything before this has been sent.
+    sent: u64,
+    /// The final chunk is among what has been sent.
+    done_sent: bool,
+    /// How many chunks may be unconfirmed at once, and the most that may grow to.
+    window: u64,
+    max_window: u64,
+    /// `tick`s since the follower last confirmed something.
+    quiet_ticks: u32,
 }
 
 impl SnapshotSender {
-    pub fn new(last_included_index: u64, last_included_term: Term, data: Arc<Vec<u8>>) -> Self {
+    pub fn new(
+        last_included_index: u64,
+        last_included_term: Term,
+        data: Arc<Vec<u8>>,
+        max_window: u64,
+    ) -> Self {
         Self {
             last_included_index,
             last_included_term,
             data,
-            offset: 0,
+            confirmed: 0,
+            sent: 0,
+            done_sent: false,
+            window: 1,
+            max_window: max_window.max(1),
+            quiet_ticks: 0,
         }
     }
 
@@ -36,50 +67,95 @@ impl SnapshotSender {
         self.last_included_index
     }
 
+    /// How much the follower has confirmed.
     pub fn offset(&self) -> u64 {
-        self.offset
+        self.confirmed
     }
 
     pub fn total_len(&self) -> u64 {
         self.data.len() as u64
     }
 
-    /// The chunk starting at the follower's confirmed position, at most `chunk_bytes`
-    /// long. Asking again without an answer in between returns the same chunk, which
-    /// is exactly what retransmission needs.
+    /// The next chunk to send, at most `chunk_bytes` long, or `None` if the window is full or
+    /// everything has been sent. Counts as sent; see [`not_sent`](Self::not_sent).
     pub fn next_chunk(
-        &self,
+        &mut self,
         chunk_bytes: usize,
         term: Term,
         leader_id: NodeId,
         seq: u64,
-    ) -> InstallSnapshotRequest {
-        let total = self.data.len();
-        let start = (self.offset as usize).min(total);
-        let end = start.saturating_add(chunk_bytes.max(1)).min(total);
+    ) -> Option<InstallSnapshotRequest> {
+        let chunk_bytes = chunk_bytes.max(1) as u64;
+        if self.done_sent || self.sent - self.confirmed >= self.window * chunk_bytes {
+            return None;
+        }
+        let end = (self.sent + chunk_bytes).min(self.total_len());
+        let mut request = self.probe(term, leader_id, seq);
+        request.data = self.data[self.sent as usize..end as usize].to_vec();
+        request.done = end == self.total_len();
+        self.done_sent = request.done;
+        self.sent = end;
+        Some(request)
+    }
+
+    /// Takes back a chunk that could not be handed to the network after all.
+    pub fn not_sent(&mut self, chunk: &InstallSnapshotRequest) {
+        self.sent = self.sent.min(chunk.offset);
+        self.done_sent = false;
+    }
+
+    /// A chunk with no data, at the position after the last one sent. Stands in for a heartbeat
+    /// while the window is full: the follower answers it like any chunk, with its position.
+    pub fn probe(&self, term: Term, leader_id: NodeId, seq: u64) -> InstallSnapshotRequest {
         InstallSnapshotRequest {
             term,
             leader_id,
             last_included_index: self.last_included_index,
             last_included_term: self.last_included_term,
-            offset: start as u64,
-            total_len: total as u64,
-            data: self.data[start..end].to_vec(),
-            done: end == total,
+            offset: self.sent,
+            total_len: self.total_len(),
+            data: Vec::new(),
+            done: false,
             seq,
         }
     }
 
     /// Takes the follower's reported position. Returns true if it differs from where
-    /// the sender was, in either direction: forward means a chunk was accepted and the
-    /// next should go out, backward means the follower lost what it had. Returns false
+    /// the follower was, in either direction: forward means chunks were accepted and more
+    /// should go out, backward means the follower lost what it had. Returns false
     /// for a repeated answer, which must not trigger another send (or every duplicate
     /// would multiply the traffic).
     pub fn acknowledge(&mut self, next_offset: u64) -> bool {
-        let clamped = next_offset.min(self.total_len());
-        let changed = clamped != self.offset;
-        self.offset = clamped;
-        changed
+        let position = next_offset.min(self.total_len());
+        if position == self.confirmed {
+            return false;
+        }
+        if position > self.confirmed {
+            self.confirmed = position;
+            self.sent = self.sent.max(position);
+            self.window = (self.window + 1).min(self.max_window);
+        } else {
+            self.confirmed = position;
+            self.start_again_from_confirmed();
+        }
+        self.quiet_ticks = 0;
+        true
+    }
+
+    /// Called at a steady pace (every heartbeat). If nothing has been confirmed for several
+    /// calls, whatever was on its way is taken for lost and goes out again, one chunk at a time.
+    pub fn tick(&mut self) {
+        self.quiet_ticks += 1;
+        if self.quiet_ticks >= STALLED_AFTER_TICKS {
+            self.start_again_from_confirmed();
+            self.quiet_ticks = 0;
+        }
+    }
+
+    fn start_again_from_confirmed(&mut self) {
+        self.sent = self.confirmed;
+        self.done_sent = false;
+        self.window = 1;
     }
 }
 
@@ -205,14 +281,27 @@ mod tests {
         Arc::new((0..n).map(|i| (i % 251) as u8).collect())
     }
 
+    fn sender(n: usize, max_window: u64) -> SnapshotSender {
+        SnapshotSender::new(1, 1, bytes(n), max_window)
+    }
+
+    /// The offsets of every chunk the sender will let go right now.
+    fn burst(sender: &mut SnapshotSender, chunk: usize) -> Vec<u64> {
+        std::iter::from_fn(|| sender.next_chunk(chunk, 1, 1, 0))
+            .map(|c| c.offset)
+            .collect()
+    }
+
     #[test]
     fn a_snapshot_is_cut_into_chunks_that_reassemble_exactly() {
         let data = bytes(1000);
-        let mut sender = SnapshotSender::new(7, 2, data.clone());
+        let mut sender = SnapshotSender::new(7, 2, data.clone(), 4);
         let mut assembler = SnapshotAssembler::start(7, 2, 1000).unwrap();
         let mut chunks = 0;
+        let mut on_the_way = std::collections::VecDeque::new();
         let assembled = loop {
-            let chunk = sender.next_chunk(300, 3, 1, 9);
+            on_the_way.extend(std::iter::from_fn(|| sender.next_chunk(300, 3, 1, 9)));
+            let chunk = on_the_way.pop_front().expect("the transfer is not stuck");
             assert!(chunk.data.len() <= 300);
             chunks += 1;
             match assembler.accept(chunk.offset, &chunk.data, chunk.done) {
@@ -229,17 +318,17 @@ mod tests {
 
     #[test]
     fn only_the_last_chunk_is_marked_done() {
-        let sender = SnapshotSender::new(1, 1, bytes(10));
-        assert!(!sender.next_chunk(4, 1, 1, 0).done);
-        assert!(sender.next_chunk(10, 1, 1, 0).done);
-        assert!(sender.next_chunk(1000, 1, 1, 0).done);
+        assert!(!sender(10, 1).next_chunk(4, 1, 1, 0).unwrap().done);
+        assert!(sender(10, 1).next_chunk(10, 1, 1, 0).unwrap().done);
+        assert!(sender(10, 1).next_chunk(1000, 1, 1, 0).unwrap().done);
     }
 
     #[test]
     fn an_empty_snapshot_is_one_empty_final_chunk() {
-        let sender = SnapshotSender::new(1, 1, Arc::new(Vec::new()));
-        let chunk = sender.next_chunk(64, 1, 1, 0);
+        let mut sender = sender(0, 4);
+        let chunk = sender.next_chunk(64, 1, 1, 0).unwrap();
         assert!(chunk.done && chunk.data.is_empty() && chunk.offset == 0);
+        assert!(sender.next_chunk(64, 1, 1, 0).is_none(), "and only one");
         let mut assembler = SnapshotAssembler::start(1, 1, 0).unwrap();
         assert_eq!(
             assembler.accept(0, &[], true),
@@ -248,16 +337,71 @@ mod tests {
     }
 
     #[test]
-    fn asking_again_without_an_answer_repeats_the_same_chunk() {
-        let sender = SnapshotSender::new(1, 1, bytes(100));
-        let a = sender.next_chunk(30, 1, 1, 5);
-        let b = sender.next_chunk(30, 1, 1, 6);
-        assert_eq!((a.offset, &a.data), (b.offset, &b.data));
+    fn the_window_opens_with_progress_up_to_its_limit() {
+        let mut sender = sender(1000, 3);
+        assert_eq!(burst(&mut sender, 10), vec![0], "one chunk to begin with");
+        assert!(sender.acknowledge(10));
+        assert_eq!(burst(&mut sender, 10), vec![10, 20]);
+        assert!(sender.acknowledge(20));
+        assert_eq!(burst(&mut sender, 10), vec![30, 40]);
+        assert!(sender.acknowledge(30));
+        assert_eq!(burst(&mut sender, 10), vec![50], "never more than three");
+        assert!(burst(&mut sender, 10).is_empty());
+    }
+
+    #[test]
+    fn a_transfer_that_stalls_goes_back_to_what_was_confirmed_one_chunk_at_a_time() {
+        let mut sender = sender(1000, 8);
+        burst(&mut sender, 10);
+        sender.acknowledge(10);
+        assert_eq!(burst(&mut sender, 10), vec![10, 20]);
+
+        for _ in 1..STALLED_AFTER_TICKS {
+            sender.tick();
+            assert!(
+                burst(&mut sender, 10).is_empty(),
+                "a slow answer is not a lost chunk"
+            );
+        }
+        sender.tick();
+        assert_eq!(burst(&mut sender, 10), vec![10], "stalled: from 10 again");
+
+        // The answer to the first copy of 20 may still arrive, ahead of what was sent again.
+        assert!(sender.acknowledge(30));
+        assert_eq!(burst(&mut sender, 10), vec![30, 40]);
+    }
+
+    #[test]
+    fn a_probe_carries_no_data_and_moves_nothing() {
+        let mut sender = sender(100, 4);
+        sender.next_chunk(30, 1, 1, 5).unwrap();
+        let probe = sender.probe(1, 1, 6);
+        assert_eq!((probe.offset, probe.data.len(), probe.done), (30, 0, false));
+        assert_eq!((probe.total_len, probe.seq), (100, 6));
+
+        // A follower that took the chunk before it confirms the same position again.
+        let mut assembler = SnapshotAssembler::start(1, 1, 100).unwrap();
+        assembler.accept(0, &[1; 30], false);
+        assert_eq!(
+            assembler.accept(probe.offset, &probe.data, probe.done),
+            ChunkOutcome::Accepted { next_offset: 30 }
+        );
+        sender.acknowledge(30);
+        assert_eq!(burst(&mut sender, 30), vec![30, 60]);
+    }
+
+    #[test]
+    fn a_chunk_that_could_not_be_queued_is_sent_again() {
+        let mut sender = sender(20, 4);
+        let chunk = sender.next_chunk(20, 1, 1, 0).unwrap();
+        assert!(chunk.done);
+        sender.not_sent(&chunk);
+        assert_eq!(burst(&mut sender, 20), vec![0]);
     }
 
     #[test]
     fn a_repeated_acknowledgement_does_not_ask_for_another_send() {
-        let mut sender = SnapshotSender::new(1, 1, bytes(100));
+        let mut sender = sender(100, 4);
         assert!(sender.acknowledge(30));
         assert!(
             !sender.acknowledge(30),
@@ -268,13 +412,17 @@ mod tests {
             "a follower that lost its progress sends us back"
         );
         assert_eq!(sender.offset(), 0);
+        assert_eq!(burst(&mut sender, 10), vec![0]);
     }
 
     #[test]
     fn an_acknowledgement_past_the_end_is_clamped() {
-        let mut sender = SnapshotSender::new(1, 1, bytes(10));
+        let mut sender = sender(10, 1);
         sender.acknowledge(500);
         assert_eq!(sender.offset(), 10);
+        // Nothing is left but to ask whether it is installed yet.
+        let last = sender.next_chunk(4, 1, 1, 0).unwrap();
+        assert!(last.done && last.data.is_empty() && last.offset == 10);
     }
 
     #[test]
@@ -322,9 +470,15 @@ mod tests {
     #[test]
     fn a_chunk_is_recognised_as_belonging_to_the_transfer_in_progress() {
         let assembler = SnapshotAssembler::start(7, 2, 100).unwrap();
-        let same = SnapshotSender::new(7, 2, bytes(100)).next_chunk(10, 1, 1, 0);
-        let other_index = SnapshotSender::new(8, 2, bytes(100)).next_chunk(10, 1, 1, 0);
-        let other_len = SnapshotSender::new(7, 2, bytes(101)).next_chunk(10, 1, 1, 0);
+        let same = SnapshotSender::new(7, 2, bytes(100), 1)
+            .next_chunk(10, 1, 1, 0)
+            .unwrap();
+        let other_index = SnapshotSender::new(8, 2, bytes(100), 1)
+            .next_chunk(10, 1, 1, 0)
+            .unwrap();
+        let other_len = SnapshotSender::new(7, 2, bytes(101), 1)
+            .next_chunk(10, 1, 1, 0)
+            .unwrap();
         assert!(assembler.is_receiving(&same));
         assert!(!assembler.is_receiving(&other_index));
         assert!(!assembler.is_receiving(&other_len));

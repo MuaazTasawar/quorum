@@ -549,3 +549,61 @@ fn a_snapshot_does_not_include_a_configuration_change_that_is_not_applied_yet() 
     let (restarted, _outputs, _connections) = make_cluster_recording(dir.path(), &[2, 3]);
     assert_eq!(members(&restarted), vec![1, 2, 3, 4]);
 }
+
+#[test]
+fn the_node_carries_on_while_its_snapshot_is_written() {
+    let dir = TestDir::new();
+    {
+        let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+        cluster.config.snapshot_threshold = 4;
+        let entries: Vec<LogEntry> = (1..=4).map(|i| put_log_entry(i, 1)).collect();
+        cluster.handle_rpc(2, append_request_committing(1, 2, 0, 0, entries, 4));
+        after_event(&mut cluster);
+        assert!(cluster.taking_snapshot);
+        assert_eq!(cluster.persistence.snapshot_base(), 0, "not yet");
+        assert_eq!(cluster.log.base_index(), 0, "so nothing is trimmed");
+        drain(&mut outputs, 2);
+
+        // More is written meanwhile: k2 again, and enough for another snapshot to be due.
+        let mut more: Vec<LogEntry> = (5..=9).map(|i| put_log_entry(i, 1)).collect();
+        more[0].command = Command::Put {
+            key: "k2".into(),
+            value: b"later".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        cluster.handle_rpc(2, append_request_committing(1, 2, 4, 1, more, 9));
+        after_event(&mut cluster);
+        assert_eq!(cluster.volatile.last_applied, 9, "applied at once");
+        assert_eq!(value_of(&cluster, "k2"), Some(b"later".to_vec()));
+        assert!(matches!(
+            drain(&mut outputs, 2).pop(),
+            Some(RpcMessage::AppendEntriesResponse(r)) if r.success
+        ));
+
+        assert!(run_job(&mut cluster));
+        assert!(!run_job(&mut cluster), "only one snapshot at a time");
+        assert!(!cluster.kv_store.is_frozen(), "changes are folded back in");
+        assert_eq!(cluster.persistence.snapshot_base(), 4);
+        assert_eq!(cluster.snapshots_taken, 1);
+        let (_, state) = storage::load_snapshot(dir.path().join(storage::SNAPSHOT_FILE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.len(), 4, "the state as of 4, and nothing after it");
+        assert_eq!(state.get("k2"), Some(&b"v2".to_vec()));
+
+        // The next one, due already, follows and includes what was written meanwhile.
+        settle(&mut cluster);
+        assert_eq!(cluster.persistence.snapshot_base(), 9);
+        assert_eq!(value_of(&cluster, "k2"), Some(b"later".to_vec()));
+    }
+    let (restarted, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    assert_eq!(value_of(&restarted, "k2"), Some(b"later".to_vec()));
+    assert_eq!(restarted.kv_store.len(), 8);
+}
+
+#[test]
+fn a_panic_in_snapshot_work_is_an_error_like_any_other() {
+    let failed: Result<(), String> = jobs::guarded(|| panic!("boom"));
+    assert!(failed.unwrap_err().contains("panicked"));
+}

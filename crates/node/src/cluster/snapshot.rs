@@ -1,10 +1,30 @@
 //! Snapshots and log compaction, and the InstallSnapshot transfer in both directions.
+//!
+//! Everything here that takes time in proportion to the size of the state is a job (see `jobs`):
+//! this module starts it and, when it is done, puts the result into effect.
 
+use super::jobs::{guarded, JobResult, ReceivedSnapshot};
 use super::*;
+use storage::PreparedSnapshot;
+
+/// The most chunks of a snapshot that may be on their way to a follower at once...
+const MAX_WINDOW_CHUNKS: usize = 16;
+/// ... and the most bytes, if the chunks are large (one chunk is always allowed).
+const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+/// A complete snapshot from the leader that is being checked, decoded and written to disk.
+pub(super) struct Installing {
+    index: u64,
+    term: Term,
+    total_len: u64,
+    /// Who to tell when it is installed, and the last heartbeat round heard from them.
+    from: NodeId,
+    seq: u64,
+}
 
 impl Cluster {
-    /// Takes a snapshot once enough entries have been applied since the last one,
-    /// then trims whatever part of the log is safe to discard.
+    /// Starts a snapshot once enough entries have been applied since the last one,
+    /// and trims whatever part of the log is safe to discard.
     ///
     /// A snapshot is optional: it only saves disk and replay time. So a failure to
     /// write one is logged and retried later, never fatal, unlike a failed write of
@@ -16,14 +36,19 @@ impl Cluster {
         }
         let applied = self.volatile.last_applied;
         let last_snapshot = self.persistence.snapshot_base();
-        if applied >= last_snapshot + threshold && applied >= self.snapshot_retry_after {
-            self.take_snapshot(applied);
+        if applied >= last_snapshot + threshold
+            && applied >= self.snapshot_retry_after
+            && !self.taking_snapshot
+            && self.installing.is_none()
+        {
+            self.start_snapshot(applied);
         }
         self.compact_log();
     }
 
-    /// Snapshots the state machine as of `index`, which must be what it has applied.
-    pub(super) fn take_snapshot(&mut self, index: u64) {
+    /// Starts writing a snapshot of the state machine as of `index`, which must be what it has
+    /// applied. The state is frozen, not copied, and the node carries on meanwhile.
+    fn start_snapshot(&mut self, index: u64) {
         let Some(term) = self.log.term_at(index) else {
             return;
         };
@@ -32,23 +57,60 @@ impl Cluster {
             last_included_term: term,
             membership: self.history.membership_at(index),
         };
-        let started = Instant::now();
-        match self
-            .persistence
-            .save_snapshot_only(metadata, &self.kv_store)
-        {
-            Ok(()) => {
-                self.snapshot_write.observe(started.elapsed());
-                self.snapshots_taken += 1;
-                info!(
-                    index,
-                    keys = self.kv_store.len(),
-                    took_ms = started.elapsed().as_millis() as u64,
-                    "snapshot taken"
-                );
+        self.taking_snapshot = true;
+        let state = self.kv_store.freeze();
+        let path = self.persistence.snapshot_path().to_path_buf();
+        self.jobs.submit(Box::new(move || {
+            let started = std::time::Instant::now();
+            // `state` is dropped with the closure, before the loop is told: see `thaw`.
+            let result = guarded(move || PreparedSnapshot::write(&path, &metadata, &state));
+            JobResult::Written {
+                index,
+                result,
+                took: started.elapsed(),
             }
-            Err(e) => {
-                error!(error = %e, index, "could not write a snapshot - carrying on without one");
+        }));
+    }
+
+    /// Puts the result of a finished job into effect.
+    pub(super) fn handle_job_result(&mut self, result: JobResult) {
+        match result {
+            JobResult::Written {
+                index,
+                result,
+                took,
+            } => self.snapshot_written(index, result, took),
+            JobResult::Loaded(result) => self.snapshot_loaded(result),
+            JobResult::Received(result) => self.snapshot_received(result),
+            JobResult::Freed => {}
+        }
+        self.jobs.finished();
+    }
+
+    fn snapshot_written(
+        &mut self,
+        index: u64,
+        result: Result<PreparedSnapshot, String>,
+        took: std::time::Duration,
+    ) {
+        self.taking_snapshot = false;
+        self.kv_store.thaw();
+        if index <= self.persistence.snapshot_base() {
+            return; // one from the leader overtook it; dropping it deletes the file
+        }
+        let adopted = result.and_then(|prepared| {
+            self.persistence
+                .adopt_snapshot(prepared, index)
+                .map_err(|e| e.to_string())
+        });
+        match adopted {
+            Ok(()) => {
+                self.snapshot_write.observe(took);
+                self.snapshots_taken += 1;
+                info!(index, took_ms = took.as_millis() as u64, "snapshot taken");
+            }
+            Err(error) => {
+                error!(%error, index, "could not write a snapshot - carrying on without one");
                 self.snapshot_retry_after = index + self.config.snapshot_threshold;
             }
         }
@@ -72,7 +134,8 @@ impl Cluster {
         if upto <= self.log.base_index() {
             return;
         }
-        match self.persistence.compact_log_through(upto) {
+        let kept = self.log.entries_after(upto);
+        match self.persistence.compact_log_through(upto, &kept) {
             Ok(()) => {
                 self.log
                     .compact_through(upto)
@@ -99,47 +162,97 @@ impl Cluster {
             .unwrap_or(u64::MAX)
     }
 
-    /// Begins a transfer of the newest snapshot. The bytes are read once and shared by
-    /// every follower being sent that snapshot, and kept for the whole transfer, so a
-    /// newer snapshot taken meanwhile cannot change what is half sent.
-    pub(super) fn start_snapshot_send(&mut self) -> Option<SnapshotSender> {
-        let snapshot_index = self.persistence.snapshot_base();
-        if let Some((index, term, data)) = &self.snapshot_cache {
-            if *index == snapshot_index {
-                return Some(SnapshotSender::new(*index, *term, data.clone()));
-            }
-        }
-        let bytes = match self.persistence.read_snapshot_bytes() {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                error!("a peer needs a snapshot but this node has none on disk");
-                return None;
-            }
-            Err(e) => {
-                error!(error = %e, "could not read the snapshot to send it");
-                return None;
-            }
-        };
-        // Reading it also checks it: a snapshot damaged on this disk is not sent on.
-        let metadata = match storage::peek_snapshot_metadata(&bytes) {
-            Ok(metadata) => metadata,
-            Err(e) => {
-                error!(error = %e, "the snapshot on disk is damaged - not sending it");
-                return None;
-            }
-        };
-        let data = Arc::new(bytes);
-        let (index, term) = (metadata.last_included_index, metadata.last_included_term);
-        self.snapshot_cache = Some((index, term, data.clone()));
-        Some(SnapshotSender::new(index, term, data))
+    /// Begins a transfer of the newest snapshot, if its bytes are at hand. They are read once
+    /// and shared by every follower being sent that snapshot, and kept for the whole transfer,
+    /// so a newer snapshot taken meanwhile cannot change what is half sent.
+    fn start_snapshot_send(&self) -> Option<SnapshotSender> {
+        let (index, term, data) = self.snapshot_cache.as_ref()?;
+        (*index == self.persistence.snapshot_base())
+            .then(|| SnapshotSender::new(*index, *term, data.clone(), self.snapshot_window()))
     }
 
-    /// Sends the chunk of the snapshot the peer is up to. Called on every heartbeat
-    /// tick, so a chunk or its answer that was lost is simply sent again; the
-    /// follower resumes from wherever it really is.
-    pub(super) fn send_snapshot_chunk(&mut self, peer_id: NodeId, seq: u64) {
+    /// How many chunks may be on their way to one follower at once. A quarter of its queue at
+    /// most, so that a transfer does not push other messages out.
+    fn snapshot_window(&self) -> u64 {
+        let by_bytes = MAX_WINDOW_BYTES / self.config.snapshot_chunk_bytes.max(1);
+        let by_queue = self.config.limits.channel_capacity / 4;
+        MAX_WINDOW_CHUNKS.min(by_bytes).min(by_queue).max(1) as u64
+    }
+
+    /// Starts reading the snapshot file, unless that is already under way. Reading it also
+    /// checks it: a snapshot damaged on this disk is not sent on.
+    fn load_snapshot_to_send(&mut self) {
+        if self.loading_snapshot {
+            return;
+        }
+        self.loading_snapshot = true;
+        let path = self.persistence.snapshot_path().to_path_buf();
+        self.jobs.submit(Box::new(move || {
+            JobResult::Loaded(guarded(move || {
+                let bytes = std::fs::read(&path)?;
+                Ok((storage::peek_snapshot_metadata(&bytes)?, bytes))
+            }))
+        }));
+    }
+
+    fn snapshot_loaded(&mut self, result: Result<(storage::SnapshotMetadata, Vec<u8>), String>) {
+        self.loading_snapshot = false;
+        let (metadata, bytes) = match result {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                // The next heartbeat that finds a peer in need of it tries again.
+                error!(%error, "a peer needs a snapshot but it cannot be read from disk");
+                return;
+            }
+        };
+        if self.volatile.role != Role::Leader {
+            return;
+        }
+        self.snapshot_cache = Some((
+            metadata.last_included_index,
+            metadata.last_included_term,
+            Arc::new(bytes),
+        ));
+        let mut waiting: Vec<NodeId> = self
+            .peer_outboxes
+            .keys()
+            .copied()
+            .filter(|id| !self.snapshot_sends.contains_key(id) && self.needs_snapshot(*id))
+            .collect();
+        waiting.sort_unstable();
+        for peer_id in waiting {
+            self.send_append_entries_to(peer_id, self.heartbeat_seq);
+        }
+    }
+
+    /// Whether the entries this peer needs next are only in the snapshot any more.
+    pub(super) fn needs_snapshot(&self, peer_id: NodeId) -> bool {
+        let next_index = *self.leader_state.next_index.get(&peer_id).unwrap_or(&1);
+        !self.log.can_send_after(next_index.saturating_sub(1))
+    }
+
+    /// Sends the peer as much of the snapshot as its window has room for, and at least
+    /// something: every heartbeat round must reach every follower.
+    pub(super) fn send_snapshot(&mut self, peer_id: NodeId, seq: u64) {
+        let (term, me) = (self.persistent.current_term, self.config.id);
         if !self.snapshot_sends.contains_key(&peer_id) {
             let Some(sender) = self.start_snapshot_send() else {
+                self.load_snapshot_to_send();
+                // Until it is read, an empty first chunk: it tells the follower that this
+                // leader is alive, and the real transfer begins at offset 0 regardless.
+                let index = self.persistence.snapshot_base();
+                let keepalive = InstallSnapshotRequest {
+                    term,
+                    leader_id: me,
+                    last_included_index: index,
+                    last_included_term: self.log.term_at(index).unwrap_or(0),
+                    offset: 0,
+                    total_len: 0,
+                    data: Vec::new(),
+                    done: false,
+                    seq,
+                };
+                self.send_to(peer_id, RpcMessage::InstallSnapshot(keepalive));
                 return;
             };
             info!(
@@ -150,13 +263,50 @@ impl Cluster {
             );
             self.snapshot_sends.insert(peer_id, sender);
         }
-        let request = self.snapshot_sends[&peer_id].next_chunk(
-            self.config.snapshot_chunk_bytes,
-            self.persistent.current_term,
-            self.config.id,
-            seq,
-        );
-        self.send_to(peer_id, RpcMessage::InstallSnapshot(request));
+        if !self.stream_snapshot(peer_id, seq) {
+            let probe = self.snapshot_sends[&peer_id].probe(term, me, seq);
+            self.send_to(peer_id, RpcMessage::InstallSnapshot(probe));
+        }
+    }
+
+    /// Sends the peer the chunks its window has room for. Returns whether there were any.
+    fn stream_snapshot(&mut self, peer_id: NodeId, seq: u64) -> bool {
+        let (term, me) = (self.persistent.current_term, self.config.id);
+        let chunk_bytes = self.config.snapshot_chunk_bytes;
+        let mut any = false;
+        while let Some(chunk) = self
+            .snapshot_sends
+            .get_mut(&peer_id)
+            .and_then(|sender| sender.next_chunk(chunk_bytes, term, me, seq))
+        {
+            any = true;
+            let position = InstallSnapshotRequest {
+                data: Vec::new(),
+                ..chunk
+            };
+            if !self.send_to(
+                peer_id,
+                RpcMessage::InstallSnapshot(InstallSnapshotRequest {
+                    data: chunk.data,
+                    ..position.clone()
+                }),
+            ) {
+                // Its queue is full: carry on from here later.
+                if let Some(sender) = self.snapshot_sends.get_mut(&peer_id) {
+                    sender.not_sent(&position);
+                }
+                break;
+            }
+        }
+        any
+    }
+
+    /// Once per heartbeat interval: transfers that made no progress since the last one go back
+    /// to what the follower confirmed, so a chunk or an answer that was lost is made up for.
+    pub(super) fn tick_snapshot_sends(&mut self) {
+        for sender in self.snapshot_sends.values_mut() {
+            sender.tick();
+        }
     }
 
     pub(super) fn handle_install_snapshot_response(
@@ -197,12 +347,13 @@ impl Cluster {
             // Only a CHANGE of position sends more: a repeated answer (to a chunk that
             // was sent twice) must not make every duplicate multiply.
             let seq = self.heartbeat_seq;
-            self.send_snapshot_chunk(from, seq);
+            self.stream_snapshot(from, seq);
         }
     }
 
     /// Handles one chunk of a snapshot from the leader. The snapshot is assembled in
-    /// memory and installed only once it is complete and has passed its checksum.
+    /// memory; once complete it is checked, decoded and written to disk by a job, and only
+    /// then installed. Until it is, the answer is "all of it is here, not installed yet".
     pub(super) fn handle_install_snapshot(&mut self, from: NodeId, req: InstallSnapshotRequest) {
         let reply = |me: &Cluster, next_offset: u64, installed: bool| {
             RpcMessage::InstallSnapshotResponse(InstallSnapshotResponse {
@@ -239,6 +390,19 @@ impl Cluster {
         if req.last_included_index <= self.volatile.commit_index {
             self.incoming_snapshot = None;
             let answer = reply(self, req.total_len, true);
+            self.send_to(from, answer);
+            return;
+        }
+
+        if let Some(installing) = &mut self.installing {
+            let this_one = installing.index == req.last_included_index
+                && installing.term == req.last_included_term;
+            if this_one {
+                installing.from = from;
+                installing.seq = req.seq;
+            }
+            // A different one has to wait until this one is done with.
+            let answer = reply(self, if this_one { req.total_len } else { 0 }, false);
             self.send_to(from, answer);
             return;
         }
@@ -287,35 +451,72 @@ impl Cluster {
             }
             ChunkOutcome::Complete(bytes) => {
                 self.incoming_snapshot = None;
-                match self.install_received_snapshot(
-                    bytes,
-                    req.last_included_index,
-                    req.last_included_term,
-                ) {
-                    Ok(()) => reply(self, req.total_len, true),
-                    Err(reason) => {
-                        warn!(%reason, "the snapshot received from the leader was not installed");
-                        reply(self, 0, false)
-                    }
-                }
+                self.installing = Some(Installing {
+                    index: req.last_included_index,
+                    term: req.last_included_term,
+                    total_len: req.total_len,
+                    from,
+                    seq: req.seq,
+                });
+                let path = self.persistence.snapshot_path().to_path_buf();
+                self.jobs.submit(Box::new(move || {
+                    JobResult::Received(guarded(move || {
+                        // Checked before anything is written.
+                        let (metadata, state) = storage::decode_snapshot(&bytes)?;
+                        Ok(ReceivedSnapshot {
+                            prepared: PreparedSnapshot::write_bytes(&path, &bytes)?,
+                            metadata,
+                            state,
+                        })
+                    }))
+                }));
+                reply(self, req.total_len, false)
             }
         };
         self.send_to(from, answer);
     }
 
+    /// A snapshot from the leader has been checked and written to disk (or could not be):
+    /// installs it and tells the leader.
+    fn snapshot_received(&mut self, result: Result<ReceivedSnapshot, String>) {
+        let Some(installing) = self.installing.take() else {
+            return;
+        };
+        if self.volatile.role == Role::Leader {
+            // Elected meanwhile, so the log here already holds every committed entry.
+            return;
+        }
+        let installed =
+            result.and_then(|received| self.install(received, installing.index, installing.term));
+        if let Err(reason) = &installed {
+            warn!(%reason, "the snapshot received from the leader was not installed");
+        }
+        let answer = RpcMessage::InstallSnapshotResponse(InstallSnapshotResponse {
+            term: self.persistent.current_term,
+            next_offset: installed.as_ref().map_or(0, |()| installing.total_len),
+            installed: installed.is_ok(),
+            last_included_index: installing.index,
+            seq: installing.seq,
+        });
+        self.send_to(installing.from, answer);
+    }
+
     /// Replaces this node's state with a complete snapshot from the leader.
     ///
-    /// Checked first: the bytes must pass their checksum and describe exactly the
-    /// snapshot the leader said it was sending. Then the disk is updated (snapshot
-    /// first, then the log, see `Persistence::install_snapshot_bytes`) and only then
-    /// the in-memory state, so a failure part way leaves memory untouched.
-    pub(super) fn install_received_snapshot(
+    /// It must describe exactly the snapshot the leader said it was sending. Then the disk is
+    /// updated (snapshot first, then the log, see `Persistence::install_prepared_snapshot`) and
+    /// only then the in-memory state, so a failure part way leaves memory untouched.
+    fn install(
         &mut self,
-        bytes: Vec<u8>,
+        received: ReceivedSnapshot,
         index: u64,
         term: Term,
     ) -> Result<(), String> {
-        let (metadata, state) = storage::decode_snapshot(&bytes).map_err(|e| e.to_string())?;
+        let ReceivedSnapshot {
+            prepared,
+            metadata,
+            state,
+        } = received;
         if metadata.last_included_index != index || metadata.last_included_term != term {
             return Err(format!(
                 "it describes index {} term {}, not the index {index} term {term} announced",
@@ -323,19 +524,29 @@ impl Cluster {
             ));
         }
         if index <= self.volatile.commit_index {
-            return Ok(()); // already covered
+            return Ok(()); // covered by entries that arrived meanwhile
         }
 
         // Does the log already hold the snapshot's last entry? Then what follows it
         // is still valid and is kept; otherwise the whole log goes (Raft paper §7).
         let keep_suffix = index <= self.log.last_index() && self.log.term_at(index) == Some(term);
+        let kept = if keep_suffix {
+            self.log.entries_after(index)
+        } else {
+            Vec::new()
+        };
         persist_must(
             self.persistence
-                .install_snapshot_bytes(&bytes, &metadata, keep_suffix),
+                .install_prepared_snapshot(prepared, index, &kept),
             "snapshot install",
         );
 
-        self.kv_store = state;
+        // Freeing millions of keys takes a while too.
+        let replaced = std::mem::replace(&mut self.kv_store, state);
+        self.jobs.submit(Box::new(move || {
+            drop(replaced);
+            JobResult::Freed
+        }));
         self.log.install_snapshot_point(index, term);
         self.volatile.commit_index = index;
         self.volatile.last_applied = index;

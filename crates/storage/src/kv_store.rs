@@ -1,6 +1,7 @@
 use raft_core::{ConfigChange, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// The most client sessions the state machine keeps. Registering one more evicts the session
 /// used least recently (by log index), so every node evicts the same one. A constant, not a
@@ -127,10 +128,58 @@ impl Command {
 /// The client sessions are part of the state machine too: which retried requests to ignore
 /// must be decided identically on every node, survive a change of leader, and travel in
 /// snapshots.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+///
+/// The store can be **frozen** ([`freeze`](Self::freeze)): the state at that moment is handed
+/// out to be written to disk by another thread while this one carries on applying entries.
+/// Freezing copies no data. The map is shared as it is and left untouched; what changes
+/// meanwhile is kept aside in `changes`, and [`thaw`](Self::thaw) folds it back in. So what a
+/// snapshot costs the node is proportional to what is written while it is taken, not to the
+/// size of the state.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(from = "StateOwned")]
 pub struct KvStore {
+    data: Arc<HashMap<String, Vec<u8>>>,
+    /// While frozen: the keys written (`Some`) or deleted (`None`) since.
+    changes: Option<HashMap<String, Option<Vec<u8>>>>,
+    /// Each behind its own `Arc`, so freezing copies pointers; at most `MAX_SESSIONS` of them.
+    sessions: BTreeMap<u64, Arc<ClientSession>>,
+}
+
+/// The state machine as it was when [`KvStore::freeze`] was called. Does not change, and can be
+/// sent to another thread. Encodes to exactly the bytes the store itself would have.
+#[derive(Debug, Serialize)]
+pub struct FrozenState {
+    data: Arc<HashMap<String, Vec<u8>>>,
+    sessions: BTreeMap<u64, Arc<ClientSession>>,
+}
+
+/// What a store is decoded from: the same two fields, in the same order, as `FrozenState`.
+#[derive(Deserialize)]
+struct StateOwned {
     data: HashMap<String, Vec<u8>>,
-    sessions: BTreeMap<u64, ClientSession>,
+    sessions: BTreeMap<u64, Arc<ClientSession>>,
+}
+
+impl From<StateOwned> for KvStore {
+    fn from(state: StateOwned) -> Self {
+        Self {
+            data: Arc::new(state.data),
+            changes: None,
+            sessions: state.sessions,
+        }
+    }
+}
+
+impl Serialize for KvStore {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut whole = self.clone();
+        whole.thaw();
+        FrozenState {
+            data: whole.data,
+            sessions: whole.sessions,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl KvStore {
@@ -142,8 +191,58 @@ impl KvStore {
     /// decodes to.
     pub(crate) fn from_data(data: HashMap<String, Vec<u8>>) -> Self {
         Self {
-            data,
-            sessions: BTreeMap::new(),
+            data: Arc::new(data),
+            ..Self::default()
+        }
+    }
+
+    /// Hands out the state as it is now, for another thread to write to disk, and keeps later
+    /// changes aside until [`thaw`](Self::thaw). Freezing again starts a new frozen state.
+    pub fn freeze(&mut self) -> FrozenState {
+        self.thaw();
+        self.changes = Some(HashMap::new());
+        FrozenState {
+            data: self.data.clone(),
+            sessions: self.sessions.clone(),
+        }
+    }
+
+    /// Folds what changed since [`freeze`](Self::freeze) back into the state. Drop the
+    /// `FrozenState` first: while it is alive the whole map has to be copied to change it.
+    /// Does nothing if the store is not frozen.
+    pub fn thaw(&mut self) {
+        let Some(changes) = self.changes.take() else {
+            return;
+        };
+        if changes.is_empty() {
+            return;
+        }
+        let data = Arc::make_mut(&mut self.data);
+        for (key, value) in changes {
+            match value {
+                Some(value) => data.insert(key, value),
+                None => data.remove(&key),
+            };
+        }
+    }
+
+    /// Whether changes are being kept aside, between `freeze` and `thaw`.
+    pub fn is_frozen(&self) -> bool {
+        self.changes.is_some()
+    }
+
+    /// Sets (`Some`) or deletes (`None`) a key and returns the value it held before.
+    fn write(&mut self, key: &str, value: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        if let Some(changes) = &mut self.changes {
+            return match changes.insert(key.to_string(), value) {
+                Some(previous) => previous,
+                None => self.data.get(key).cloned(),
+            };
+        }
+        let data = Arc::make_mut(&mut self.data);
+        match value {
+            Some(value) => data.insert(key.to_string(), value),
+            None => data.remove(key),
         }
     }
 
@@ -166,9 +265,9 @@ impl KvStore {
     pub fn apply_entry(&mut self, index: u64, command: &Command) -> ApplyOutcome {
         match command {
             Command::Put { key, value } => {
-                ApplyOutcome::Applied(self.data.insert(key.clone(), value.clone()))
+                ApplyOutcome::Applied(self.write(key, Some(value.clone())))
             }
-            Command::Delete { key } => ApplyOutcome::Applied(self.data.remove(key)),
+            Command::Delete { key } => ApplyOutcome::Applied(self.write(key, None)),
             // Membership is not key-value state; the node reads it from the log.
             Command::NoOp | Command::AddNode { .. } | Command::RemoveNode { .. } => {
                 ApplyOutcome::Applied(None)
@@ -198,11 +297,11 @@ impl KvStore {
         }
         self.sessions.insert(
             index,
-            ClientSession {
+            Arc::new(ClientSession {
                 floor: 1,
                 applied: BTreeSet::new(),
                 last_used: index,
-            },
+            }),
         );
         ApplyOutcome::SessionRegistered(index)
     }
@@ -218,6 +317,8 @@ impl KvStore {
         let Some(session) = self.sessions.get_mut(&client_id) else {
             return ApplyOutcome::SessionUnknown;
         };
+        // Copied first if a frozen state still shares it: one session, never all of them.
+        let session = Arc::make_mut(session);
         session.last_used = index;
         // Everything below `first_unanswered` is settled for good: forget it.
         if first_unanswered > session.floor {
@@ -235,9 +336,9 @@ impl KvStore {
         session.applied.insert(seq);
         match command {
             Command::Put { key, value } => {
-                ApplyOutcome::Applied(self.data.insert(key.clone(), value.clone()))
+                ApplyOutcome::Applied(self.write(key, Some(value.clone())))
             }
-            Command::Delete { key } => ApplyOutcome::Applied(self.data.remove(key)),
+            Command::Delete { key } => ApplyOutcome::Applied(self.write(key, None)),
             // Only key-value writes travel in a session; anything else is refused before
             // it is logged, and changes nothing if it ever got here.
             _ => ApplyOutcome::Applied(None),
@@ -251,19 +352,30 @@ impl KvStore {
 
     /// The session with this id, if it is open.
     pub fn session(&self, client_id: u64) -> Option<&ClientSession> {
-        self.sessions.get(&client_id)
+        self.sessions.get(&client_id).map(Arc::as_ref)
     }
 
     pub fn get(&self, key: &str) -> Option<&Vec<u8>> {
-        self.data.get(key)
+        match self.changes.as_ref().and_then(|c| c.get(key)) {
+            Some(changed) => changed.as_ref(),
+            None => self.data.get(key),
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.data.len()
+        let mut len = self.data.len();
+        for (key, value) in self.changes.iter().flatten() {
+            match (self.data.contains_key(key), value.is_some()) {
+                (false, true) => len += 1,
+                (true, false) => len -= 1,
+                _ => {}
+            }
+        }
+        len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.len() == 0
     }
 }
 
@@ -546,5 +658,122 @@ mod tests {
             in_session(0, 0, 0, Command::NoOp).encode().unwrap()[..4],
             [6, 0, 0, 0]
         );
+    }
+
+    // ---- freezing ------------------------------------------------------------
+
+    fn set(store: &mut KvStore, key: &str, value: &str) -> Option<Vec<u8>> {
+        store.apply(&Command::Put {
+            key: key.into(),
+            value: value.into(),
+        })
+    }
+
+    fn delete(store: &mut KvStore, key: &str) -> Option<Vec<u8>> {
+        store.apply(&Command::Delete { key: key.into() })
+    }
+
+    /// What a frozen state holds, read back the way a snapshot is.
+    fn decoded(frozen: &FrozenState) -> KvStore {
+        bincode::deserialize(&bincode::serialize(frozen).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_frozen_state_stays_as_it_was_while_the_store_moves_on() {
+        let mut store = KvStore::new();
+        for key in ["kept", "changed", "deleted"] {
+            set(&mut store, key, "old");
+        }
+        let frozen = store.freeze();
+
+        // The store answers with what is written meanwhile, previous values included.
+        assert_eq!(set(&mut store, "changed", "new"), Some(b"old".to_vec()));
+        assert_eq!(set(&mut store, "changed", "newer"), Some(b"new".to_vec()));
+        assert_eq!(delete(&mut store, "deleted"), Some(b"old".to_vec()));
+        assert_eq!(delete(&mut store, "deleted"), None);
+        assert_eq!(set(&mut store, "added", "x"), None);
+        assert_eq!(delete(&mut store, "never-there"), None);
+        let check = |store: &KvStore| {
+            assert_eq!(store.get("kept"), Some(&b"old".to_vec()));
+            assert_eq!(store.get("changed"), Some(&b"newer".to_vec()));
+            assert_eq!(store.get("deleted"), None);
+            assert_eq!(store.get("added"), Some(&b"x".to_vec()));
+            assert_eq!(store.len(), 3);
+        };
+        check(&store);
+
+        // The frozen state holds none of it.
+        let then = decoded(&frozen);
+        assert_eq!(then.len(), 3);
+        assert_eq!(then.get("changed"), Some(&b"old".to_vec()));
+        assert_eq!(then.get("deleted"), Some(&b"old".to_vec()));
+        assert_eq!(then.get("added"), None);
+
+        // Encoding the store itself mid-freeze includes everything.
+        check(&bincode::deserialize(&bincode::serialize(&store).unwrap()).unwrap());
+
+        drop(frozen);
+        store.thaw();
+        assert!(!store.is_frozen());
+        check(&store);
+        store.thaw(); // harmless when not frozen
+        check(&store);
+    }
+
+    #[test]
+    fn freezing_and_thawing_copy_no_data() {
+        let mut store = KvStore::new();
+        set(&mut store, "a", "1");
+        let map = Arc::as_ptr(&store.data);
+        let frozen = store.freeze();
+        assert_eq!(Arc::as_ptr(&frozen.data), map, "shared, not copied");
+        set(&mut store, "b", "2");
+        assert_eq!(Arc::as_ptr(&store.data), map, "nor copied by a write");
+        drop(frozen);
+        store.thaw();
+        assert_eq!(Arc::as_ptr(&store.data), map);
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn sessions_are_frozen_too() {
+        let mut store = KvStore::new();
+        store.apply_entry(5, &Command::RegisterSession);
+        let request = |seq| Command::Session {
+            client_id: 5,
+            seq,
+            first_unanswered: 1,
+            command: Box::new(Command::Put {
+                key: "k".into(),
+                value: vec![seq as u8],
+            }),
+        };
+        store.apply_entry(6, &request(1));
+        let frozen = store.freeze();
+        store.apply_entry(7, &request(2));
+        store.apply_entry(8, &Command::RegisterSession);
+
+        let then = decoded(&frozen);
+        assert_eq!(then.session_count(), 1);
+        assert_eq!(then.session(5).unwrap().applied, BTreeSet::from([1]));
+        assert_eq!(then.session(5).unwrap().last_used, 6);
+        assert_eq!(store.session_count(), 2);
+        assert_eq!(store.session(5).unwrap().applied, BTreeSet::from([1, 2]));
+        assert_eq!(
+            store.apply_entry(9, &request(2)),
+            ApplyOutcome::Duplicate,
+            "a write made while frozen is remembered"
+        );
+    }
+
+    #[test]
+    fn thawing_while_the_frozen_state_is_still_held_is_slower_but_right() {
+        let mut store = KvStore::new();
+        set(&mut store, "a", "1");
+        let frozen = store.freeze();
+        set(&mut store, "a", "2");
+        store.thaw();
+        assert_eq!(store.get("a"), Some(&b"2".to_vec()));
+        assert_eq!(decoded(&frozen).get("a"), Some(&b"1".to_vec()));
     }
 }

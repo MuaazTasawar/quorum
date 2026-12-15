@@ -86,6 +86,23 @@ A 25 s write run with 16 clients; 10 s in, the bench tool finds the leader and k
   the election. (The benchmark does not read its data back; that writes survive a leader crash is what
   `cluster_integration_test` and the linearizability-checked simulation show.)
 
+## Results: writes during a snapshot
+
+What a client sees while the nodes take a snapshot of a large state, and while a new node is sent one. Before: the
+build in which all snapshot work ran inside the event loop. After: the one that does it on a separate thread and
+streams it. Three nodes, 1600 values of 64 KiB (about 100 MB), data on the SSD, one client writing small values one
+after the other over plain HTTP; three runs of each build, in alternation.
+
+| | Before | After |
+|---|---:|---:|
+| Slowest write while all three nodes take a snapshot | 2.7 s, 3.2 s, 6.1 s | **71 ms, 75 ms, 172 ms** |
+| Runs in which the leader was replaced meanwhile | 2 of 3 | **0 of 3** |
+| Slowest write while a fourth node is sent the snapshot and installs it | 292-461 ms | **35-48 ms** |
+| From adding that node to it having the snapshot | 2.4-4.3 s | 2.1-2.5 s |
+
+The 6.1 s run was made while the machine was busy with something else. The time to install hardly changes: on
+loopback there are hardly any round trips to wait for, so streaming should matter more on a real network (not measured).
+
 ## Results: the Docker Compose cluster
 
 The 5-node cluster from [`docker-compose.yml`](../docker-compose.yml) (release image, one named volume per node), on the

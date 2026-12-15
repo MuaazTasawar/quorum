@@ -454,8 +454,13 @@ impl Wal {
             .into_iter()
             .filter(|e| keep(e))
             .collect();
+        self.replace_with(&kept)
+    }
 
-        replace_file(&self.path, &kept)?;
+    /// Atomically replaces everything in the log by `entries`. Costs in proportion to those, not
+    /// to what the file holds now, which is never read.
+    pub fn replace_with(&mut self, entries: &[LogEntry]) -> Result<(), WalError> {
+        replace_file(&self.path, entries)?;
         self.sync_count += 1;
         self.file = open_for_append(&self.path)?;
         self.needs_header = false;

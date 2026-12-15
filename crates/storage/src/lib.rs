@@ -10,7 +10,7 @@ pub mod wal;
 pub use hard_state::{load_hard_state, save_hard_state, HardStateError};
 pub use keys::{validate_key, KeyError, MAX_KEY_BYTES};
 pub use kv_store::{
-    ApplyOutcome, ClientSession, Command, CommandError, KvStore, MAX_SESSIONS,
+    ApplyOutcome, ClientSession, Command, CommandError, FrozenState, KvStore, MAX_SESSIONS,
     MAX_UNACKNOWLEDGED_PER_SESSION,
 };
 pub use lock::{DirLock, LockError, LOCK_FILE};
@@ -19,6 +19,7 @@ pub use persistence::{
 };
 pub use snapshot::{
     decode_snapshot, encode_snapshot, load_snapshot, peek_snapshot_metadata, save_snapshot,
-    write_snapshot_bytes, SnapshotError, SnapshotMetadata, SNAPSHOT_FILE, SNAPSHOT_FORMAT_VERSION,
+    write_snapshot_bytes, PreparedSnapshot, SnapshotError, SnapshotMetadata, SNAPSHOT_FILE,
+    SNAPSHOT_FORMAT_VERSION,
 };
 pub use wal::{Wal, WalError, WalFormat, WalRecovery, WAL_FORMAT_VERSION};

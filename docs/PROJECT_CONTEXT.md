@@ -8,7 +8,7 @@ Repo: github.com/MuaazTasawar/quorum. Windows + PowerShell workflow. Rust worksp
 - raft-core: pure algorithm (no I/O): roles, election, pre-vote, replication, commit rule, Membership.
 - storage: WAL (group commit, torn-tail recovery), hard state (term/vote), Persistence facade, KvStore, Command (Put/Delete/NoOp/AddNode/RemoveNode), snapshot.rs (library only).
 - transport: length-prefixed bincode frames over TCP.
-- node: server. cluster/ is the single-owner event loop (mod.rs: struct + loop; rpc, election, replication, requests, snapshot,
+- node: server. cluster/ is the single-owner event loop (mod.rs: struct + loop; rpc, election, replication, requests, snapshot, jobs,
   membership, status, types; unit tests in cluster/tests/ by topic); network.rs; metrics_api.rs (HTTP + WS); config.rs; errors.rs.
 - client: Rust SDK (leader tracking). chaos: Windows/3-node failure-injection CLI.
 
@@ -420,6 +420,27 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Startup: peer_tls_from_env(node_id) -> PeerTls::check_node_id: another node's certificate, or one with no id, stops the node.
 - Test PKI helpers take the id now (PeerCa::node(Some(id)), write_node(dir, Some(id))).
 
+## Phase 40 (done): snapshots off the event loop, streamed (731 tests)
+- cluster/jobs.rs: Jobs runs one job at a time on spawn_blocking; the next starts only after the loop has handled the last
+  result (so reading the snapshot file never overlaps a rename). Jobs never touch node state: they return a JobResult
+  (Written / Loaded / Received / Freed) and the loop decides. guarded() turns a panic into an error. Unit tests use
+  Runner::ByHand + run_job / run_jobs; after_event is one loop pass, settle also runs the jobs.
+- KvStore::freeze() -> FrozenState shares the map (Arc) and later writes go to an overlay (`changes`); thaw() folds them back.
+  Drop the FrozenState before thaw or the map is copied. Sessions are Arc'd one by one. Snapshot bytes are unchanged (format 2).
+- storage PreparedSnapshot: written + fsynced under snapshot.<pid>-<n>.snap.tmp, adopt() renames, Drop deletes; leftovers are
+  removed on Persistence::open. Streams the encoding to the file (no second copy in memory),
+  sync_data every 4 MiB (SteadyWriter) so the WAL's fsync does not queue behind hundreds of MB.
+- SnapshotSender window: starts at 1, +1 per answer with progress, max 16 chunks / 4 MiB / a quarter of the peer queue; back to 1
+  from the confirmed position after 4 quiet heartbeats or when the follower's position goes backwards. Window full: each
+  heartbeat sends a probe (no data). Until the file is read: an empty first chunk, so the follower still hears its leader.
+- Follower: `installing` set between the last chunk and the result; answers next_offset = total, installed false; the result
+  is dropped if it became leader, acknowledged without installing if commit_index passed it. No own snapshot starts meanwhile.
+- compact_log_through / install_prepared_snapshot take the kept entries from the in-memory log (Wal::replace_with) instead of reading
+  the whole WAL back: that alone was about 0.8 s on the loop per 100 MB. LogGap if they do not continue right after the index.
+- Measured (3 nodes, 100 MB, docs/benchmarks.md): slowest write while snapshotting 2.7-6.1 s -> 71-172 ms.
+- Found, not fixed: build_append_entries has no size cap (see Known limitations).
+- The wire format is the same; an older node can be mixed with these.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -429,8 +450,8 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 34 reliable timing-sensitive tests (done) | 35 Docker end to end: chaos + bench on Compose (done)
 36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
-38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed
-41 certificate reload without restart | 42 time-based session expiry (leader-assigned time in log entries)
+38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
+43 (suggested before 41) cap the entries per AppendEntries | 41 certificate reload without restart | 42 time-based session expiry (leader-assigned time in log entries)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -490,8 +511,8 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Process-local counters reset on restart; use rate()/increase(). Leader-only per-peer metrics move with leadership.
 
 ## Known limitations (roadmap)
-A dead member pins the leader's log until it is removed; snapshot work runs inside the event loop (writing, decoding a received one,
-and the leader reading the file all stall it in proportion to state size + fsync); a snapshot is held fully in memory while being sent or
-received (1 GiB cap) and a transfer interrupted by a restart starts over; transfer is stop-and-wait (one chunk per round trip);
+A dead member pins the leader's log until it is removed; AppendEntries carries every missing entry with no cap (leader memory grew to
+gigabytes with 64 KB values on an overloaded machine, before Phase 40 too; over 64 MiB the frame limit refuses it); a snapshot is held fully in memory while being sent or
+received (1 GiB cap) and a transfer interrupted by a restart starts over;
 no TLS/auth; the SDK has no request de-duplication (hence no automatic retry of unknown writes); chaos CLI is Windows and 3-node only.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

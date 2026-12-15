@@ -63,10 +63,18 @@ pub(super) fn remove(id: NodeId) -> MembershipChange {
 }
 
 /// What the event loop does after every event.
-pub(super) fn settle(cluster: &mut Cluster) {
+pub(super) fn after_event(cluster: &mut Cluster) {
     cluster.apply_committed_entries();
     cluster.maybe_snapshot();
     cluster.drive_admin();
+}
+
+/// The same, until the snapshot work this starts is done too.
+pub(super) fn settle(cluster: &mut Cluster) {
+    after_event(cluster);
+    while run_job(cluster) {
+        after_event(cluster);
+    }
 }
 
 pub(super) fn members(cluster: &Cluster) -> Vec<NodeId> {

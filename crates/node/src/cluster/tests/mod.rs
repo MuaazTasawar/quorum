@@ -132,8 +132,24 @@ fn make_cluster_timed(
     }
     let (_inbox_tx, inbox_rx) = mpsc::channel(limits.channel_capacity);
     let recovered = Persistence::open(dir).expect("storage should open");
-    let (cluster, _handle) = Cluster::new(config, recovered, outboxes, inbox_rx, connector);
+    let (mut cluster, _handle) = Cluster::new(config, recovered, outboxes, inbox_rx, connector);
+    cluster.jobs = jobs::Jobs::new(jobs::Runner::ByHand);
     (cluster, outputs)
+}
+
+/// Runs the oldest snapshot job that is waiting and gives the cluster its result. Returns
+/// whether there was one.
+fn run_job(cluster: &mut Cluster) -> bool {
+    let Some(result) = cluster.jobs.run_next() else {
+        return false;
+    };
+    cluster.handle_job_result(result);
+    true
+}
+
+/// Runs snapshot jobs until none is left.
+fn run_jobs(cluster: &mut Cluster) {
+    while run_job(cluster) {}
 }
 
 /// A connector whose connections lead nowhere: whatever the node sends through
