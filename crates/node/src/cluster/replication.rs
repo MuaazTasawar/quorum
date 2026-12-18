@@ -54,8 +54,11 @@ impl Cluster {
         }
     }
 
-    /// Sends one peer what it needs next: the log entries after its `next_index`, or,
-    /// if those entries have been compacted away, the next piece of the snapshot.
+    /// Sends one peer what it needs next: the log entries after what it has and what is already
+    /// on its way to it, in a message of bounded size, or, if those entries have been compacted
+    /// away, the next piece of the snapshot. Always sends something: every round must reach every
+    /// follower. With too much unconfirmed already, that is a message without entries, which
+    /// carries the commit index and asks the follower where it is.
     pub(super) fn send_append_entries_to(&mut self, peer_id: NodeId, seq: u64) {
         if self.needs_snapshot(peer_id) {
             // Entries before this node's log starts exist only in its snapshot. Only
@@ -69,15 +72,45 @@ impl Cluster {
         // The peer is within reach of the log again, so any transfer is over.
         self.snapshot_sends.remove(&peer_id);
         let next_index = *self.leader_state.next_index.get(&peer_id).unwrap_or(&1);
+        let flow = self.leader_state.flow.entry(peer_id).or_default();
+        let max_bytes = if flow.has_room() {
+            self.config.limits.max_append_bytes
+        } else {
+            0
+        };
         let req = build_append_entries(
             &self.persistent,
             &self.log,
             self.config.id,
-            next_index,
+            flow.first_to_send(next_index),
             self.volatile.commit_index,
             seq,
+            max_bytes,
         );
-        self.send_to(peer_id, RpcMessage::AppendEntries(req));
+        let last_sent = req.entries.last().map(|e| e.index);
+        if self.send_to(peer_id, RpcMessage::AppendEntries(req)) {
+            if let Some(last) = last_sent {
+                self.leader_state
+                    .flow
+                    .entry(peer_id)
+                    .or_default()
+                    .sent(last);
+            }
+        }
+    }
+
+    /// After a follower's answer: sends it more straight away if there is more it should have
+    /// and room for it, rather than waiting for the next write or heartbeat. That is what keeps a
+    /// follower catching up at the speed of its round trips, now that each message is bounded.
+    /// That includes a refusal: it empties the window and moves the start back to entries this
+    /// node holds, so it is sent again from where the follower is.
+    pub(super) fn continue_replication(&mut self, peer_id: NodeId) {
+        let next_index = *self.leader_state.next_index.get(&peer_id).unwrap_or(&1);
+        let flow = self.leader_state.flow.entry(peer_id).or_default();
+        let more = flow.has_room() && flow.first_to_send(next_index) <= self.log.last_index();
+        if more {
+            self.send_append_entries_to(peer_id, self.heartbeat_seq);
+        }
     }
 
     pub(super) fn apply_committed_entries(&mut self) {

@@ -45,10 +45,17 @@ fn a_batch_is_durable_before_it_is_replicated_or_acknowledged() {
     let on_disk = Wal::replay(dir.wal_path()).unwrap();
     assert_eq!(on_disk.len(), 4, "no-op plus three writes");
     let sent = drain(&mut outputs, 2);
-    assert!(
-        sent.iter()
-            .any(|m| matches!(m, RpcMessage::AppendEntries(r) if r.entries.len() == 4)),
-        "the one replication message carries the whole batch, got {sent:?}"
+    let carried: Vec<Vec<u64>> = sent
+        .iter()
+        .filter_map(|m| match m {
+            RpcMessage::AppendEntries(r) => Some(r.entries.iter().map(|e| e.index).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        carried,
+        vec![vec![2, 3, 4]],
+        "one message carries the whole batch, and not the no-op it was already sent"
     );
 }
 
@@ -159,6 +166,7 @@ fn small_limits(capacity: usize) -> Limits {
     Limits {
         channel_capacity: capacity,
         max_batch: 128,
+        ..Limits::default()
     }
 }
 

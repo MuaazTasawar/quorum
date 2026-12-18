@@ -36,6 +36,9 @@ pub struct BeyondLog {
     pub last_index: u64,
 }
 
+/// What an entry costs in a message besides its command: index, term, length prefix.
+pub const ENTRY_OVERHEAD_BYTES: usize = 24;
+
 /// In-memory view of the replicated log. The storage crate is responsible for
 /// durability (WAL); this type is the logical structure raft-core's election
 /// and replication logic reasons about.
@@ -172,6 +175,30 @@ impl Log {
     /// what to send a follower whose `next_index` is behind. If `after_index` is
     /// below the snapshot point the entries in between are gone and the result has
     /// a gap; check `can_send_after` first.
+    /// Entries from `first` on, as many as fit in about `max_bytes` (counting each entry's
+    /// command and a fixed allowance for the rest), but at least one if there is one, so that an
+    /// entry larger than the limit still goes. A `max_bytes` of 0 gives none.
+    pub fn entries_from(&self, first: u64, max_bytes: usize) -> Vec<LogEntry> {
+        if max_bytes == 0 || first <= self.base_index {
+            return Vec::new();
+        }
+        let start = (first - self.base_index - 1) as usize;
+        let Some(rest) = self.entries.get(start..) else {
+            return Vec::new();
+        };
+        let mut size = 0usize;
+        let count = rest
+            .iter()
+            .take_while(|entry| {
+                size += entry.command.len() + ENTRY_OVERHEAD_BYTES;
+                size <= max_bytes
+            })
+            .count()
+            .max(1)
+            .min(rest.len());
+        rest[..count].to_vec()
+    }
+
     pub fn entries_after(&self, after_index: u64) -> Vec<LogEntry> {
         self.entries
             .iter()

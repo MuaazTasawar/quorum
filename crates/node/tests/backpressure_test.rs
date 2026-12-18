@@ -218,6 +218,7 @@ async fn a_leader_that_cannot_commit_refuses_writes_beyond_its_limit() {
         Limits {
             channel_capacity: 4,
             max_batch: 128,
+            ..Limits::default()
         },
     );
     let leader = cluster.wait_for_leader(ELECTION_WAIT).await;

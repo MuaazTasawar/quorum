@@ -271,6 +271,9 @@ impl Cluster {
                 self.leader_state.record_ack_seq(from, resp.seq);
                 handle_append_entries_response(&mut self.leader_state, from, &resp);
                 self.advance_leader_commit();
+                if self.volatile.role == Role::Leader {
+                    self.continue_replication(from);
+                }
             }
         }
     }

@@ -64,6 +64,8 @@ pub struct LeaderState {
     /// waits until a majority has answered a round that began after the read
     /// arrived (ReadIndex).
     pub ack_seq: std::collections::HashMap<NodeId, u64>,
+    /// For each follower: what has been sent and not confirmed yet (see `flow`).
+    pub flow: std::collections::HashMap<NodeId, crate::flow::ReplicationFlow>,
 }
 
 impl LeaderState {

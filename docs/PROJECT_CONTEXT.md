@@ -441,6 +441,20 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Found, not fixed: build_append_entries has no size cap (see Known limitations).
 - The wire format is the same; an older node can be mixed with these.
 
+## Phase 41 (done): bounded AppendEntries (746 tests)
+- raft-core flow.rs ReplicationFlow per follower in LeaderState.flow: sent_through + in_flight (last index of each unconfirmed
+  message with entries), MAX_APPENDS_IN_FLIGHT 4. first_to_send = max(next_index, sent_through + 1): entries are sent once.
+  confirmed(match) pops; refused(next) clears and restarts from next. handle_append_entries_response updates it;
+  apply_snapshot_installed resets it (refused(match + 1)). become_leader resets LeaderState, so a new leader starts clean.
+- Log::entries_from(first, max_bytes): command len + 24 per entry, at least one entry, none when max_bytes is 0.
+  build_append_entries(.., first_index, .., max_bytes). Limits.max_append_bytes = QUORUM_MAX_APPEND_BYTES (default 1 MiB,
+  1..=32 MiB). Window full: max_bytes 0, an entry-less message at prev = sent_through (heartbeat + position probe).
+- Node: send_append_entries_to records `sent` only if send_to queued it. continue_replication after each answer sends more
+  when the window has room and there are entries past first_to_send (covers refusals too). No timers: a lost message is
+  found by the follower refusing the next one (gap), as plain Raft log matching.
+- Measured: one follower down while 105 MB written: leader 12 GB -> 221 MB, writes 66 s -> 10 s; restarted follower stuck
+  (gap over the 64 MiB frame limit) -> caught up in 2.6 s.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -451,7 +465,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
 38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
-43 (suggested before 41) cap the entries per AppendEntries | 41 certificate reload without restart | 42 time-based session expiry (leader-assigned time in log entries)
+41 bounded AppendEntries (done) | 42 certificate reload without restart | 43 time-based session expiry (leader-assigned time in log entries)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -511,8 +525,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Process-local counters reset on restart; use rate()/increase(). Leader-only per-peer metrics move with leadership.
 
 ## Known limitations (roadmap)
-A dead member pins the leader's log until it is removed; AppendEntries carries every missing entry with no cap (leader memory grew to
-gigabytes with 64 KB values on an overloaded machine, before Phase 40 too; over 64 MiB the frame limit refuses it); a snapshot is held fully in memory while being sent or
+A dead member pins the leader's log until it is removed; a snapshot is held fully in memory while being sent or
 received (1 GiB cap) and a transfer interrupted by a restart starts over;
 no TLS/auth; the SDK has no request de-duplication (hence no automatic retry of unknown writes); chaos CLI is Windows and 3-node only.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

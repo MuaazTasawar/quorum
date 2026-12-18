@@ -264,6 +264,7 @@ impl Cluster {
         self.snapshot_sends.remove(&id);
         self.leader_state.next_index.remove(&id);
         self.leader_state.match_index.remove(&id);
+        self.leader_state.flow.remove(&id);
         self.leader_state.last_ack.remove(&id);
         self.leader_state.ack_seq.remove(&id);
     }
@@ -274,6 +275,7 @@ impl Cluster {
             self.snapshot_sends.remove(&id);
             self.leader_state.next_index.remove(&id);
             self.leader_state.match_index.remove(&id);
+            self.leader_state.flow.remove(&id);
             self.leader_state.last_ack.remove(&id);
             self.leader_state.ack_seq.remove(&id);
         }

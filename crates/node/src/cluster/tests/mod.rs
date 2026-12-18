@@ -15,6 +15,7 @@ use storage::{Wal, WAL_FILE};
 mod basics;
 mod batching;
 mod elections;
+mod flow;
 mod install_snapshot;
 mod membership;
 mod reads;

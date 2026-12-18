@@ -160,20 +160,24 @@ pub fn handle_append_entries(
     (resp, effect)
 }
 
-/// Builds the AppendEntries request the leader should send to a specific
-/// follower, based on that follower's `next_index`. Called on the heartbeat
-/// interval and whenever a new entry is appended to the leader's own log.
-/// `seq` numbers the broadcast round this request belongs to; the follower
-/// echoes it in its response.
+/// Builds an AppendEntries request whose entries start at `first_index` (the follower's
+/// `next_index`, or past what is already on its way to it, see `flow`). Called on the
+/// heartbeat interval and whenever a new entry is appended to the leader's own log.
+/// `seq` numbers the broadcast round this request belongs to; the follower echoes it in
+/// its response.
+///
+/// The entries fit in about `max_bytes` (at least one is sent if there is one); with
+/// `max_bytes` 0 there are none, and the request only asks the follower where it is.
 pub fn build_append_entries(
     persistent: &PersistentState,
     log: &Log,
     leader_id: NodeId,
-    follower_next_index: u64,
+    first_index: u64,
     commit_index: u64,
     seq: u64,
+    max_bytes: usize,
 ) -> AppendEntriesRequest {
-    let prev_log_index = follower_next_index.saturating_sub(1);
+    let prev_log_index = first_index.saturating_sub(1);
     let prev_log_term = log.term_at(prev_log_index).unwrap_or(0);
 
     AppendEntriesRequest {
@@ -181,7 +185,7 @@ pub fn build_append_entries(
         leader_id,
         prev_log_index,
         prev_log_term,
-        entries: log.entries_after(prev_log_index),
+        entries: log.entries_from(first_index, max_bytes),
         leader_commit: commit_index,
         seq,
     }
@@ -210,6 +214,11 @@ pub fn handle_append_entries_response(
         let new_match = known_match.max(response.match_index);
         leader_state.match_index.insert(follower_id, new_match);
         leader_state.next_index.insert(follower_id, new_match + 1);
+        leader_state
+            .flow
+            .entry(follower_id)
+            .or_default()
+            .confirmed(response.match_index);
     } else {
         let hinted_next = match response.conflict_index {
             Some(conflict_index) => conflict_index + 1,
@@ -225,6 +234,11 @@ pub fn handle_append_entries_response(
             .max(known_match + 1)
             .max(1);
         leader_state.next_index.insert(follower_id, new_next);
+        leader_state
+            .flow
+            .entry(follower_id)
+            .or_default()
+            .refused(new_next);
     }
 }
 
@@ -676,9 +690,86 @@ mod tests {
             voted_for: None,
         };
         let log = Log::new();
-        let req = build_append_entries(&persistent, &log, 1, 1, 0, 123);
+        let req = build_append_entries(&persistent, &log, 1, 1, 0, 123, 1024);
         assert_eq!(req.seq, 123);
         assert_eq!(req.term, 2);
+    }
+
+    // ---- bounded messages -----------------------------------------------------
+
+    fn big_entries_log() -> Log {
+        let mut log = Log::new();
+        for _ in 0..10 {
+            log.append(1, vec![7; 1000]);
+        }
+        log
+    }
+
+    fn leader_at(term: Term) -> PersistentState {
+        PersistentState {
+            current_term: term,
+            voted_for: None,
+        }
+    }
+
+    #[test]
+    fn a_request_carries_no_more_than_the_limit() {
+        let log = big_entries_log();
+        let req = build_append_entries(&leader_at(1), &log, 1, 3, 0, 1, 3500);
+        assert_eq!(
+            req.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+        assert_eq!((req.prev_log_index, req.prev_log_term), (2, 1));
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_limit_still_goes_alone() {
+        let log = big_entries_log();
+        let req = build_append_entries(&leader_at(1), &log, 1, 9, 0, 1, 10);
+        assert_eq!(
+            req.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![9]
+        );
+    }
+
+    #[test]
+    fn a_request_without_room_asks_where_the_follower_is() {
+        let log = big_entries_log();
+        let req = build_append_entries(&leader_at(1), &log, 1, 6, 4, 1, 0);
+        assert!(req.entries.is_empty());
+        assert_eq!((req.prev_log_index, req.leader_commit), (5, 4));
+        // Past the end: a plain heartbeat.
+        let req = build_append_entries(&leader_at(1), &log, 1, 11, 4, 1, 1 << 20);
+        assert!(req.entries.is_empty());
+        assert_eq!(req.prev_log_index, 10);
+    }
+
+    #[test]
+    fn answers_move_what_is_in_flight() {
+        let mut state = LeaderState::default();
+        state.next_index.insert(2, 1);
+        state.flow.entry(2).or_default().sent(10);
+        state.flow.entry(2).or_default().sent(20);
+        handle_append_entries_response(&mut state, 2, &ok_response(10));
+        assert_eq!(state.flow[&2].in_flight(), 1);
+        assert_eq!(state.flow[&2].first_to_send(state.next_index[&2]), 21);
+
+        let refusal = AppendEntriesResponse {
+            term: 1,
+            success: false,
+            conflict_index: Some(12),
+            match_index: 0,
+            seq: 0,
+        };
+        handle_append_entries_response(&mut state, 2, &refusal);
+        assert_eq!(state.next_index[&2], 11, "a refusal never moves it up");
+        assert_eq!(state.flow[&2].in_flight(), 0);
+        assert_eq!(
+            state.flow[&2].first_to_send(state.next_index[&2]),
+            11,
+            "what was on its way (11..=20) goes again"
+        );
     }
 
     // ---- membership-aware commit rule ---------------------------------------

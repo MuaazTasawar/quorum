@@ -1,5 +1,6 @@
 pub mod clock;
 pub mod election;
+pub mod flow;
 pub mod log;
 pub mod membership;
 pub mod messages;
@@ -10,6 +11,7 @@ pub mod state;
 pub use election::{
     handle_pre_vote, handle_request_vote, start_election, ElectionTimeoutConfig, VoteTally,
 };
+pub use flow::{ReplicationFlow, MAX_APPENDS_IN_FLIGHT};
 pub use log::{BeyondLog, Log, LogEntry, SnapshotInstall};
 pub use membership::{ConfigChange, ConfigHistory, Membership};
 pub use messages::{

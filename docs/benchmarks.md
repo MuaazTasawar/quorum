@@ -103,6 +103,22 @@ after the other over plain HTTP; three runs of each build, in alternation.
 The 6.1 s run was made while the machine was busy with something else. The time to install hardly changes: on
 loopback there are hardly any round trips to wait for, so streaming should matter more on a real network (not measured).
 
+## Results: a follower that falls behind
+
+One follower stopped while 1600 values of 64 KiB (about 105 MB) are written, with snapshots off so that everything
+stays in the log, then started again. Before: the build in which every message carried everything the follower
+was missing. After: messages of about 1 MiB, at most 4 unconfirmed per follower. One run of each.
+
+| | Before | After |
+|---|---:|---:|
+| Leader memory while the follower is down | **12,004 MB** | 221 MB |
+| Time to write the 105 MB | 66 s | 10 s |
+| The follower once restarted | 179 of 1,619 entries after 2 minutes, then stopped waiting | **all of them in 2.6 s** |
+
+Before, every write sent the stopped follower all it was missing once more, and those copies filled its queue on the
+leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
+the message never arrived.
+
 ## Results: the Docker Compose cluster
 
 The 5-node cluster from [`docker-compose.yml`](../docker-compose.yml) (release image, one named volume per node), on the

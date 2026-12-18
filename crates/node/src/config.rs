@@ -33,6 +33,12 @@ pub const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 10_000;
 
 /// How big each piece of a snapshot sent to a follower is, by default.
 pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: u64 = 64 * 1024;
+/// Default for `QUORUM_MAX_APPEND_BYTES`: about how many bytes of entries one AppendEntries
+/// message to a follower may carry.
+pub const DEFAULT_MAX_APPEND_BYTES: usize = 1024 * 1024;
+/// Largest `QUORUM_MAX_APPEND_BYTES` accepted: with the largest value on top it still fits
+/// in one message on the wire (64 MiB).
+pub const MAX_MAX_APPEND_BYTES: usize = 32 * 1024 * 1024;
 
 /// The largest value, in bytes, the HTTP API accepts by default. A value travels in a log
 /// entry, is copied to every node, and is held in memory (and in every snapshot), so very
@@ -80,6 +86,9 @@ pub struct Limits {
     /// Most queued requests taken together as one batch: they share a single
     /// `fsync` and a single replication round.
     pub max_batch: usize,
+    /// About how many bytes of entries one AppendEntries message may carry (an entry larger
+    /// than this still goes, alone).
+    pub max_append_bytes: usize,
 }
 
 impl Default for Limits {
@@ -87,6 +96,7 @@ impl Default for Limits {
         Self {
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             max_batch: DEFAULT_MAX_BATCH,
+            max_append_bytes: DEFAULT_MAX_APPEND_BYTES,
         }
     }
 }
@@ -240,7 +250,7 @@ impl NodeConfig {
     }
 }
 
-/// Reads `QUORUM_CHANNEL_CAPACITY` and `QUORUM_MAX_BATCH`.
+/// Reads `QUORUM_CHANNEL_CAPACITY`, `QUORUM_MAX_BATCH` and `QUORUM_MAX_APPEND_BYTES`.
 pub fn limits_from_env() -> anyhow::Result<Limits> {
     Ok(Limits {
         channel_capacity: parse_limit(
@@ -253,7 +263,21 @@ pub fn limits_from_env() -> anyhow::Result<Limits> {
             std::env::var("QUORUM_MAX_BATCH").ok().as_deref(),
             DEFAULT_MAX_BATCH,
         )?,
+        max_append_bytes: parse_max_append_bytes(
+            std::env::var("QUORUM_MAX_APPEND_BYTES").ok().as_deref(),
+        )?,
     })
+}
+
+/// Parses `QUORUM_MAX_APPEND_BYTES`: at least 1, at most [`MAX_MAX_APPEND_BYTES`].
+pub fn parse_max_append_bytes(raw: Option<&str>) -> anyhow::Result<usize> {
+    let bytes = parse_limit("QUORUM_MAX_APPEND_BYTES", raw, DEFAULT_MAX_APPEND_BYTES)?;
+    if bytes > MAX_MAX_APPEND_BYTES {
+        anyhow::bail!(
+            "QUORUM_MAX_APPEND_BYTES must be at most {MAX_MAX_APPEND_BYTES} (32 MiB), got {bytes}"
+        );
+    }
+    Ok(bytes)
 }
 
 /// Parses a size setting: a whole number of at least 1 (a queue of zero slots
@@ -829,6 +853,20 @@ mod tests {
         assert!(parse_limit("X", Some("many"), 1024).is_err());
         assert!(parse_limit("X", Some("-3"), 1024).is_err());
         assert!(parse_limit("X", Some(""), 1024).is_err());
+    }
+
+    #[test]
+    fn the_message_size_limit_is_checked() {
+        assert_eq!(parse_max_append_bytes(None).unwrap(), 1024 * 1024);
+        assert_eq!(parse_max_append_bytes(Some("4096")).unwrap(), 4096);
+        assert_eq!(
+            parse_max_append_bytes(Some("33554432")).unwrap(),
+            MAX_MAX_APPEND_BYTES
+        );
+        for bad in ["0", "33554433", "lots"] {
+            let message = parse_max_append_bytes(Some(bad)).unwrap_err().to_string();
+            assert!(message.contains("QUORUM_MAX_APPEND_BYTES"), "{message}");
+        }
     }
 
     #[test]

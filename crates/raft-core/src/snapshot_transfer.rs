@@ -271,6 +271,13 @@ pub fn apply_snapshot_installed(
     let new_match = known_match.max(last_included_index);
     leader_state.match_index.insert(follower_id, new_match);
     leader_state.next_index.insert(follower_id, new_match + 1);
+    // Whatever entries were sent before the follower needed a snapshot are not on it:
+    // replication starts afresh after the snapshot.
+    leader_state
+        .flow
+        .entry(follower_id)
+        .or_default()
+        .refused(new_match + 1);
 }
 
 #[cfg(test)]
@@ -523,8 +530,15 @@ mod tests {
         let mut state = LeaderState::default();
         state.match_index.insert(2, 3);
         state.next_index.insert(2, 1);
+        state.flow.entry(2).or_default().sent(60);
         apply_snapshot_installed(&mut state, 2, 40);
         assert_eq!((state.match_index[&2], state.next_index[&2]), (40, 41));
+        assert_eq!(
+            state.flow[&2].first_to_send(41),
+            41,
+            "nothing counts as on its way"
+        );
+        assert_eq!(state.flow[&2].in_flight(), 0);
         apply_snapshot_installed(&mut state, 2, 10);
         assert_eq!(
             (state.match_index[&2], state.next_index[&2]),

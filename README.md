@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-731_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-746_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **731 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **746 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -81,7 +81,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Up-to-date-log vote restriction | ✅ | §5.4.1 |
 | Pre-vote | ✅ | A partitioned node cannot inflate terms and disrupt the cluster when it returns |
 | Check-quorum | ✅ | A leader cut off from a majority steps down on its own |
-| Log replication / `AppendEntries` | ✅ | Doubles as heartbeat; responses echo the index they confirm |
+| Log replication / `AppendEntries` | ✅ | Doubles as heartbeat; responses echo the index they confirm; bounded messages, at most 4 unconfirmed per follower |
 | Conflict-only truncation | ✅ | Delayed or duplicated `AppendEntries` can never delete matching entries |
 | Current-term-only commit rule | ✅ | §5.4.2 |
 | Leader no-op on election | ✅ | §8, found via an integration test (see [below](#bugs-this-project-found-and-fixed)) |
@@ -446,6 +446,7 @@ Implemented in [`raft-core/src/election.rs`](crates/raft-core/src/election.rs).
 Implemented in [`raft-core/src/replication.rs`](crates/raft-core/src/replication.rs).
 
 - The leader appends locally, then sends `AppendEntries` built from each follower's `next_index`, carrying `prev_log_index` / `prev_log_term`.
+- **Each entry is sent once, in bounded messages.** A message carries about `QUORUM_MAX_APPEND_BYTES` of entries (default 1 MiB; a larger entry goes alone), and at most 4 messages with entries may be unconfirmed by one follower. Each answer lets the next one go at once, so a follower catches up at the speed of its round trips. With the window full, a round sends that follower a message without entries, which still carries the commit index. A lost message leaves a gap: the next message does not match the follower's log, the follower refuses it with its `conflict_index`, and sending starts again from there, with no timers involved.
 - The follower accepts only if its log holds an entry at that index with that term (the *log-matching* property, §5.3); otherwise it returns a `conflict_index` so the leader jumps back in one round trip.
 - The follower **truncates only on a real conflict**: entries that already match are kept, so a delayed or duplicated request can never delete acknowledged entries. Truncations are mirrored into the WAL.
 - Every response **echoes the `match_index` it confirms** and the heartbeat round (`seq`) it answers, so the leader never infers what a response refers to from its own (possibly newer) log tail.
@@ -761,6 +762,7 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_LOCAL_READS` | `false` | `true` = fast but possibly stale reads, skipping ReadIndex |
 | `QUORUM_CHANNEL_CAPACITY` | `1024` | Size of every internal queue |
 | `QUORUM_MAX_BATCH` | `128` | Most requests per WAL `fsync` |
+| `QUORUM_MAX_APPEND_BYTES` | `1048576` | About how many bytes of entries one `AppendEntries` carries (max 32 MiB) |
 | `QUORUM_MAX_VALUE_BYTES` | `1048576` | Largest value accepted (max 16 MiB) |
 | `QUORUM_CATCH_UP_TIMEOUT_MS` | `20000` | How long a joining learner gets to catch up |
 | `QUORUM_SNAPSHOT_THRESHOLD` | `10000` | Snapshot after this many applied entries (`0` disables) |
@@ -796,7 +798,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **731 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **746 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1177,7 +1179,6 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Sessions are not refreshed by time: an idle session stays until 50,000 newer ones push it out.
 - **Snapshot format 2 is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **A snapshot is held fully in memory while it is transferred** (1 GiB cap), on both sides, and a transfer interrupted by a restart starts over. A node installing one holds the old and the new state for a moment.
-- **`AppendEntries` is not limited in size.** Each message to a follower carries every entry it is missing. With large values and a slow follower the leader can queue many copies of them (gigabytes, in one overloaded run), and a gap of more than 64 MiB that is still in the log does not fit in a message at all.
 - **A dead member pins the leader's log** (it will not compact past it) until the member is removed.
 - **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
 - **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
@@ -1212,7 +1213,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Per-record checksums in the WAL
 - [x] Peer certificates tied to node ids
 - [x] Snapshots built and sent off the event loop, as a stream
-- [ ] `AppendEntries` messages limited in size
+- [x] `AppendEntries` messages limited in size
 - [ ] Certificate reload without a restart
 - [ ] Time-based expiry of client sessions
 
@@ -1241,7 +1242,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **731** |
+| Tests | **746** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |
