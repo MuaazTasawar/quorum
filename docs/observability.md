@@ -63,6 +63,8 @@ seconds: 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5
 | `quorum_peer_seconds_since_ack{peer}` | gauge | **Leader only.** Seconds since the peer last answered; absent if it never has. |
 | `quorum_peer_snapshot_transfer_active{peer}` | gauge | **Leader only.** 1 while a snapshot is being sent to that peer. |
 | `quorum_peer_log_given_up{peer}` | gauge | **Leader only.** 1 once that peer has stopped answering and held back more than `QUORUM_MAX_LAG_BYTES` of log, so the log is trimmed without it. It will be sent a snapshot when it returns. |
+| `quorum_tls_certificate_expiry_timestamp_seconds{endpoint}` | gauge | When the certificate in use on that port (`api` or `peer`) expires, in Unix time: the earliest end in its file, intermediates included. Only with TLS on. |
+| `quorum_tls_files_refused{endpoint}` | gauge | 1 while the certificate files on disk cannot be used, so the older certificate stays in use. Only with TLS on. |
 | `quorum_http_requests_total{route,method,code}` | counter | Requests answered. |
 | `quorum_http_request_duration_seconds{route,method}` | histogram | Request latency. |
 
@@ -140,6 +142,23 @@ groups:
         for: 5m
         labels: {severity: warn}
         annotations: {summary: "More than 5% of key requests are failing with 5xx"}
+
+      - alert: QuorumCertificateExpiringSoon
+        expr: quorum_tls_certificate_expiry_timestamp_seconds - time() < 30 * 86400
+        for: 1h
+        labels: {severity: warn}
+        annotations: {summary: "The {{ $labels.endpoint }} certificate of {{ $labels.instance }} expires in {{ $value | humanizeDuration }}"}
+
+      - alert: QuorumCertificateAboutToExpire
+        expr: quorum_tls_certificate_expiry_timestamp_seconds - time() < 3 * 86400
+        labels: {severity: page}
+        annotations: {summary: "The {{ $labels.endpoint }} certificate of {{ $labels.instance }} expires in less than 3 days, or already has"}
+
+      - alert: QuorumCertificateFilesRefused
+        expr: quorum_tls_files_refused == 1
+        for: 10m
+        labels: {severity: warn}
+        annotations: {summary: "{{ $labels.instance }} cannot use its new {{ $labels.endpoint }} certificate files and keeps the old certificate"}
 ```
 
 If `QuorumLeadershipChurn` fires together with `QuorumSlowWalAppend`, the disk is too slow for the election timeout (a leader
@@ -150,6 +169,12 @@ at startup (`election timing`).
 A dead voting member holds back the leader's log, by at most `QUORUM_MAX_LAG_BYTES` (64 MiB by default); after that
 `quorum_peer_log_given_up` is 1 for it and it will come back through a snapshot. The cluster still runs with one node
 fewer to spare until then, so `QuorumPeerSilent` stays worth acting on.
+
+The certificate alerts need a node that can still be scraped. Once the `api` certificate has expired, Prometheus refuses it
+like any other client and only `QuorumNodeDown` is left, so act on the first alert. If your certificates live for less than
+about two months, lower its 30 days: it should go off only after the usual renewal date has passed. How to renew without a
+restart is in [security.md](security.md#replacing-certificates-without-a-restart). The CA certificates are not reported:
+nodes do not check when the CA in their CA file expires, but other clients, `curl` for one, may.
 
 ## The dashboard
 

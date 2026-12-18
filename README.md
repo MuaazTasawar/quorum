@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-768_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-771_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **768 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **771 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -819,7 +819,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **768 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **771 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -979,9 +979,9 @@ Full details in [docs/security.md](docs/security.md).
 - **API tokens** (`QUORUM_TOKENS_FILE`): one `<role> <token>` per line, roles `read` < `write` < `admin`. Tokens are compared in constant time, never logged, never in `Debug` output. Unclassified routes need `admin` (fail closed). A missing or malformed token file stops the node; auth is never silently off.
 - **TLS for the HTTP API** (`QUORUM_TLS_CERT_FILE` + `QUORUM_TLS_KEY_FILE`): rustls with the `ring` provider, TLS 1.2 and 1.3, handshakes in their own tasks with a cap on pending handshakes and a timeout. A misconfiguration stops the node; it never falls back to plain HTTP. The node warns if tokens are on without TLS.
 - **Mutual TLS on the Raft port** (`QUORUM_PEER_TLS_CA_FILE` + `QUORUM_PEER_TLS_CERT_FILE` + `QUORUM_PEER_TLS_KEY_FILE`): every peer connection is TLS, and both ends must hold a certificate from the cluster CA (the dialer also checks the name it dialed). A node without one, or with one from another CA, is refused before any Raft message is read. Each certificate is one node's (`URI:urn:quorum:node:<id>`, which certgen adds): one node cannot pass for another, and a node started with another node's certificate stops. Node certificates need both `serverAuth` and `clientAuth`. All three settings or none; a mistake stops the node.
-- **Certificates replaced without a restart** (`QUORUM_TLS_RELOAD_SECS`, default 10 s): changed files are loaded and used for new connections; peer connections are made again under the new CA file, so a whole cluster can move to a new CA while it runs. Files that cannot be used (half written, mismatched, another node's) are refused and the certificate in use stays.
+- **Certificates replaced without a restart** (`QUORUM_TLS_RELOAD_SECS`, default 10 s): changed files are loaded and used for new connections; peer connections are made again under the new CA file, so a whole cluster can move to a new CA while it runs. Files that cannot be used (half written, mismatched, another node's) are refused and the certificate in use stays. `/metrics` says when each certificate expires and whether newer files were refused, with alert rules for both in [docs/observability.md](docs/observability.md#alert-rules).
 - **`certgen`**: `cargo run -p certgen -- cluster --nodes 3 --out certs` makes a cluster CA and a certificate per node that works for both the HTTPS API and peer mTLS; `certgen node --id N` adds one later. It never overwrites a key without `--force`.
-- **Not yet**: there is no certificate revocation or expiry alert, rate limiting, per-key ACL or audit log. Without peer TLS, keep the Raft port on a private network.
+- **Not yet**: there is no certificate revocation, rate limiting, per-key ACL or audit log. Without peer TLS, keep the Raft port on a private network.
 
 ---
 
@@ -1239,6 +1239,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Certificate reload without a restart
 - [x] Time-based expiry of client sessions
 - [x] A limit on the log kept for a dead member
+- [x] Certificate expiry in the metrics, with alert rules
 
 ---
 
@@ -1265,7 +1266,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **768** |
+| Tests | **771** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

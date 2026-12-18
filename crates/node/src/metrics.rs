@@ -6,6 +6,7 @@
 //! waits for the metrics: recording is a short lock around a map update.
 
 use crate::cluster::ClusterSnapshot;
+use crate::tls_reload::CertificateReport;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -193,7 +194,11 @@ impl Exposition {
 }
 
 /// Renders everything a scrape of this node returns.
-pub fn render(snapshot: &ClusterSnapshot, http: &HttpSnapshot) -> String {
+pub fn render(
+    snapshot: &ClusterSnapshot,
+    http: &HttpSnapshot,
+    certificates: &[CertificateReport],
+) -> String {
     let mut e = Exposition { out: String::new() };
     let id = snapshot.node_id.to_string();
 
@@ -396,6 +401,38 @@ pub fn render(snapshot: &ClusterSnapshot, http: &HttpSnapshot) -> String {
                 "quorum_peer_log_given_up",
                 &[("peer", &p.id.to_string())],
                 u8::from(p.log_given_up),
+            );
+        }
+    }
+
+    // Only a node that uses TLS has certificates.
+    if certificates.iter().any(|c| c.expires_at.is_some()) {
+        e.family(
+            "quorum_tls_certificate_expiry_timestamp_seconds",
+            "gauge",
+            "When the TLS certificate in use on that port (api or peer) expires, in Unix time.",
+        );
+        for c in certificates {
+            if let Some(expires_at) = c.expires_at {
+                e.sample(
+                    "quorum_tls_certificate_expiry_timestamp_seconds",
+                    &[("endpoint", c.endpoint)],
+                    expires_at,
+                );
+            }
+        }
+    }
+    if !certificates.is_empty() {
+        e.family(
+            "quorum_tls_files_refused",
+            "gauge",
+            "1 while the TLS files on disk cannot be used and an older certificate stays in use.",
+        );
+        for c in certificates {
+            e.sample(
+                "quorum_tls_files_refused",
+                &[("endpoint", c.endpoint)],
+                u8::from(c.files_refused),
             );
         }
     }
@@ -726,7 +763,7 @@ mod tests {
     #[test]
     fn what_is_rendered_is_well_formed_for_a_follower_and_for_a_leader() {
         for snapshot in [follower(), leader()] {
-            let text = render(&snapshot, &HttpSnapshot::default());
+            let text = render(&snapshot, &HttpSnapshot::default(), &[]);
             let (samples, _) = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
             check_histograms(&samples).unwrap_or_else(|e| panic!("{e}\n{text}"));
         }
@@ -735,7 +772,7 @@ mod tests {
     #[test]
     fn exactly_one_role_is_set_and_it_matches_is_leader() {
         for (snapshot, role) in [(follower(), "follower"), (leader(), "leader")] {
-            let text = render(&snapshot, &HttpSnapshot::default());
+            let text = render(&snapshot, &HttpSnapshot::default(), &[]);
             let (samples, _) = parse(&text).unwrap();
             let set: Vec<&str> = ["leader", "follower", "candidate"]
                 .into_iter()
@@ -749,7 +786,7 @@ mod tests {
 
     #[test]
     fn the_state_gauges_carry_the_snapshots_numbers() {
-        let text = render(&follower(), &HttpSnapshot::default());
+        let text = render(&follower(), &HttpSnapshot::default(), &[]);
         let (s, _) = parse(&text).unwrap();
         assert_eq!(value_of(&s, "quorum_current_term", &[]), Some(7.0));
         assert_eq!(value_of(&s, "quorum_commit_index", &[]), Some(40.0));
@@ -769,7 +806,7 @@ mod tests {
     fn a_node_with_no_known_leader_says_zero() {
         let mut snapshot = follower();
         snapshot.leader_hint = None;
-        let (s, _) = parse(&render(&snapshot, &HttpSnapshot::default())).unwrap();
+        let (s, _) = parse(&render(&snapshot, &HttpSnapshot::default(), &[])).unwrap();
         assert_eq!(value_of(&s, "quorum_known_leader_id", &[]), Some(0.0));
     }
 
@@ -777,13 +814,13 @@ mod tests {
     fn apply_lag_never_goes_negative() {
         let mut snapshot = follower();
         snapshot.last_applied = 99;
-        let (s, _) = parse(&render(&snapshot, &HttpSnapshot::default())).unwrap();
+        let (s, _) = parse(&render(&snapshot, &HttpSnapshot::default(), &[])).unwrap();
         assert_eq!(value_of(&s, "quorum_apply_lag_entries", &[]), Some(0.0));
     }
 
     #[test]
     fn a_leader_reports_each_peers_progress_and_a_follower_reports_none() {
-        let (s, _) = parse(&render(&leader(), &HttpSnapshot::default())).unwrap();
+        let (s, _) = parse(&render(&leader(), &HttpSnapshot::default(), &[])).unwrap();
         assert_eq!(
             value_of(&s, "quorum_peer_match_index", &[("peer", "2")]),
             Some(52.0)
@@ -817,7 +854,7 @@ mod tests {
             );
         }
 
-        let (f, _) = parse(&render(&follower(), &HttpSnapshot::default())).unwrap();
+        let (f, _) = parse(&render(&follower(), &HttpSnapshot::default(), &[])).unwrap();
         let per_peer = [
             "quorum_peer_match_index",
             "quorum_peer_replication_lag_entries",
@@ -832,8 +869,42 @@ mod tests {
     }
 
     #[test]
+    fn each_certificate_reports_its_end_and_whether_newer_files_were_refused() {
+        const EXPIRY: &str = "quorum_tls_certificate_expiry_timestamp_seconds";
+        const REFUSED: &str = "quorum_tls_files_refused";
+        let rendered = |certificates: &[CertificateReport]| {
+            let text = render(&follower(), &HttpSnapshot::default(), certificates);
+            parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}")).0
+        };
+        let report = |endpoint, expires_at, files_refused| CertificateReport {
+            endpoint,
+            expires_at,
+            files_refused,
+        };
+
+        let s = rendered(&[
+            report("peer", Some(2_208_988_800), true),
+            report("api", None, false),
+        ]);
+        let peer = [("endpoint", "peer")];
+        let api = [("endpoint", "api")];
+        assert_eq!(value_of(&s, EXPIRY, &peer), Some(2_208_988_800.0));
+        assert_eq!(value_of(&s, REFUSED, &peer), Some(1.0));
+        // An end that could not be read is left out: 0 would look expired since 1970.
+        assert_eq!(value_of(&s, EXPIRY, &api), None);
+        assert_eq!(value_of(&s, REFUSED, &api), Some(0.0));
+
+        // No certificate with a readable end, and no certificate at all.
+        let undated = [report("api", None, false)];
+        assert!(!render(&follower(), &HttpSnapshot::default(), &undated).contains(EXPIRY));
+        assert!(rendered(&[])
+            .iter()
+            .all(|s| !s.name.starts_with("quorum_tls")));
+    }
+
+    #[test]
     fn the_event_counters_and_the_disk_histogram_are_exported() {
-        let (s, types) = parse(&render(&leader(), &HttpSnapshot::default())).unwrap();
+        let (s, types) = parse(&render(&leader(), &HttpSnapshot::default(), &[])).unwrap();
         assert_eq!(
             value_of(&s, "quorum_leader_elections_won_total", &[]),
             Some(2.0)
@@ -874,7 +945,7 @@ mod tests {
         http.record("/kv/{key}", "PUT", 200, Duration::from_millis(5));
         http.record("/kv/{key}", "PUT", 503, Duration::from_millis(1));
         http.record("/kv/{key}", "GET", 200, Duration::from_millis(1));
-        let text = render(&follower(), &http.snapshot());
+        let text = render(&follower(), &http.snapshot(), &[]);
         let (s, types) = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         check_histograms(&s).unwrap();
         let route = ("route", "/kv/{key}");
@@ -912,7 +983,7 @@ mod tests {
         for method in ["BREW", "PROPFIND", "X-ANYTHING", "PATCH"] {
             http.record("unmatched", method, 405, Duration::from_millis(1));
         }
-        let (s, _) = parse(&render(&follower(), &http.snapshot())).unwrap();
+        let (s, _) = parse(&render(&follower(), &http.snapshot(), &[])).unwrap();
         let other = value_of(
             &s,
             "quorum_http_requests_total",

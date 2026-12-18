@@ -6,6 +6,7 @@ use crate::cluster::{
 };
 use crate::errors::AppError;
 use crate::metrics::HttpMetrics;
+use crate::tls_reload::CertificateStatus;
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -44,6 +45,8 @@ pub struct AppState {
     /// How long a client session may stay unused before the cluster closes it; `None` keeps
     /// sessions until they are evicted for room (`QUORUM_SESSION_TIMEOUT_SECS`).
     pub session_timeout: Option<Duration>,
+    /// The TLS certificates this node presents, for `/metrics`. Empty without TLS.
+    pub certificates: Vec<Arc<CertificateStatus>>,
 }
 
 impl AppState {
@@ -59,7 +62,14 @@ impl AppState {
             http_metrics: Arc::new(HttpMetrics::default()),
             auth: Arc::new(Auth::disabled()),
             session_timeout: None,
+            certificates: Vec::new(),
         }
+    }
+
+    /// Sets the TLS certificates `/metrics` reports on.
+    pub fn with_certificates(mut self, certificates: Vec<Arc<CertificateStatus>>) -> Self {
+        self.certificates = certificates;
+        self
     }
 
     /// Sets how long a client session may stay unused (`None`: no limit).
@@ -172,7 +182,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 /// Prometheus scrape endpoint.
 async fn metrics(State(state): State<AppState>) -> Response {
     let snapshot = state.snapshot_rx.borrow().clone();
-    let body = crate::metrics::render(&snapshot, &state.http_metrics.snapshot());
+    let certificates: Vec<_> = state.certificates.iter().map(|c| c.report()).collect();
+    let body = crate::metrics::render(&snapshot, &state.http_metrics.snapshot(), &certificates);
     (
         [(
             header::CONTENT_TYPE,

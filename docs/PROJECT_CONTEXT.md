@@ -502,6 +502,17 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Measured (release, 419 MB written with one of three nodes down, 2 runs each): leader log 420 MB -> 15 MB, peak memory
   387/299 MB -> 57/83 MB (docs/benchmarks.md). A debug build is too slow for this: snapshots of 6.5 MB take seconds.
 
+## Phase 45 (done): certificate expiry metric and alerts (771 tests)
+- transport: ValidUntil {unix_seconds, text}; chain_valid_until(chain) = the EARLIEST not_after (replaces
+  certificate_valid_until, which read only the first certificate). Log lines use it too.
+- node tls_reload: CertificateWatch owns Arc<CertificateStatus>; status().report() -> CertificateReport {endpoint: api|peer,
+  expires_at, files_refused}. check() updates it. Taken in main before the watches are handed over, so it is reported with
+  QUORUM_TLS_RELOAD_SECS=0 too. AppState.certificates -> metrics::render(snapshot, http, certificates).
+- quorum_tls_certificate_expiry_timestamp_seconds{endpoint} (left out when unreadable, never 0) and
+  quorum_tls_files_refused{endpoint}. Neither exists without TLS. CA expiry is not reported (rustls ignores a root's dates).
+- Alert rules in docs/observability.md: 30 days warn, 3 days page, refused for 10 min warn.
+- Tests: certificate_reload_test.rs checks both metrics on real processes through a renewal and through refused files.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -513,7 +524,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
 38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
 41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (done)
-44 bounded log for a dead member (done)
+44 bounded log for a dead member (done) | 45 certificate expiry metric and alerts (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

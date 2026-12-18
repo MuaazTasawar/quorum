@@ -62,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     });
     if let Some(tls) = &peer_tls {
         tracing::info!(
-            valid_until = %tls.valid_until().unwrap_or_else(|e| e),
+            valid_until = %tls.valid_until().map_or_else(|e| e, |until| until.text),
             "mutual TLS is on for the Raft peer port"
         );
     } else {
@@ -152,6 +152,8 @@ async fn main() -> anyhow::Result<()> {
         ),
         (None, false) => {}
     }
+    // Taken before the watches are handed over: reported even when the files are not watched.
+    let certificates = certificate_watches.iter().map(|w| w.status()).collect();
     match tls_reload {
         Some(every) if !certificate_watches.is_empty() => {
             tracing::info!(
@@ -178,7 +180,8 @@ async fn main() -> anyhow::Result<()> {
     let app_state = metrics_api::AppState::from_handle(handle, request_timeout)
         .with_session_timeout(session_timeout)
         .with_max_value_bytes(max_value_bytes)
-        .with_auth(auth);
+        .with_auth(auth)
+        .with_certificates(certificates);
     let router = metrics_api::router(app_state);
     tokio::spawn(async move {
         let listener = match tokio::net::TcpListener::bind(&metrics_addr).await {

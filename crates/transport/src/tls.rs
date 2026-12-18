@@ -93,12 +93,41 @@ pub fn node_id_of_certificate(der: &[u8]) -> Result<NodeId, String> {
     })
 }
 
-/// When a certificate (DER) stops being valid, as text, or why that cannot be read.
-pub fn certificate_valid_until(der: &[u8]) -> Result<String, String> {
+/// The moment a certificate stops being valid. Displays as a date, for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidUntil {
+    /// Seconds since 1970-01-01 UTC.
+    pub unix_seconds: i64,
+    pub text: String,
+}
+
+impl std::fmt::Display for ValidUntil {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// When a certificate chain (DER) stops being valid, or why that cannot be read: the earliest
+/// end of any certificate in it, because a chain with one expired link is refused whole.
+pub fn chain_valid_until<C: AsRef<[u8]>>(chain: &[C]) -> Result<ValidUntil, String> {
     use x509_parser::prelude::{FromDer, X509Certificate};
-    let (_, cert) =
-        X509Certificate::from_der(der).map_err(|e| format!("it cannot be read ({e})"))?;
-    Ok(cert.validity().not_after.to_string())
+    let mut earliest: Option<ValidUntil> = None;
+    for der in chain {
+        let (_, cert) = X509Certificate::from_der(der.as_ref())
+            .map_err(|e| format!("it cannot be read ({e})"))?;
+        let end = cert.validity().not_after;
+        let unix_seconds = end.timestamp();
+        if earliest
+            .as_ref()
+            .is_none_or(|e| unix_seconds < e.unix_seconds)
+        {
+            earliest = Some(ValidUntil {
+                unix_seconds,
+                text: end.to_string(),
+            });
+        }
+    }
+    earliest.ok_or_else(|| "there is no certificate".to_string())
 }
 
 /// The node id of the first certificate a peer presented.
@@ -136,8 +165,8 @@ struct Settings {
     server: Arc<ServerConfig>,
     /// The node id this node's own certificate is for, or why it has none.
     node_id: Result<NodeId, String>,
-    /// When this node's own certificate stops being valid, or why that cannot be read.
-    valid_until: Result<String, String>,
+    /// When this node's own certificate chain stops being valid, or why that cannot be read.
+    valid_until: Result<ValidUntil, String>,
 }
 
 impl std::fmt::Debug for PeerTls {
@@ -198,7 +227,7 @@ impl PeerTls {
             return fail("the certificate file holds no certificate");
         }
         let node_id = node_id_of_certificate(&certs[0]);
-        let valid_until = certificate_valid_until(&certs[0]);
+        let valid_until = chain_valid_until(&certs);
         let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
             PeerTlsError(format!("cannot read a private key from the key file: {e}"))
         })?;
@@ -276,8 +305,8 @@ impl PeerTls {
         self.settings().node_id.clone()
     }
 
-    /// When this node's own certificate stops being valid, or why that cannot be read.
-    pub fn valid_until(&self) -> Result<String, String> {
+    /// When this node's own certificate chain stops being valid, or why that cannot be read.
+    pub fn valid_until(&self) -> Result<ValidUntil, String> {
         self.settings().valid_until.clone()
     }
 
@@ -610,8 +639,33 @@ mod tests {
         let tls = peer_tls(&ca, 1, &["127.0.0.1"]);
         let until = tls.valid_until().unwrap();
         // rcgen's default end of validity.
-        assert!(until.contains("4096"), "{until}");
-        assert!(certificate_valid_until(b"not a certificate").is_err());
+        assert!(until.to_string().contains("4096"), "{until}");
+        assert!(chain_valid_until(&[b"not a certificate"]).is_err());
+        assert!(chain_valid_until::<&[u8]>(&[]).is_err());
+    }
+
+    #[test]
+    fn a_chain_is_valid_only_until_its_first_certificate_to_expire() {
+        let ending = |year| {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let (first, second) = (ending(2040), ending(2050));
+        for chain in [
+            vec![first.clone(), second.clone()],
+            vec![second.clone(), first],
+        ] {
+            let until = chain_valid_until(&chain).unwrap();
+            assert_eq!(until.unix_seconds, 2_208_988_800, "{until}");
+            assert!(until.to_string().contains("2040"), "{until}");
+        }
+        // From 2050 on, certificates write their dates in another format.
+        assert_eq!(
+            chain_valid_until(&[second]).unwrap().unix_seconds,
+            2_524_608_000
+        );
     }
 
     #[tokio::test]

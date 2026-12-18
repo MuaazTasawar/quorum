@@ -19,6 +19,11 @@ pub struct Pki {
 
 /// A new CA (named `ca_name`) and a server certificate signed by it.
 pub fn generate(ca_name: &str) -> Pki {
+    generate_until(ca_name, 4096)
+}
+
+/// [`generate`], with a server certificate that expires when `year` begins.
+pub fn generate_until(ca_name: &str, year: i32) -> Pki {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.distinguished_name.push(DnType::CommonName, ca_name);
@@ -31,6 +36,7 @@ pub fn generate(ca_name: &str) -> Pki {
     leaf.subject_alt_names
         .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    leaf.not_after = rcgen::date_time_ymd(year, 1, 1);
     let leaf_cert = leaf.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
 
     Pki {
@@ -115,6 +121,11 @@ impl PeerCa {
     /// A node certificate (server AND client use) for node `id` (no node id if `None`),
     /// `localhost` and `127.0.0.1`. Returns the certificate and key PEM.
     pub fn node(&self, id: Option<u32>) -> (String, String) {
+        self.node_until(id, 4096)
+    }
+
+    /// [`node`](Self::node), with a certificate that expires when `year` begins.
+    pub fn node_until(&self, id: Option<u32>, year: i32) -> (String, String) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         params
@@ -129,6 +140,7 @@ impl PeerCa {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        params.not_after = rcgen::date_time_ymd(year, 1, 1);
         let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
         (cert.pem(), key.serialize_pem())
     }

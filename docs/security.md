@@ -243,7 +243,9 @@ certgen does), or written beside and renamed (as most secret stores and Kubernet
 files, as in `docker-compose.tls.yml`, overwrite in place: a rename on the host leaves the container with the old file.
 
 At startup the node logs when its certificates stop being valid (`valid_until` on the `HTTPS is on` and `mutual TLS is on`
-lines).
+lines). `/metrics` has the same date, and whether the files on disk were refused, for alerts: see
+[observability.md](observability.md#alert-rules). Both give the earliest end in the certificate file, because a chain with
+an expired intermediate certificate is refused too.
 
 **Renewing a certificate** (same CA): write the new certificate and key over the old ones, for example
 `cargo run -p certgen -- node --id 1 --ca-dir certs --force`, and wait for the log line. Nothing else changes.
@@ -263,9 +265,9 @@ lines).
   and use it. Turn TLS on (above) for anything but a trusted network.
 - **Peer TLS is off unless you turn it on.** Without the `QUORUM_PEER_TLS_*` settings the Raft port accepts anyone who can
   reach it and speaks the protocol, and does not encrypt. Turn it on (above), or keep that port on a private network.
-- **No expiry warning before it is too late.** The node logs when its certificates stop being valid, at startup and on each
-  reload, but has no metric or alert for it: watch the date yourself. An expired certificate makes every client, and
-  every peer, refuse the node. Clients of the HTTP API are not authenticated by certificate (that is what the tokens are
+- **An expired certificate stops a node from being reached.** Every client, and every peer, refuses it. The node reports the
+  date in `/metrics`, but only an alert rule on it warns anyone (see [observability.md](observability.md#alert-rules)), and
+  the CA certificate's own end is not reported. Clients of the HTTP API are not authenticated by certificate (that is what the tokens are
   for).
 - **Chaos partitions on one host are partial** (see the README's Chaos Testing CLI section); the chaos CLI's `status` speaks HTTPS (`--https`, `--ca`) and sends an API token (`--token` / `QUORUM_TOKEN`).
 - **A compromised member is still a member.** Its certificate cannot pass for another node, but with it a thief can take

@@ -120,14 +120,13 @@ impl From<Arc<ServerConfig>> for ServerTls {
     }
 }
 
-/// When the first certificate in a PEM file stops being valid, as text.
-pub fn pem_file_valid_until(cert_path: &Path) -> Result<String, String> {
-    let first = CertificateDer::pem_file_iter(cert_path)
+/// When the certificate chain in a PEM file stops being valid: the earliest end in it.
+pub fn pem_file_valid_until(cert_path: &Path) -> Result<transport::ValidUntil, String> {
+    let chain = CertificateDer::pem_file_iter(cert_path)
         .map_err(|e| format!("cannot read {}: {e}", cert_path.display()))?
-        .next()
-        .ok_or_else(|| format!("{} holds no certificate", cert_path.display()))?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{} is not valid PEM: {e}", cert_path.display()))?;
-    transport::certificate_valid_until(&first)
+    transport::chain_valid_until(&chain).map_err(|e| format!("{}: {e}", cert_path.display()))
 }
 
 /// A private key that other users can read is a leaked key. Only checked where permission bits

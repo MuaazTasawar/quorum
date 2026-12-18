@@ -160,13 +160,37 @@ fn health(port: u16) -> Option<serde_json::Value> {
 
 /// An HTTPS GET of `/health`, trusting only `ca_pem`: the response, or the handshake's error.
 fn https_health(port: u16, ca_pem: &str) -> Result<String, String> {
+    https_get(port, ca_pem, "/health")
+}
+
+/// 2040-01-01 and 2050-01-01, in Unix time.
+const YEAR_2040: f64 = 2_208_988_800.0;
+const YEAR_2050: f64 = 2_524_608_000.0;
+
+/// When the certificate of `endpoint` expires and whether newer files were refused, as a
+/// `/metrics` text says.
+fn certificate_metrics(metrics: &str, endpoint: &str) -> (Option<f64>, Option<f64>) {
+    let value = |name: &str| {
+        let series = format!("{name}{{endpoint=\"{endpoint}\"}} ");
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(series.as_str())?.trim().parse().ok())
+    };
+    (
+        value("quorum_tls_certificate_expiry_timestamp_seconds"),
+        value("quorum_tls_files_refused"),
+    )
+}
+
+fn https_get(port: u16, ca_pem: &str, path: &str) -> Result<String, String> {
     let config = pki::Pki::client_config(ca_pem);
     let name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
     let conn = rustls::ClientConnection::new(config, name).unwrap();
     let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut tls = rustls::StreamOwned::new(conn, tcp);
-    tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    tls.write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     let read = tls.read_to_end(&mut raw);
@@ -180,8 +204,8 @@ fn https_health(port: u16, ca_pem: &str) -> Result<String, String> {
 #[test]
 fn the_http_api_serves_a_replaced_certificate_and_keeps_it_through_a_bad_one() {
     let dir = scratch_dir("api");
-    let old = pki::generate("old API CA");
-    let new = pki::generate("new API CA");
+    let old = pki::generate_until("old API CA", 2040);
+    let new = pki::generate_until("new API CA", 2050);
     let (cert, key, _) = old.write(&dir.join("tls"));
     let me = &specs(1)[0];
     let node = start(
@@ -199,24 +223,34 @@ fn the_http_api_serves_a_replaced_certificate_and_keeps_it_through_a_bad_one() {
     let ok = |ca: &str| https_health(port, ca).is_ok_and(|r| r.starts_with("HTTP/1.1 200"));
     assert!(eventually(Duration::from_secs(10), || ok(&old.ca_pem)));
     assert!(!ok(&new.ca_pem));
+    let metrics = |ca: &str| {
+        let text = https_get(port, ca, "/metrics").unwrap();
+        // This node is alone and has no peer certificate.
+        assert_eq!(certificate_metrics(&text, "peer"), (None, None));
+        certificate_metrics(&text, "api")
+    };
+    assert_eq!(metrics(&old.ca_pem), (Some(YEAR_2040), Some(0.0)));
 
     // The key first, then the certificate: in between, the pair does not match and is refused.
     replace(&key, &new.key_pem);
     assert!(
-        node.wait_for("cannot be used", 1),
+        node.wait_for("the changed TLS files cannot be used", 1),
         "a key without its certificate is refused"
     );
     assert!(ok(&old.ca_pem), "and the old certificate is still served");
+    assert_eq!(metrics(&old.ca_pem), (Some(YEAR_2040), Some(1.0)));
     replace(&cert, &new.cert_pem);
     assert!(node.wait_for("new TLS certificate in use", 1));
     assert!(ok(&new.ca_pem), "the new certificate is served");
     assert!(!ok(&old.ca_pem), "and the old one no longer");
+    assert_eq!(metrics(&new.ca_pem), (Some(YEAR_2050), Some(0.0)));
 
     // A file that is not a certificate at all changes nothing.
     replace(&cert, "not a certificate\n");
-    assert!(node.wait_for("cannot be used", 2));
+    assert!(node.wait_for("the changed TLS files cannot be used", 2));
     assert!(ok(&new.ca_pem));
     assert_eq!(node.count("new TLS certificate in use"), 1);
+    assert_eq!(metrics(&new.ca_pem), (Some(YEAR_2050), Some(1.0)));
 
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
@@ -307,8 +341,18 @@ async fn a_running_cluster_moves_to_a_new_ca_without_a_restart() {
     assert!(dial(raft, 1, &old, &old.ca_pem).await);
     assert!(!dial(raft, 1, &new, &new.ca_pem).await);
 
+    let metrics = || {
+        let (_, text) = http(ports[0], "GET", "/metrics", "").unwrap();
+        // The HTTP API is plain HTTP here.
+        assert_eq!(certificate_metrics(&text, "api"), (None, None));
+        certificate_metrics(&text, "peer")
+    };
+    let (at_first, refused) = metrics();
+    assert!(at_first > Some(YEAR_2050), "{at_first:?}");
+    assert_eq!(refused, Some(0.0));
+
     // Another node's certificate is refused: this node keeps its own.
-    let (cert2, key2) = old.node(Some(2));
+    let (cert2, key2) = old.node_until(Some(2), 2040);
     replace(&files[0].2, &key2);
     replace(&files[0].1, &cert2);
     assert!(
@@ -319,11 +363,12 @@ async fn a_running_cluster_moves_to_a_new_ca_without_a_restart() {
         dial(raft, 1, &old, &old.ca_pem).await,
         "the old one is still presented"
     );
+    assert_eq!(metrics(), (at_first, Some(1.0)));
 
     // Step 1: every node trusts both CAs and presents a certificate from the new one.
     let both = format!("{}{}", old.ca_pem, new.ca_pem);
     for (s, (ca, cert, key)) in all.iter().zip(&files) {
-        let (c, k) = new.node(Some(s.id));
+        let (c, k) = new.node_until(Some(s.id), 2050);
         replace(ca, &both);
         replace(key, &k);
         replace(cert, &c);
@@ -332,6 +377,7 @@ async fn a_running_cluster_moves_to_a_new_ca_without_a_restart() {
         assert!(node.wait_for("new TLS certificate in use", 1));
     }
     write_everywhere("during");
+    assert_eq!(metrics(), (Some(YEAR_2050), Some(0.0)));
     assert!(dial(raft, 1, &new, &new.ca_pem).await);
     assert!(
         dial(raft, 1, &old, &both).await,

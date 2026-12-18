@@ -13,20 +13,60 @@
 //!
 //! The files are compared by contents, not by modification time: that also notices a file
 //! replaced by a rename or behind a symbolic link, as secret stores and Kubernetes do.
+//!
+//! What is in service, and whether newer files were refused, is kept in a [`CertificateStatus`]
+//! for `/metrics`, so that an alert can go off before a certificate expires.
 
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use transport::ValidUntil;
 
 /// How often the certificate files are checked, unless `QUORUM_TLS_RELOAD_SECS` says otherwise.
 pub const DEFAULT_RELOAD_INTERVAL: Duration = Duration::from_secs(10);
 /// The longest interval accepted: a day.
 pub const MAX_RELOAD_SECS: u64 = 24 * 60 * 60;
 
+/// When a certificate stops being valid, or why that could not be read from it.
+type Expiry = Result<ValidUntil, String>;
+
 /// Loads the files again and, if they can be used, puts them in service. Gives when the new
 /// certificate stops being valid, or why the files were refused.
-type Reload = Box<dyn FnMut() -> Result<String, String> + Send>;
+type Reload = Box<dyn FnMut() -> Result<Expiry, String> + Send>;
+
+/// What `/metrics` says about one set of certificate files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateReport {
+    /// Which port presents the certificate: `api` or `peer`.
+    pub endpoint: &'static str,
+    /// When the certificate in service stops being valid, in seconds since 1970; `None` if that
+    /// could not be read from it.
+    pub expires_at: Option<i64>,
+    /// Whether the files on disk are ones the node refused, so an older certificate is in use.
+    pub files_refused: bool,
+}
+
+/// A [`CertificateReport`] kept current by the [`CertificateWatch`] it belongs to.
+pub struct CertificateStatus(Mutex<CertificateReport>);
+
+impl CertificateStatus {
+    fn new(endpoint: &'static str, expiry: &Expiry) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(CertificateReport {
+            endpoint,
+            expires_at: expiry.as_ref().ok().map(|until| until.unix_seconds),
+            files_refused: false,
+        })))
+    }
+
+    pub fn report(&self) -> CertificateReport {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn update(&self, change: impl FnOnce(&mut CertificateReport)) {
+        change(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
 
 /// One set of certificate files and what to do when they change.
 pub struct CertificateWatch {
@@ -38,6 +78,7 @@ pub struct CertificateWatch {
     /// Contents that were refused, so the warning is not repeated on every check.
     refused: Option<u64>,
     reload: Reload,
+    status: Arc<CertificateStatus>,
 }
 
 /// What one check found.
@@ -66,8 +107,15 @@ fn fingerprint(files: &[PathBuf]) -> u64 {
 }
 
 impl CertificateWatch {
-    /// Watches `files`, whose current contents are the ones in service.
-    pub fn new(what: &'static str, files: Vec<PathBuf>, reload: Reload) -> Self {
+    /// Watches `files`, whose current contents are the ones in service and expire at `expiry`.
+    /// `what` names them in log lines, `endpoint` in metrics.
+    fn new(
+        what: &'static str,
+        endpoint: &'static str,
+        files: Vec<PathBuf>,
+        expiry: &Expiry,
+        reload: Reload,
+    ) -> Self {
         let in_service = fingerprint(&files);
         Self {
             what,
@@ -75,20 +123,29 @@ impl CertificateWatch {
             in_service,
             refused: None,
             reload,
+            status: CertificateStatus::new(endpoint, expiry),
         }
+    }
+
+    /// The state of these certificates, which stays current for as long as this watch is used.
+    pub fn status(&self) -> Arc<CertificateStatus> {
+        self.status.clone()
     }
 
     /// The HTTP API's certificate and key, put in service in `tls`.
     pub fn api(cert: PathBuf, key: PathBuf, tls: crate::tls::ServerTls) -> Self {
         let files = vec![cert.clone(), key.clone()];
+        let expiry = crate::tls::pem_file_valid_until(&cert);
         Self::new(
             "HTTP API",
+            "api",
             files,
+            &expiry,
             Box::new(move || {
                 let config =
                     crate::tls::load_server_config(&cert, &key).map_err(|e| e.to_string())?;
                 // Read before the swap: an unreadable date must not leave it half done.
-                let until = crate::tls::pem_file_valid_until(&cert).unwrap_or_else(|e| e);
+                let until = crate::tls::pem_file_valid_until(&cert);
                 tls.replace(config);
                 Ok(until)
             }),
@@ -105,14 +162,17 @@ impl CertificateWatch {
         tls: Arc<transport::PeerTls>,
     ) -> Self {
         let files = vec![ca.clone(), cert.clone(), key.clone()];
+        let expiry = tls.valid_until();
         Self::new(
             "peer port",
+            "peer",
             files,
+            &expiry,
             Box::new(move || {
                 let newer =
                     transport::PeerTls::from_files(&ca, &cert, &key).map_err(|e| e.to_string())?;
                 newer.check_node_id(node_id).map_err(|e| e.to_string())?;
-                let until = newer.valid_until().unwrap_or_else(|e| e);
+                let until = newer.valid_until();
                 tls.replace_with(&newer);
                 Ok(until)
             }),
@@ -124,19 +184,25 @@ impl CertificateWatch {
         let now = fingerprint(&self.files);
         if now == self.in_service {
             self.refused = None;
+            self.status.update(|s| s.files_refused = false);
             return Checked::Unchanged;
         }
         if self.refused == Some(now) {
             return Checked::StillRefused;
         }
         match (self.reload)() {
-            Ok(until) => {
+            Ok(expiry) => {
                 self.in_service = now;
                 self.refused = None;
-                Checked::Reloaded(until)
+                self.status.update(|s| {
+                    s.files_refused = false;
+                    s.expires_at = expiry.as_ref().ok().map(|until| until.unix_seconds);
+                });
+                Checked::Reloaded(expiry.map_or_else(|e| e, |until| until.text))
             }
             Err(why) => {
                 self.refused = Some(now);
+                self.status.update(|s| s.files_refused = true);
                 Checked::Refused(why)
             }
         }
@@ -217,6 +283,14 @@ mod tests {
         dir
     }
 
+    /// A certificate end at 100 seconds for each byte of `text`.
+    fn until(text: &str) -> ValidUntil {
+        ValidUntil {
+            unix_seconds: 100 * text.len() as i64,
+            text: text.into(),
+        }
+    }
+
     /// A watch on one file whose reload accepts any contents but "bad", counting its calls.
     fn watch_of(file: &Path) -> (CertificateWatch, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -224,11 +298,14 @@ mod tests {
         let path = file.to_path_buf();
         let watch = CertificateWatch::new(
             "test",
+            "api",
             vec![file.to_path_buf()],
+            &Ok(until(&std::fs::read_to_string(file).unwrap())),
             Box::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
                 match std::fs::read_to_string(&path) {
-                    Ok(text) if text != "bad" => Ok(text),
+                    Ok(text) if text == "undated" => Ok(Err("no date".into())),
+                    Ok(text) if text != "bad" => Ok(Ok(until(&text))),
                     Ok(_) => Err("bad contents".into()),
                     Err(e) => Err(e.to_string()),
                 }
@@ -299,6 +376,44 @@ mod tests {
         std::fs::write(&file, "bad").unwrap();
         assert!(matches!(watch.check(), Checked::Refused(_)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_status_follows_the_certificate_in_service() {
+        let d = dir("status");
+        let file = d.join("cert.pem");
+        std::fs::write(&file, "one").unwrap();
+        let (mut watch, _) = watch_of(&file);
+        let status = watch.status();
+        let report = |expires_at, files_refused| CertificateReport {
+            endpoint: "api",
+            expires_at,
+            files_refused,
+        };
+        assert_eq!(status.report(), report(Some(300), false));
+
+        // Refused files leave the old certificate, and its end, in place, and say so for as
+        // long as they are there.
+        std::fs::write(&file, "bad").unwrap();
+        for _ in 0..2 {
+            watch.check();
+            assert_eq!(status.report(), report(Some(300), true));
+        }
+        // Putting the old files back ends it, and so do new ones that can be used.
+        std::fs::write(&file, "one").unwrap();
+        watch.check();
+        assert_eq!(status.report(), report(Some(300), false));
+        std::fs::write(&file, "bad").unwrap();
+        watch.check();
+        std::fs::write(&file, "fourth").unwrap();
+        watch.check();
+        assert_eq!(status.report(), report(Some(600), false));
+
+        // No date is better than the previous certificate's.
+        std::fs::write(&file, "undated").unwrap();
+        assert_eq!(watch.check(), Checked::Reloaded("no date".into()));
+        assert_eq!(status.report(), report(None, false));
         let _ = std::fs::remove_dir_all(&d);
     }
 

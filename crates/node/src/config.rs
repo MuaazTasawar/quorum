@@ -484,7 +484,8 @@ pub fn tls_from_env() -> anyhow::Result<Option<ApiTls>> {
         None => Ok(None),
         Some((cert, key)) => {
             let tls = crate::tls::ServerTls::new(crate::tls::load_server_config(&cert, &key)?);
-            let valid_until = crate::tls::pem_file_valid_until(&cert).unwrap_or_else(|e| e);
+            let valid_until =
+                crate::tls::pem_file_valid_until(&cert).map_or_else(|e| e, |until| until.text);
             let watch = crate::tls_reload::CertificateWatch::api(cert, key, tls.clone());
             Ok(Some(ApiTls {
                 tls,
