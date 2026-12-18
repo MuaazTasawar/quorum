@@ -7,9 +7,12 @@
 //! * TLS 1.2 and 1.3, with rustls' default (modern) cipher suites, on the `ring` crypto backend.
 //! * HTTP/1.1 only (ALPN `http/1.1`). The WebSocket stream needs it, and the API gains nothing
 //!   from HTTP/2.
-//! * The certificate chain and the private key are PEM files read once at startup. A file that is
+//! * The certificate chain and the private key are PEM files read at startup. A file that is
 //!   missing, unreadable, empty or not PEM, or a key that does not belong to the certificate,
 //!   stops the node: it never falls back to plain HTTP when TLS was asked for.
+//! * The files are read again when they change ([`crate::tls_reload`]): new connections get the
+//!   new certificate, connections already open keep theirs. A replacement that cannot be used is
+//!   refused and the certificate in use stays.
 //! * The certificate must be valid for the name or address clients use. Clients verify it; this
 //!   node does not authenticate its clients (that is what the API tokens are for).
 //!
@@ -21,7 +24,7 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io;
 use tokio::net::{TcpListener, TcpStream};
@@ -83,6 +86,50 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> anyhow::Result<A
     Ok(Arc::new(config))
 }
 
+/// The HTTP API's TLS settings, replaceable while the node runs: every clone shares them, and
+/// each connection uses those current when it is accepted.
+#[derive(Clone)]
+pub struct ServerTls(Arc<RwLock<Arc<ServerConfig>>>);
+
+impl ServerTls {
+    pub fn new(config: Arc<ServerConfig>) -> Self {
+        Self(Arc::new(RwLock::new(config)))
+    }
+
+    /// The settings new connections get.
+    pub fn current(&self) -> Arc<ServerConfig> {
+        // The slot only ever holds a complete config, so a poisoned lock is still usable.
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Makes `config` the settings for connections accepted from now on.
+    pub fn replace(&self, config: Arc<ServerConfig>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+}
+
+impl From<Arc<ServerConfig>> for ServerTls {
+    fn from(config: Arc<ServerConfig>) -> Self {
+        Self::new(config)
+    }
+}
+
+/// When the first certificate in a PEM file stops being valid, as text.
+pub fn pem_file_valid_until(cert_path: &Path) -> Result<String, String> {
+    let first = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("cannot read {}: {e}", cert_path.display()))?
+        .next()
+        .ok_or_else(|| format!("{} holds no certificate", cert_path.display()))?
+        .map_err(|e| format!("{} is not valid PEM: {e}", cert_path.display()))?;
+    transport::certificate_valid_until(&first)
+}
+
 /// A private key that other users can read is a leaked key. Only checked where permission bits
 /// mean something; a warning, because the node's owner may know better.
 fn warn_if_readable_by_others(path: &Path) {
@@ -110,27 +157,23 @@ pub struct TlsListener {
 }
 
 impl TlsListener {
-    /// Starts accepting on `listener`. The accepting task ends when this value is dropped.
+    /// Starts accepting on `listener`. The accepting task ends when this value is dropped. Each
+    /// connection gets the settings `tls` holds when it is accepted.
     pub fn new(
         listener: TcpListener,
-        config: Arc<ServerConfig>,
+        tls: impl Into<ServerTls>,
         handshake_timeout: Duration,
     ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (tx, ready) = mpsc::channel(64);
-        tokio::spawn(accept_loop(
-            listener,
-            TlsAcceptor::from(config),
-            handshake_timeout,
-            tx,
-        ));
+        tokio::spawn(accept_loop(listener, tls.into(), handshake_timeout, tx));
         Ok(Self { ready, local_addr })
     }
 }
 
 async fn accept_loop(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    tls: ServerTls,
     handshake_timeout: Duration,
     ready: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
 ) {
@@ -153,7 +196,7 @@ async fn accept_loop(
             tracing::debug!(%peer, "too many TLS handshakes in progress; dropping the connection");
             continue;
         };
-        let acceptor = acceptor.clone();
+        let acceptor = TlsAcceptor::from(tls.current());
         let ready = ready.clone();
         tokio::spawn(async move {
             let _slot = slot;

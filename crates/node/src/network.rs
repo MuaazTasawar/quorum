@@ -34,6 +34,23 @@ const RETRY_CERTIFICATE_PROBLEM: Duration = Duration::from_secs(5);
 /// How often an unchanged certificate problem is warned about again.
 const REPEAT_CERTIFICATE_WARNING: Duration = Duration::from_secs(30);
 
+/// What tells a connection that the peer TLS settings were replaced, if there are any.
+type Replaced = Option<tokio::sync::watch::Receiver<u64>>;
+
+fn watch_replacements(tls: Option<&PeerTls>) -> Replaced {
+    tls.map(PeerTls::subscribe)
+}
+
+/// Returns once the peer TLS settings have been replaced; never without peer TLS.
+async fn replaced(watch: &mut Replaced) {
+    if let Some(watch) = watch {
+        if watch.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 /// Spawns one long-lived task per outbound peer connection. Retries with a
 /// fixed backoff if the peer isn't reachable yet (common at cluster startup,
 /// when nodes race to come up) or if the connection later drops. Returns a
@@ -47,7 +64,8 @@ const REPEAT_CERTIFICATE_WARNING: Duration = Duration::from_secs(30);
 /// resends on its next heartbeat.
 ///
 /// With `tls` set the connection is mutual TLS: the peer must prove it holds a certificate from
-/// the cluster CA for the host in `addr`, and is shown this node's.
+/// the cluster CA for the host in `addr`, and is shown this node's. When the certificates are
+/// replaced the connection is closed and made again, so it is checked against the new trust.
 pub fn spawn_outbound(
     self_id: NodeId,
     peer_id: NodeId,
@@ -62,14 +80,16 @@ pub fn spawn_outbound(
         // The certificate problem last warned about, and when: repeated, but not twice a second.
         let mut warned: Option<(String, tokio::time::Instant)> = None;
         loop {
-            let conn = loop {
+            let (conn, mut changes) = loop {
+                // Watched from before the handshake: a replacement during it is not missed.
+                let mut changes = watch_replacements(tls.as_deref());
                 let mut backoff = RETRY_UNREACHABLE;
                 match dial(&addr, peer_id, tls.as_deref()).await {
                     Ok(mut c) => {
                         if c.send(&RpcMessage::Hello(self_id)).await.is_ok() {
                             info!(peer_id, %addr, "connected to peer");
                             warned = None;
-                            break c;
+                            break (c, changes);
                         }
                     }
                     Err(e) => match certificate_problem(&e) {
@@ -88,10 +108,14 @@ pub fn spawn_outbound(
                         None => debug!(peer_id, %addr, error = %e, "peer unreachable, retrying"),
                     },
                 }
-                tokio::time::sleep(backoff).await;
+                // New certificates may be what fixes it: try them at once.
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = replaced(&mut changes) => {}
+                }
             };
 
-            if let Err(e) = drive_outbound(conn, &mut rx, peer_id, &inbox_tx).await {
+            if let Err(e) = drive_outbound(conn, &mut rx, peer_id, &inbox_tx, &mut changes).await {
                 warn!(peer_id, error = %e, "outbound connection to peer lost, reconnecting");
             }
         }
@@ -108,9 +132,14 @@ async fn drive_outbound(
     rx: &mut mpsc::Receiver<RpcMessage>,
     peer_id: NodeId,
     inbox_tx: &mpsc::Sender<(NodeId, RpcMessage)>,
+    changes: &mut Replaced,
 ) -> anyhow::Result<()> {
     loop {
         tokio::select! {
+            _ = replaced(changes) => {
+                info!(peer_id, "peer certificates replaced; connecting to the peer again");
+                return Ok(());
+            }
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(msg) => conn.send(&msg).await?,
@@ -135,7 +164,9 @@ async fn drive_outbound(
 ///
 /// With `tls` set, a connection must first complete a mutual-TLS handshake with a certificate
 /// from the cluster CA; only then is its `Hello` read, and it must name the node the certificate
-/// is for. A node cannot dial in under another node's id.
+/// is for. A node cannot dial in under another node's id. When the certificates are replaced,
+/// every connection accepted before is closed: the peer dials again and is checked against the
+/// new trust, so a certificate that is no longer trusted does not keep an old connection.
 pub async fn run_accept_loop(
     listener: TcpListener,
     inbox_tx: mpsc::Sender<(NodeId, RpcMessage)>,
@@ -152,6 +183,7 @@ pub async fn run_accept_loop(
         let inbox_tx = inbox_tx.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
+            let mut changes = watch_replacements(tls.as_deref());
             let mut conn = match accept(stream, tls.as_deref()).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -185,7 +217,14 @@ pub async fn run_accept_loop(
             info!(peer_id, %peer_addr, "accepted connection from peer");
 
             loop {
-                match conn.recv().await {
+                let received = tokio::select! {
+                    _ = replaced(&mut changes) => {
+                        info!(peer_id, "peer certificates replaced; closing a connection made before");
+                        return;
+                    }
+                    received = conn.recv() => received,
+                };
+                match received {
                     Ok(msg) => {
                         // Backpressure, as above: not reading while the node is
                         // behind makes TCP slow the sender down.
@@ -291,5 +330,48 @@ mod tests {
             .unwrap();
         assert_eq!(from, 2);
         assert!(matches!(msg, RpcMessage::RequestVote(req) if req.candidate_id == 2));
+    }
+
+    #[tokio::test]
+    async fn replaced_certificates_make_both_ends_connect_again() {
+        let ca = ca();
+        // Node 2's side: accepts, counts connections, keeps each open until the other end closes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server_tls = node_tls(&ca, 2);
+        let (accepted_tx, mut accepted) = mpsc::channel::<()>(16);
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (tls, accepted_tx) = (server_tls.clone(), accepted_tx.clone());
+                tokio::spawn(async move {
+                    let mut conn = Connection::accept_tls(tcp, &tls).await.unwrap();
+                    accepted_tx.send(()).await.unwrap();
+                    while conn.recv().await.is_ok() {}
+                });
+            }
+        });
+
+        // Node 1 dials node 2.
+        let ours = Arc::new(node_tls(&ca, 1));
+        let (inbox_tx, _inbox_rx) = mpsc::channel(16);
+        let _outbox = spawn_outbound(1, 2, addr, inbox_tx, 16, Some(ours.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+                .await
+                .is_ok(),
+            "node 1 connects"
+        );
+        let quiet = tokio::time::timeout(Duration::from_millis(300), accepted.recv()).await;
+        assert!(quiet.is_err(), "and stays connected");
+
+        // Node 1 is given a new certificate: it connects again, with it.
+        ours.replace_with(&node_tls(&ca, 1));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+                .await
+                .is_ok(),
+            "node 1 connects again"
+        );
     }
 }

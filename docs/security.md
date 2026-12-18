@@ -92,7 +92,8 @@ is served over HTTPS instead of HTTP:
 | `QUORUM_TLS_CERT_FILE` | PEM file with the server certificate first, then any intermediates (a "fullchain" file). |
 | `QUORUM_TLS_KEY_FILE` | PEM file with its private key (PKCS#8, PKCS#1 or SEC1), **not** password-protected. |
 
-TLS 1.2 and 1.3 only, HTTP/1.1 only, rustls' default cipher suites. The files are read once at startup. The node refuses
+TLS 1.2 and 1.3 only, HTTP/1.1 only, rustls' default cipher suites. The files are read at startup, and again whenever
+they change (see [Replacing certificates without a restart](#replacing-certificates-without-a-restart)). The node refuses
 to start, and never falls back to plain HTTP, if only one of the two is set, either is empty, missing or not PEM, or the
 key does not belong to the certificate. With API tokens on and TLS off the node logs a warning that tokens cross the
 network in clear text.
@@ -184,7 +185,7 @@ So each node's certificate is used as both a server and a client certificate. It
   `quorum-node<id>`, no such URI) are still accepted by that common name, so an existing cluster need not be re-keyed.
 
 TLS 1.2 and 1.3, rustls' default cipher suites, ALPN `quorum-raft/1`. A handshake has 10 seconds to finish. The files are
-read once at startup; the node refuses to start, and never falls back to plain TCP, if only some of the three are set,
+read at startup and again whenever they change (below); the node refuses to start, and never falls back to plain TCP, if only some of the three are set,
 any is empty, missing or not PEM, the CA file holds no certificate, or the key does not belong to the certificate. Without
 peer TLS the node logs a warning that the peer port is plain TCP.
 
@@ -222,21 +223,57 @@ docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
 The overlay mounts `ca.pem` and each node's own certificate and key (never `ca.key`) and sets the three settings; the
 certificates are valid for the service names `node1`..`node5` the nodes dial each other by.
 
+## Replacing certificates without a restart
+
+Every `QUORUM_TLS_RELOAD_SECS` seconds (default `10`, at most a day, `0` turns it off) each node reads its certificate,
+key and CA files again. When their contents changed, it loads them:
+
+- **If they can be used**, they are put in service and the node logs
+  `new TLS certificate in use for new connections`, with the new certificate's `valid_until`. For the HTTP API, the next
+  connection gets the new certificate; connections already open keep theirs. For the peer port, every peer connection
+  made before is closed and made again at once, so each is checked against the new CA file: a certificate the node no
+  longer trusts does not keep an old connection open. The Raft traffic resumes within milliseconds; no election follows.
+- **If they cannot**, the certificate in use **stays** and the node logs
+  `the changed TLS files cannot be used; the certificate in use stays`, with the reason, once for each new set of
+  contents. That covers a file caught half written, a key written before its certificate, a file that is not PEM, and, for
+  the peer port, another node's certificate. The next complete, matching set is picked up at the following check.
+
+The files are compared by contents, not by date, so it does not matter how they are replaced: overwritten in place (as
+certgen does), or written beside and renamed (as most secret stores and Kubernetes do). With Docker bind mounts of single
+files, as in `docker-compose.tls.yml`, overwrite in place: a rename on the host leaves the container with the old file.
+
+At startup the node logs when its certificates stop being valid (`valid_until` on the `HTTPS is on` and `mutual TLS is on`
+lines).
+
+**Renewing a certificate** (same CA): write the new certificate and key over the old ones, for example
+`cargo run -p certgen -- node --id 1 --ca-dir certs --force`, and wait for the log line. Nothing else changes.
+
+**Moving the cluster to a new CA**, without stopping it, in two steps. Wait for the log line on every node after each:
+
+1. On every node, make the CA file hold **both** CAs (old, then new: the two PEM files one after the other) and give the
+   node a certificate from the new CA. Nodes that already moved and nodes that have not yet still trust each other.
+2. On every node, make the CA file hold only the new CA. From here a certificate from the old CA is refused, including on
+   connections made before.
+
+`certificate_reload_test.rs` does exactly this with three real node processes, writing to the cluster after each step.
+
 ## What this does not protect yet
 
 - **Without TLS the token travels in the clear.** Anyone who can watch the network between a client and a node can read it
   and use it. Turn TLS on (above) for anything but a trusted network.
 - **Peer TLS is off unless you turn it on.** Without the `QUORUM_PEER_TLS_*` settings the Raft port accepts anyone who can
   reach it and speaks the protocol, and does not encrypt. Turn it on (above), or keep that port on a private network.
-- **No certificate reload or expiry warning.** The node reads its certificate once; replace it by restarting the node, and
-  note the expiry date yourself: an expired certificate makes every client refuse the node. Clients are not authenticated
-  by certificate (that is what the tokens are for).
+- **No expiry warning before it is too late.** The node logs when its certificates stop being valid, at startup and on each
+  reload, but has no metric or alert for it: watch the date yourself. An expired certificate makes every client, and
+  every peer, refuse the node. Clients of the HTTP API are not authenticated by certificate (that is what the tokens are
+  for).
 - **Chaos partitions on one host are partial** (see the README's Chaos Testing CLI section); the chaos CLI's `status` speaks HTTPS (`--https`, `--ca`) and sends an API token (`--token` / `QUORUM_TOKEN`).
 - **A compromised member is still a member.** Its certificate cannot pass for another node, but with it a thief can take
   that node's place: vote and acknowledge as it, and read the log. Revoke it by removing that node from the cluster and
   replacing the CA (see below).
 - **No certificate revocation.** A leaked node certificate stays valid until it expires; replacing the CA (and every node
-  certificate) is the only way to shut it out.
+  certificate) is the only way to shut it out. That needs no restart (see
+  [above](#replacing-certificates-without-a-restart)), and connections made with the old CA's certificates are closed.
 - **No lockout, rate limit or token expiry.** A caller can try tokens as fast as the node answers; a 64-hex-character token
   makes guessing hopeless, which is why short ones are refused.
 - **No per-key permissions and no audit log.** Roles apply to the whole keyspace. Counts of refusals are in the metrics; who

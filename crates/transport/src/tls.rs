@@ -20,6 +20,11 @@
 //!
 //! Trust is the cluster CA: any holder of a certificate it signed is a cluster member. Keep that
 //! CA for the cluster alone, not shared with anything else.
+//!
+//! The settings can be replaced while the node runs ([`PeerTls::replace_with`]): every clone of
+//! a `PeerTls` shares them, and each handshake uses whatever is current when it starts.
+//! [`PeerTls::subscribe`] says when they were replaced, so connections made before can be
+//! closed and made again under the new trust.
 
 use crate::tcp::{Connection, TransportError};
 use raft_core::NodeId;
@@ -27,7 +32,7 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerNam
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -88,6 +93,14 @@ pub fn node_id_of_certificate(der: &[u8]) -> Result<NodeId, String> {
     })
 }
 
+/// When a certificate (DER) stops being valid, as text, or why that cannot be read.
+pub fn certificate_valid_until(der: &[u8]) -> Result<String, String> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let (_, cert) =
+        X509Certificate::from_der(der).map_err(|e| format!("it cannot be read ({e})"))?;
+    Ok(cert.validity().not_after.to_string())
+}
+
 /// The node id of the first certificate a peer presented.
 fn peer_node_id(certificates: Option<&[CertificateDer<'_>]>) -> Result<NodeId, TransportError> {
     let first = certificates
@@ -107,21 +120,31 @@ fn fail<T>(message: impl Into<String>) -> Result<T, PeerTlsError> {
 }
 
 /// The TLS settings of one node for talking to its peers: as a client (dialing) and as a server
-/// (accepting), with the same certificate and the same trusted CA. Cheap to clone.
+/// (accepting), with the same certificate and the same trusted CA. Cheap to clone, and every
+/// clone shares the settings: [`replace_with`](Self::replace_with) changes them for all.
 #[derive(Clone)]
 pub struct PeerTls {
+    current: Arc<RwLock<Arc<Settings>>>,
+    /// How many times the settings were replaced; subscribers hear of each.
+    replaced: Arc<tokio::sync::watch::Sender<u64>>,
+    handshake_timeout: Duration,
+}
+
+/// One complete set: what a handshake uses from start to finish.
+struct Settings {
     client: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
-    handshake_timeout: Duration,
     /// The node id this node's own certificate is for, or why it has none.
     node_id: Result<NodeId, String>,
+    /// When this node's own certificate stops being valid, or why that cannot be read.
+    valid_until: Result<String, String>,
 }
 
 impl std::fmt::Debug for PeerTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PeerTls")
             .field("handshake_timeout", &self.handshake_timeout)
-            .field("node_id", &self.node_id)
+            .field("node_id", &self.settings().node_id)
             .finish_non_exhaustive()
     }
 }
@@ -175,6 +198,7 @@ impl PeerTls {
             return fail("the certificate file holds no certificate");
         }
         let node_id = node_id_of_certificate(&certs[0]);
+        let valid_until = certificate_valid_until(&certs[0]);
         let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
             PeerTlsError(format!("cannot read a private key from the key file: {e}"))
         })?;
@@ -210,22 +234,57 @@ impl PeerTls {
         client.alpn_protocols = vec![PEER_ALPN.to_vec()];
 
         Ok(Self {
-            client: Arc::new(client),
-            server: Arc::new(server),
+            current: Arc::new(RwLock::new(Arc::new(Settings {
+                client: Arc::new(client),
+                server: Arc::new(server),
+                node_id,
+                valid_until,
+            }))),
+            replaced: Arc::new(tokio::sync::watch::channel(0).0),
             handshake_timeout: DEFAULT_PEER_HANDSHAKE_TIMEOUT,
-            node_id,
         })
+    }
+
+    fn settings(&self) -> Arc<Settings> {
+        // A panic while the lock was held cannot leave the slot half written: it only ever
+        // holds a complete set.
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Makes `newer`'s certificate, key and CA the ones this `PeerTls`, and every clone of it,
+    /// uses for the handshakes that start from now on. The handshake timeout stays.
+    pub fn replace_with(&self, newer: &PeerTls) {
+        let settings = newer.settings();
+        *self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
+        self.replaced.send_modify(|count| *count += 1);
+    }
+
+    /// Hears of every later [`replace_with`](Self::replace_with) on this `PeerTls` or any clone
+    /// of it: `changed()` returns once the settings were replaced.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.replaced.subscribe()
     }
 
     /// The node id this node's own certificate is for, or why it is not tied to one.
     pub fn node_id(&self) -> Result<NodeId, String> {
-        self.node_id.clone()
+        self.settings().node_id.clone()
+    }
+
+    /// When this node's own certificate stops being valid, or why that cannot be read.
+    pub fn valid_until(&self) -> Result<String, String> {
+        self.settings().valid_until.clone()
     }
 
     /// Checks that this node's own certificate is node `id`'s. A node started with another
     /// node's certificate would be refused by every peer; this says so at startup instead.
     pub fn check_node_id(&self, id: NodeId) -> Result<(), PeerTlsError> {
-        match &self.node_id {
+        match &self.settings().node_id {
             Ok(found) if *found == id => Ok(()),
             Ok(found) => fail(format!(
                 "the peer certificate is node {found}'s, but this is node {id} (QUORUM_NODE_ID): \
@@ -342,7 +401,7 @@ impl Connection {
         let name = server_name_of(addr)?;
         let tcp = TcpStream::connect(addr).await?;
         tcp.set_nodelay(true)?;
-        let connector = TlsConnector::from(tls.client.clone());
+        let connector = TlsConnector::from(tls.settings().client.clone());
         let stream = tokio::time::timeout(tls.handshake_timeout, connector.connect(name, tcp))
             .await
             .map_err(|_| TransportError::HandshakeTimeout)??;
@@ -361,7 +420,7 @@ impl Connection {
     /// ([`Connection::certified_node_id`]).
     pub async fn accept_tls(stream: TcpStream, tls: &PeerTls) -> Result<Self, TransportError> {
         stream.set_nodelay(true)?;
-        let acceptor = TlsAcceptor::from(tls.server.clone());
+        let acceptor = TlsAcceptor::from(tls.settings().server.clone());
         let stream = tokio::time::timeout(tls.handshake_timeout, acceptor.accept(stream))
             .await
             .map_err(|_| TransportError::HandshakeTimeout)??;
@@ -470,6 +529,89 @@ mod tests {
             conn.recv().await
         });
         (format!("{port}"), task)
+    }
+
+    /// Accepts connections with `server` TLS for as long as the test runs, and answers each
+    /// message it receives with the same message.
+    async fn serve_many(server: PeerTls) -> String {
+        let listener = bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let Ok(mut conn) = Connection::accept_tls(tcp, &server).await else {
+                        return;
+                    };
+                    while let Ok(msg) = conn.recv().await {
+                        if conn.send(&msg).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn replaced_settings_are_used_from_the_next_handshake_on() {
+        let (old_ca, new_ca) = (ca("old"), ca("new"));
+        let server = peer_tls(&old_ca, 2, &["127.0.0.1"]);
+        let addr = serve_many(server.clone()).await;
+        let old_client = peer_tls(&old_ca, 1, &["127.0.0.1"]);
+        let new_client = peer_tls(&new_ca, 1, &["127.0.0.1"]);
+
+        let mut open = Connection::connect_tls(&addr, Some(2), &old_client)
+            .await
+            .unwrap();
+        assert!(Connection::connect_tls(&addr, Some(2), &new_client)
+            .await
+            .is_err());
+
+        // The node is given a certificate from the new CA, and trusts only that CA now.
+        let replacement = peer_tls(&new_ca, 2, &["127.0.0.1"]);
+        let until = replacement.valid_until().unwrap();
+        let told = server.clone().subscribe();
+        assert!(!told.has_changed().unwrap());
+        server.replace_with(&replacement);
+        assert!(
+            told.has_changed().unwrap(),
+            "every clone's subscribers hear of it"
+        );
+        // Replacing one PeerTls does not touch an unrelated one.
+        assert!(!old_client.subscribe().has_changed().unwrap());
+        assert_eq!(server.valid_until().unwrap(), until);
+
+        let mut fresh = Connection::connect_tls(&addr, Some(2), &new_client)
+            .await
+            .expect("the new certificate is the one presented now");
+        fresh.send(&vote(1)).await.unwrap();
+        assert!(matches!(
+            fresh.recv().await.unwrap(),
+            RpcMessage::RequestVote(_)
+        ));
+        assert!(
+            Connection::connect_tls(&addr, Some(2), &old_client)
+                .await
+                .is_err(),
+            "and the old CA is no longer trusted"
+        );
+
+        // The connection made before carries on.
+        open.send(&vote(2)).await.unwrap();
+        assert!(matches!(open.recv().await.unwrap(), RpcMessage::RequestVote(r) if r.term == 2));
+    }
+
+    #[test]
+    fn a_certificate_says_until_when_it_is_valid() {
+        let ca = ca("cluster");
+        let tls = peer_tls(&ca, 1, &["127.0.0.1"]);
+        let until = tls.valid_until().unwrap();
+        // rcgen's default end of validity.
+        assert!(until.contains("4096"), "{until}");
+        assert!(certificate_valid_until(b"not a certificate").is_err());
     }
 
     #[tokio::test]

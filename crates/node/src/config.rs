@@ -434,14 +434,45 @@ fn parse_flag(name: &str, raw: Option<&str>) -> anyhow::Result<bool> {
 
 /// The HTTP API's TLS settings from `QUORUM_TLS_CERT_FILE` and `QUORUM_TLS_KEY_FILE`, loaded and
 /// checked now so that a mistake stops the node at startup. `None` means plain HTTP.
-pub fn tls_from_env() -> anyhow::Result<Option<std::sync::Arc<rustls::ServerConfig>>> {
+pub fn tls_from_env() -> anyhow::Result<Option<ApiTls>> {
     let paths = parse_tls_paths(
         std::env::var("QUORUM_TLS_CERT_FILE").ok().as_deref(),
         std::env::var("QUORUM_TLS_KEY_FILE").ok().as_deref(),
     )?;
-    paths
-        .map(|(cert, key)| crate::tls::load_server_config(&cert, &key))
-        .transpose()
+    match paths {
+        None => Ok(None),
+        Some((cert, key)) => {
+            let tls = crate::tls::ServerTls::new(crate::tls::load_server_config(&cert, &key)?);
+            let valid_until = crate::tls::pem_file_valid_until(&cert).unwrap_or_else(|e| e);
+            let watch = crate::tls_reload::CertificateWatch::api(cert, key, tls.clone());
+            Ok(Some(ApiTls {
+                tls,
+                watch,
+                valid_until,
+            }))
+        }
+    }
+}
+
+/// The HTTP API's TLS settings and the watch that replaces them when the files change.
+pub struct ApiTls {
+    pub tls: crate::tls::ServerTls,
+    pub watch: crate::tls_reload::CertificateWatch,
+    /// When the certificate in use at startup stops being valid.
+    pub valid_until: String,
+}
+
+/// The peer port's TLS settings and the watch that replaces them when the files change.
+pub struct PeerTlsSettings {
+    pub tls: std::sync::Arc<transport::PeerTls>,
+    pub watch: crate::tls_reload::CertificateWatch,
+}
+
+/// Reads `QUORUM_TLS_RELOAD_SECS`: how often certificate files are checked, `None` for never.
+pub fn tls_reload_from_env() -> anyhow::Result<Option<Duration>> {
+    crate::tls_reload::parse_reload_interval(
+        std::env::var("QUORUM_TLS_RELOAD_SECS").ok().as_deref(),
+    )
 }
 
 /// Mutual TLS for the Raft peer port, from `QUORUM_PEER_TLS_CA_FILE`, `QUORUM_PEER_TLS_CERT_FILE`
@@ -450,9 +481,7 @@ pub fn tls_from_env() -> anyhow::Result<Option<std::sync::Arc<rustls::ServerConf
 ///
 /// The certificate must be node `node_id`'s (its `urn:quorum:node:<id>` name): with another
 /// node's certificate every peer would refuse this node, so it is better not to start.
-pub fn peer_tls_from_env(
-    node_id: raft_core::NodeId,
-) -> anyhow::Result<Option<std::sync::Arc<transport::PeerTls>>> {
+pub fn peer_tls_from_env(node_id: raft_core::NodeId) -> anyhow::Result<Option<PeerTlsSettings>> {
     let paths = parse_peer_tls_paths(
         std::env::var("QUORUM_PEER_TLS_CA_FILE").ok().as_deref(),
         std::env::var("QUORUM_PEER_TLS_CERT_FILE").ok().as_deref(),
@@ -465,7 +494,10 @@ pub fn peer_tls_from_env(
                 .map_err(|e| anyhow::anyhow!("peer TLS: {e}"))?;
             tls.check_node_id(node_id)
                 .map_err(|e| anyhow::anyhow!("peer TLS: {e} (certificate {})", cert.display()))?;
-            Ok(Some(std::sync::Arc::new(tls)))
+            let tls = std::sync::Arc::new(tls);
+            let watch =
+                crate::tls_reload::CertificateWatch::peer(ca, cert, key, node_id, tls.clone());
+            Ok(Some(PeerTlsSettings { tls, watch }))
         }
     }
 }

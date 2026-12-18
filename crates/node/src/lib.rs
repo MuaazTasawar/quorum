@@ -7,3 +7,4 @@ pub mod metrics;
 pub mod metrics_api;
 pub mod network;
 pub mod tls;
+pub mod tls_reload;

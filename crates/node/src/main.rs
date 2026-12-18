@@ -2,7 +2,7 @@ use node::{
     cluster::{Cluster, PeerConnector},
     config::{
         auth_from_env, parse_max_value_bytes, peer_tls_from_env, request_timeout_from_env,
-        tls_from_env, NodeConfig,
+        tls_from_env, tls_reload_from_env, NodeConfig,
     },
     metrics_api, network,
 };
@@ -54,9 +54,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Read before any connection is made: unusable peer TLS settings stop the node here, it never
     // falls back to talking to its peers in the clear.
-    let peer_tls = peer_tls_from_env(config.id)?;
-    if peer_tls.is_some() {
-        tracing::info!("mutual TLS is on for the Raft peer port");
+    let tls_reload = tls_reload_from_env()?;
+    let mut certificate_watches = Vec::new();
+    let peer_tls = peer_tls_from_env(config.id)?.map(|settings| {
+        certificate_watches.push(settings.watch);
+        settings.tls
+    });
+    if let Some(tls) = &peer_tls {
+        tracing::info!(
+            valid_until = %tls.valid_until().unwrap_or_else(|e| e),
+            "mutual TLS is on for the Raft peer port"
+        );
     } else {
         tracing::warn!(
             "the Raft peer port is plain TCP: anyone who can reach it can read the replicated log \
@@ -128,14 +136,35 @@ async fn main() -> anyhow::Result<()> {
     }
     // Also read before serving: a certificate or key that cannot be used stops the node here, it
     // never falls back to plain HTTP.
-    let tls = tls_from_env()?;
+    let tls = tls_from_env()?.map(|settings| {
+        tracing::info!(
+            valid_until = %settings.valid_until,
+            "HTTPS is on for the HTTP API (TLS 1.2 and 1.3, HTTP/1.1)"
+        );
+        certificate_watches.push(settings.watch);
+        settings.tls
+    });
     match (&tls, auth.enabled()) {
-        (Some(_), _) => tracing::info!("HTTPS is on for the HTTP API (TLS 1.2 and 1.3, HTTP/1.1)"),
+        (Some(_), _) => {}
         (None, true) => tracing::warn!(
             "API tokens are on but the HTTP API is plain HTTP: tokens and data cross the network \
              in clear text (set QUORUM_TLS_CERT_FILE and QUORUM_TLS_KEY_FILE)"
         ),
         (None, false) => {}
+    }
+    match tls_reload {
+        Some(every) if !certificate_watches.is_empty() => {
+            tracing::info!(
+                every_secs = every.as_secs(),
+                "TLS files are read again when they change"
+            );
+            node::tls_reload::spawn(certificate_watches, every);
+        }
+        Some(_) => {}
+        None if !certificate_watches.is_empty() => {
+            tracing::info!("TLS files are read only at startup (QUORUM_TLS_RELOAD_SECS=0)")
+        }
+        None => {}
     }
     let app_state = metrics_api::AppState::from_handle(handle, request_timeout)
         .with_max_value_bytes(max_value_bytes)

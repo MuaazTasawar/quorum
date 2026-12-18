@@ -455,6 +455,25 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Measured: one follower down while 105 MB written: leader 12 GB -> 221 MB, writes 66 s -> 10 s; restarted follower stuck
   (gap over the 64 MiB frame limit) -> caught up in 2.6 s.
 
+## Phase 42 (done): certificate reload without restart (756 tests)
+- transport PeerTls: settings (client + server config, node id, valid_until) behind Arc<RwLock<Arc<Settings>>>, shared by
+  every clone; replace_with(&newer) swaps them (handshake timeout kept) and bumps a watch channel; subscribe() hears of it.
+  certificate_valid_until(der) via x509-parser.
+- node tls::ServerTls (same idea for the HTTP API); TlsListener takes impl Into<ServerTls> and builds the acceptor per
+  connection from current(). pem_file_valid_until for the log line.
+- node tls_reload: CertificateWatch {files, in_service fingerprint, refused fingerprint, reload closure}. check(): compares
+  contents (DefaultHasher over bytes, unreadable = its error kind), reloads on change, Refused once per new contents,
+  going back to the files in service clears the refusal. api() / peer() closures (peer checks check_node_id).
+  spawn() polls every QUORUM_TLS_RELOAD_SECS (default 10, 0 off, max 86400) on spawn_blocking.
+- network.rs: every outbound / inbound peer connection subscribes before its handshake; on a replacement it closes
+  (inbound) or reconnects (outbound), and a dial backoff after a certificate problem ends at once. So dropping a CA from
+  the CA file cuts off connections made under it.
+- config: tls_from_env -> ApiTls {tls, watch, valid_until}; peer_tls_from_env -> PeerTlsSettings {tls, watch}.
+- Tests: certificate_reload_test.rs (real processes): API certificate swapped, bad key / non-PEM refused and old kept;
+  3-node cluster renewed onto a new CA in two steps (bundle, then new only) with writes after each, another node's
+  certificate refused, an old-CA connection closed. Live check with certgen: renewal picked up in one interval.
+- Compose single-file bind mounts: overwrite in place (certgen does), a host rename is not seen in the container.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -465,7 +484,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
 38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
-41 bounded AppendEntries (done) | 42 certificate reload without restart | 43 time-based session expiry (leader-assigned time in log entries)
+41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (leader-assigned time in log entries)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
