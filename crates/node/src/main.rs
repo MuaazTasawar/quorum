@@ -2,7 +2,7 @@ use node::{
     cluster::{Cluster, PeerConnector},
     config::{
         auth_from_env, parse_max_value_bytes, peer_tls_from_env, request_timeout_from_env,
-        tls_from_env, tls_reload_from_env, NodeConfig,
+        session_timeout_from_env, tls_from_env, tls_reload_from_env, NodeConfig,
     },
     metrics_api, network,
 };
@@ -166,7 +166,17 @@ async fn main() -> anyhow::Result<()> {
         }
         None => {}
     }
+    let session_timeout = session_timeout_from_env()?;
+    match session_timeout {
+        Some(limit) => tracing::info!(
+            idle_limit_secs = limit.as_secs(),
+            "client sessions unused for longer than this are closed (every node must run a \
+             version that knows timed sessions)"
+        ),
+        None => tracing::info!("client sessions have no idle limit"),
+    }
     let app_state = metrics_api::AppState::from_handle(handle, request_timeout)
+        .with_session_timeout(session_timeout)
         .with_max_value_bytes(max_value_bytes)
         .with_auth(auth);
     let router = metrics_api::router(app_state);

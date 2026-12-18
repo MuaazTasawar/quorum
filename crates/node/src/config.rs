@@ -362,6 +362,33 @@ pub fn parse_max_value_bytes(raw: Option<&str>) -> anyhow::Result<usize> {
     Ok(bytes as usize)
 }
 
+/// The shortest idle limit accepted for client sessions: shorter, and a client that is merely
+/// retrying a slow request could find its session closed under it.
+pub const MIN_SESSION_TIMEOUT_SECS: u64 = 60;
+/// The longest: thirty days.
+pub const MAX_SESSION_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Reads `QUORUM_SESSION_TIMEOUT_SECS`.
+pub fn session_timeout_from_env() -> anyhow::Result<Option<Duration>> {
+    parse_session_timeout(std::env::var("QUORUM_SESSION_TIMEOUT_SECS").ok().as_deref())
+}
+
+/// Parses `QUORUM_SESSION_TIMEOUT_SECS`: how long a client session may stay unused before the
+/// cluster closes it. Unset or `0` means no limit (sessions are only evicted for room).
+pub fn parse_session_timeout(raw: Option<&str>) -> anyhow::Result<Option<Duration>> {
+    let secs = parse_count("QUORUM_SESSION_TIMEOUT_SECS", raw, 0)?;
+    if secs == 0 {
+        return Ok(None);
+    }
+    if !(MIN_SESSION_TIMEOUT_SECS..=MAX_SESSION_TIMEOUT_SECS).contains(&secs) {
+        anyhow::bail!(
+            "QUORUM_SESSION_TIMEOUT_SECS must be 0 (no limit) or between \
+             {MIN_SESSION_TIMEOUT_SECS} and {MAX_SESSION_TIMEOUT_SECS} (thirty days), got {secs}"
+        );
+    }
+    Ok(Some(Duration::from_secs(secs)))
+}
+
 /// Parses `QUORUM_CATCH_UP_TIMEOUT_MS`, defaulting to [`DEFAULT_CATCH_UP_TIMEOUT`].
 pub fn parse_catch_up_timeout(raw: Option<&str>) -> anyhow::Result<Duration> {
     let Some(raw) = raw else {
@@ -885,6 +912,22 @@ mod tests {
         assert!(parse_limit("X", Some("many"), 1024).is_err());
         assert!(parse_limit("X", Some("-3"), 1024).is_err());
         assert!(parse_limit("X", Some(""), 1024).is_err());
+    }
+
+    #[test]
+    fn the_session_timeout_is_checked() {
+        assert_eq!(parse_session_timeout(None).unwrap(), None);
+        assert_eq!(parse_session_timeout(Some("0")).unwrap(), None);
+        assert_eq!(
+            parse_session_timeout(Some(" 3600 ")).unwrap(),
+            Some(Duration::from_secs(3600))
+        );
+        assert!(parse_session_timeout(Some("60")).unwrap().is_some());
+        assert!(parse_session_timeout(Some("2592000")).unwrap().is_some());
+        for bad in ["59", "1", "2592001", "-5", "hour"] {
+            let e = parse_session_timeout(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("QUORUM_SESSION_TIMEOUT_SECS"), "{bad}: {e}");
+        }
     }
 
     #[test]

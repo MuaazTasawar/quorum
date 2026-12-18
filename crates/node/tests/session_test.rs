@@ -151,6 +151,108 @@ async fn sessions_survive_a_snapshot_and_a_restart_of_every_node() {
     assert_eq!(value(&cluster, leader, "k").await.as_deref(), Some("after"));
 }
 
+fn timed(now_ms: u64, command: Command) -> Command {
+    Command::Timed {
+        now_ms,
+        idle_timeout_ms: 60_000,
+        command: Box::new(command),
+    }
+}
+
+/// Session counts on every live node, in node order.
+fn session_counts(cluster: &TestCluster) -> Vec<u64> {
+    cluster
+        .live_ids()
+        .iter()
+        .map(|&id| cluster.snapshot(id).client_sessions)
+        .collect()
+}
+
+#[tokio::test]
+async fn idle_sessions_close_alike_on_every_node_through_snapshots_and_restarts() {
+    let mut cluster = TestCluster::start_with_snapshots(&[1, 2, 3], 10, 2);
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    let t0 = 1_700_000_000_000;
+    let open = |now| timed(now, Command::RegisterSession);
+    let idle = match cluster.submit_command(leader, open(t0)).await {
+        ClientCommandResult::SessionOpened(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let busy = match cluster.submit_command(leader, open(t0)).await {
+        ClientCommandResult::SessionOpened(id) => id,
+        other => panic!("{other:?}"),
+    };
+    cluster
+        .wait_until(SETTLE, "every node to hold both sessions", |c| {
+            session_counts(c) == vec![2, 2, 2]
+        })
+        .await;
+    // `busy` is used every 10 s of log time; `idle` never again.
+    for seq in 1..=6 {
+        let write = timed(t0 + seq * 10_000, numbered(busy, seq, put("k", "v")));
+        assert!(matches!(
+            cluster.submit_command(leader, write).await,
+            ClientCommandResult::Applied(_)
+        ));
+    }
+    // Snapshots and compaction, so the sessions and the clock live in snapshot files.
+    cluster.put_many(leader, 30).await;
+    cluster
+        .wait_until(SETTLE, "every node to take a snapshot", |c| {
+            [1, 2, 3]
+                .iter()
+                .all(|&id| c.node_dir(id).join(storage::SNAPSHOT_FILE).exists())
+        })
+        .await;
+    for id in [1, 2, 3] {
+        cluster.crash(id).await;
+    }
+    for id in [1, 2, 3] {
+        cluster.restart(id).await;
+    }
+    let leader = cluster.wait_for_leader(SETTLE).await;
+
+    // 61 s after its last use, `idle` is gone; `busy` (used 1 s ago) stays.
+    let late = timed(t0 + 61_000, numbered(idle, 1, put("k", "late")));
+    assert!(matches!(
+        cluster.submit_command(leader, late).await,
+        ClientCommandResult::SessionUnknown
+    ));
+    let on_time = timed(t0 + 61_000, numbered(busy, 7, put("k", "on time")));
+    assert!(matches!(
+        cluster.submit_command(leader, on_time).await,
+        ClientCommandResult::Applied(_)
+    ));
+    cluster
+        .wait_until(SETTLE, "every node to keep only the busy session", |c| {
+            session_counts(c) == vec![1, 1, 1]
+        })
+        .await;
+    assert!(cluster.snapshot(leader).client_sessions_expired >= 1);
+    assert_eq!(
+        value(&cluster, leader, "k").await.as_deref(),
+        Some("on time")
+    );
+
+    // A leader whose clock is behind cannot bring the session back or keep it alive: the
+    // cluster's clock stays at its latest, and `busy` closes once that is far enough on.
+    let behind = timed(t0, Command::RegisterSession);
+    assert!(matches!(
+        cluster.submit_command(leader, behind).await,
+        ClientCommandResult::SessionOpened(_)
+    ));
+    let much_later = timed(t0 + 200_000, Command::RegisterSession);
+    assert!(matches!(
+        cluster.submit_command(leader, much_later).await,
+        ClientCommandResult::SessionOpened(_)
+    ));
+    cluster
+        .wait_until(SETTLE, "every node to close the same sessions", |c| {
+            session_counts(c) == vec![1, 1, 1]
+        })
+        .await;
+}
+
 // ---- over HTTP -----------------------------------------------------------------------
 
 struct Reply {

@@ -51,6 +51,8 @@ seconds: 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5
 | `quorum_wal_syncs_total` | counter | Times the log was forced to disk (group commit makes this grow slower than writes). |
 | `quorum_peer_messages_dropped_total` | counter | Outbound peer messages dropped because that peer's queue was full. |
 | `quorum_snapshots_taken_total`, `quorum_snapshots_installed_total` | counter | Snapshots written here / received from a leader. |
+| `quorum_client_sessions` | gauge | Client sessions open in this node's state machine. |
+| `quorum_client_sessions_expired_total` | counter | Client sessions this process closed for being idle (`QUORUM_SESSION_TIMEOUT_SECS`). |
 | `quorum_elections_started_total` | counter | Real elections this node started (after a won pre-vote). |
 | `quorum_leader_elections_won_total` | counter | Times this node became leader. |
 | `quorum_leadership_lost_total` | counter | Times this node stopped being leader. |

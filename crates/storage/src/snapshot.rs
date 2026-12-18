@@ -1,12 +1,13 @@
 use crate::checksum::{crc32, Crc32};
-use crate::kv_store::{FrozenState, KvStore};
+use crate::kv_store::{ClientSession, FrozenState, KvStore};
 use raft_core::Membership;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Name of the snapshot file inside a node's storage directory.
 pub const SNAPSHOT_FILE: &str = "snapshot.snap";
@@ -21,7 +22,11 @@ const MAGIC: [u8; 4] = *b"QSNP";
 ///
 /// Version 2 added the client sessions to the state. Version 1 files (key-value data only)
 /// are still read, as a state with no sessions.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+///
+/// Version 3 added the state machine's clock and each session's time of last use. Version 2
+/// files are read as a state with no clock, whose sessions start counting their idle time at
+/// the first sweep.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 
 /// The oldest snapshot format this build still reads.
 const OLDEST_READABLE_VERSION: u32 = 1;
@@ -68,6 +73,26 @@ struct SnapshotPayloadV1 {
 #[derive(Deserialize)]
 struct KvStoreV1 {
     data: HashMap<String, Vec<u8>>,
+}
+
+/// A version 2 payload: sessions without times, no clock.
+#[derive(Deserialize)]
+struct SnapshotPayloadV2 {
+    metadata: SnapshotMetadata,
+    state: KvStoreV2,
+}
+
+#[derive(Deserialize)]
+struct KvStoreV2 {
+    data: HashMap<String, Vec<u8>>,
+    sessions: BTreeMap<u64, ClientSessionV2>,
+}
+
+#[derive(Deserialize)]
+struct ClientSessionV2 {
+    floor: u64,
+    applied: BTreeSet<u64>,
+    last_used: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -321,6 +346,27 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(SnapshotMetadata, KvStore), Snap
         (1, payload) => {
             let decoded: SnapshotPayloadV1 = bincode::deserialize(payload)?;
             Ok((decoded.metadata, KvStore::from_data(decoded.state.data)))
+        }
+        (2, payload) => {
+            let decoded: SnapshotPayloadV2 = bincode::deserialize(payload)?;
+            let sessions = decoded
+                .state
+                .sessions
+                .into_iter()
+                .map(|(id, s)| {
+                    let session = ClientSession {
+                        floor: s.floor,
+                        applied: s.applied,
+                        last_used: s.last_used,
+                        last_active_ms: None,
+                    };
+                    (id, Arc::new(session))
+                })
+                .collect();
+            Ok((
+                decoded.metadata,
+                KvStore::from_untimed(decoded.state.data, sessions),
+            ))
         }
         (_, payload) => {
             let decoded: SnapshotPayload = bincode::deserialize(payload)?;
@@ -597,6 +643,55 @@ mod tests {
         assert_eq!(loaded, metadata(5, 2));
         assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
         assert_eq!(store.session_count(), 0);
+    }
+
+    /// A snapshot written before sessions had times: the version 2 layout, built by hand.
+    #[test]
+    fn a_version_2_snapshot_loads_with_sessions_that_have_no_time_yet() {
+        #[derive(Serialize)]
+        struct V2<'a> {
+            metadata: &'a SnapshotMetadata,
+            data: HashMap<String, Vec<u8>>,
+            sessions: BTreeMap<u64, (u64, BTreeSet<u64>, u64)>,
+        }
+        let payload = bincode::serialize(&V2 {
+            metadata: &metadata(9, 3),
+            data: HashMap::from([("alpha".to_string(), b"1".to_vec())]),
+            sessions: BTreeMap::from([(4, (2, BTreeSet::from([2, 3]), 8))]),
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&crc32(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+
+        let (loaded, mut store) = decode_snapshot(&bytes).unwrap();
+        assert_eq!(loaded, metadata(9, 3));
+        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.clock_ms(), 0);
+        let session = store.session(4).unwrap();
+        assert_eq!((session.floor, session.last_used), (2, 8));
+        assert_eq!(session.applied, BTreeSet::from([2, 3]));
+        assert_eq!(session.last_active_ms, None);
+        // The first timed entry starts its idle count instead of closing it at once.
+        store.apply_entry(
+            10,
+            &Command::Timed {
+                now_ms: 1_700_000_000_000,
+                idle_timeout_ms: 60_000,
+                command: Box::new(Command::NoOp),
+            },
+        );
+        assert_eq!(
+            store.session(4).unwrap().last_active_ms,
+            Some(1_700_000_000_000)
+        );
+        // And a store written now reads back the same, clock and times included.
+        let (_, again) = decode_snapshot(&encode_snapshot(&loaded, &store).unwrap()).unwrap();
+        assert_eq!(again.clock_ms(), store.clock_ms());
+        assert_eq!(again.session(4), store.session(4));
     }
 
     #[test]

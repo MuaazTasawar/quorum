@@ -41,6 +41,9 @@ pub struct AppState {
     pub http_metrics: Arc<HttpMetrics>,
     /// Who may call what. Off by default (see `crate::auth`).
     pub auth: Arc<Auth>,
+    /// How long a client session may stay unused before the cluster closes it; `None` keeps
+    /// sessions until they are evicted for room (`QUORUM_SESSION_TIMEOUT_SECS`).
+    pub session_timeout: Option<Duration>,
 }
 
 impl AppState {
@@ -55,7 +58,14 @@ impl AppState {
             max_value_bytes: crate::config::DEFAULT_MAX_VALUE_BYTES,
             http_metrics: Arc::new(HttpMetrics::default()),
             auth: Arc::new(Auth::disabled()),
+            session_timeout: None,
         }
+    }
+
+    /// Sets how long a client session may stay unused (`None`: no limit).
+    pub fn with_session_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.session_timeout = timeout;
+        self
     }
 
     /// Sets who may call what.
@@ -336,7 +346,7 @@ pub const SEQ_HEADER: &str = "quorum-seq";
 pub const FIRST_UNANSWERED_HEADER: &str = "quorum-first-unanswered";
 
 /// A write's session, from its headers: `None` for a write outside any session.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionTag {
     client_id: u64,
     seq: u64,
@@ -380,7 +390,25 @@ fn session_tag(headers: &HeaderMap) -> Result<Option<SessionTag>, AppError> {
     }
 }
 
-/// Wraps a key-value write in its session, if it has one.
+/// Stamps a session command with this node's clock and the idle limit, when a limit is set, so
+/// the cluster can close idle sessions. Only the leader's stamp ever reaches the log: a node
+/// that is not the leader refuses the write.
+fn timed(command: Command, session_timeout: Option<Duration>) -> Command {
+    let Some(timeout) = session_timeout else {
+        return command;
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Command::Timed {
+        now_ms,
+        idle_timeout_ms: timeout.as_millis() as u64,
+        command: Box::new(command),
+    }
+}
+
+/// Wraps a key-value write in its session, if it has one, stamped as [`timed`] says.
 fn in_session(command: Command, tag: Option<SessionTag>) -> Command {
     match tag {
         None => command,
@@ -390,6 +418,14 @@ fn in_session(command: Command, tag: Option<SessionTag>) -> Command {
             first_unanswered: tag.first_unanswered,
             command: Box::new(command),
         },
+    }
+}
+
+/// A write in a session is stamped; one outside any session is left as it is.
+fn stamped(command: Command, tag: Option<SessionTag>, timeout: Option<Duration>) -> Command {
+    match tag {
+        Some(_) => timed(command, timeout),
+        None => command,
     }
 }
 
@@ -466,7 +502,12 @@ async fn submit_write(state: &AppState, command: Command) -> Result<Json<WriteRe
 /// Opens a client session. Writes sent with its id and a number per write are applied at
 /// most once, however often they are retried.
 async fn open_session(State(state): State<AppState>) -> Result<Json<WriteResponse>, AppError> {
-    submit_write(&state, Command::RegisterSession).await
+    submit_write(&state, session_registration(state.session_timeout)).await
+}
+
+/// What `POST /sessions` puts in the log: stamped when sessions have an idle limit.
+fn session_registration(session_timeout: Option<Duration>) -> Command {
+    timed(Command::RegisterSession, session_timeout)
 }
 
 async fn put_key(
@@ -499,7 +540,8 @@ async fn put_key(
             ),
         });
     }
-    submit_write(&state, in_session(Command::Put { key, value }, tag)).await
+    let command = in_session(Command::Put { key, value }, tag);
+    submit_write(&state, stamped(command, tag, state.session_timeout)).await
 }
 
 async fn delete_key(
@@ -509,7 +551,8 @@ async fn delete_key(
 ) -> Result<Json<WriteResponse>, AppError> {
     let key = checked_key(path)?;
     let tag = session_tag(&headers)?;
-    submit_write(&state, in_session(Command::Delete { key }, tag)).await
+    let command = in_session(Command::Delete { key }, tag);
+    submit_write(&state, stamped(command, tag, state.session_timeout)).await
 }
 
 #[derive(Deserialize)]
@@ -675,6 +718,32 @@ mod tests {
             value: b"v".to_vec(),
         };
         assert_eq!(in_session(put.clone(), None), put);
+        let tag = Some(SessionTag {
+            client_id: 4,
+            seq: 9,
+            first_unanswered: 8,
+        });
+        // Without a limit nothing is stamped; a write outside a session never is.
+        assert_eq!(stamped(put.clone(), tag, None), put);
+        let minute = Some(Duration::from_secs(60));
+        assert_eq!(stamped(put.clone(), None, minute), put);
+        match stamped(put.clone(), tag, minute) {
+            Command::Timed {
+                now_ms,
+                idle_timeout_ms,
+                command,
+            } => {
+                assert_eq!(idle_timeout_ms, 60_000);
+                assert!(now_ms > 1_700_000_000_000, "{now_ms}");
+                assert_eq!(*command, put);
+            }
+            other => panic!("not stamped: {other:?}"),
+        }
+        assert_eq!(session_registration(None), Command::RegisterSession);
+        assert!(matches!(
+            session_registration(minute),
+            Command::Timed { command, .. } if *command == Command::RegisterSession
+        ));
         assert_eq!(
             in_session(
                 put.clone(),

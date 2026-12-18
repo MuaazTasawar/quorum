@@ -185,6 +185,10 @@ pub struct ClusterSnapshot {
     pub snapshot_write: Histogram,
     /// Replication progress of every other node, as seen by a leader (empty otherwise).
     pub peers: Vec<PeerSnapshot>,
+    /// Client sessions open in this node's state machine.
+    pub client_sessions: u64,
+    /// Client sessions this node's state machine closed for being idle since it started.
+    pub client_sessions_expired: u64,
 }
 
 /// How far one other node has got, from the leader's point of view.

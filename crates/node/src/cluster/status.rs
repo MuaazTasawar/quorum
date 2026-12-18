@@ -26,6 +26,8 @@ impl Cluster {
             wal_append: self.wal_append.clone(),
             snapshot_write: self.snapshot_write.clone(),
             peers: self.peer_snapshots(),
+            client_sessions: self.kv_store.session_count() as u64,
+            client_sessions_expired: self.kv_store.sessions_expired(),
         });
     }
 

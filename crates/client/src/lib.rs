@@ -110,7 +110,7 @@ pub enum ClientError {
     #[error("the CA certificate is not a valid PEM certificate")]
     InvalidCertificate,
     /// The cluster no longer knows this client's session (it was evicted to make room for
-    /// newer ones). Nothing was applied by this request. Open a new session with
+    /// newer ones, or closed after going unused for the cluster's idle limit). Nothing was applied by this request. Open a new session with
     /// [`QuorumClient::open_session`].
     #[error("the cluster no longer knows this client session; open a new one")]
     SessionExpired,
@@ -540,7 +540,8 @@ impl QuorumClient {
     ///
     /// One session is enough for a client, however many writes it has in flight. Calling
     /// this again replaces the session. The cluster keeps a bounded number of sessions and
-    /// evicts the one used least recently; a write in an evicted session fails with
+    /// evicts the one used least recently, and closes sessions left unused for longer than its
+    /// idle limit, if it has one; a write in an evicted or closed session fails with
     /// [`ClientError::SessionExpired`], after which open a new one.
     pub async fn open_session(&self) -> Result<u64, ClientError> {
         match self.execute(Op::OpenSession, None).await? {

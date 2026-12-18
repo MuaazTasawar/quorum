@@ -287,6 +287,16 @@ pub fn render(snapshot: &ClusterSnapshot, http: &HttpSnapshot) -> String {
         "Outbound peer messages discarded because that peer's queue was full.",
         snapshot.dropped_messages,
     );
+    e.gauge(
+        "quorum_client_sessions",
+        "Client sessions open in this node's state machine.",
+        snapshot.client_sessions,
+    );
+    e.counter(
+        "quorum_client_sessions_expired_total",
+        "Client sessions closed for being idle (QUORUM_SESSION_TIMEOUT_SECS) since this process started.",
+        snapshot.client_sessions_expired,
+    );
     e.counter(
         "quorum_snapshots_taken_total",
         "Snapshots this process has taken.",

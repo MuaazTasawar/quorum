@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-756_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-761_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **756 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **761 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -102,7 +102,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Certificate generator (`certgen`) | ✅ | Cluster CA + node certificates for HTTPS and peer mTLS in one command |
 | Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA, each certificate tied to one node id; off unless configured |
 | Certificate reload | ✅ | Changed certificate, key and CA files used without a restart; unusable ones refused, the old ones stay |
-| Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely |
+| Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely; idle sessions closed by log time (opt-in) |
 | Seeded simulation + linearizability checker | ✅ | 5 nodes on virtual time, random partitions / crashes / restarts; every client history checked |
 | Cross-platform chaos CLI | ✅ | Linux / macOS / Windows, local or Docker, any size; kill, pause, restart, partition; HTTPS `status` |
 | Benchmarks (`bench`) | ✅ | Load generator: throughput, p50-p99.9, failover time; [results](docs/benchmarks.md) |
@@ -596,7 +596,8 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
                                                                          last_included_term, membership }, state }
 ```
 
-`state` is the key-value data and, since version 2, the client session table. Version 1 files still load (as no sessions).
+`state` is the key-value data, since version 2 the client session table, and since version 3 the state machine's clock and
+each session's time of last use. Version 1 files still load (as no sessions), and version 2 files as sessions with no time yet.
 An unknown version, bad magic, truncation or a checksum mismatch is an error, never "no snapshot". The snapshot is saved durably **first**, and only then is the WAL trimmed; an interrupted compaction is finished on the next start.
 
 ---
@@ -659,9 +660,23 @@ blindly can put an old value back on top of a newer one. Client sessions (Raft d
 3. A copy of a write that was already applied answers `200` with `"applied": true, "duplicate": true` and changes nothing.
 
 The session table is part of the replicated state machine: it is decided identically on every node, survives a change of
-leader, and travels in snapshots (snapshot format version 2; version 1 files still load). Writes from one session may be
+leader, and travels in snapshots (snapshot format version 3; older files still load). Writes from one session may be
 in flight together and commit in any order. The cluster keeps at most 50,000 sessions (the least recently used is
 evicted; a write in an evicted session is `410`) and at most 4,096 unacknowledged writes per session (`429`).
+
+**Idle sessions** are closed after `QUORUM_SESSION_TIMEOUT_SECS` without a write (off by default; 60 s to 30 days). The
+node that accepts a session request stamps it with its clock and that limit before it goes into the log (a `Timed`
+entry), and the state machine keeps a clock that is the latest stamp it has applied. A session is closed when that clock
+is more than the limit past the session's last use; the check runs at most once per second of log time. So time comes
+from the log, never from the applying node's clock: every node closes the same sessions at the same entry, a restart or a
+snapshot changes nothing, and a new leader whose clock is behind cannot move the clock back. A write in a closed session
+is `410`, like one in an evicted session, and the SDK reports `ClientError::SessionExpired`. Sessions from before this
+existed start counting their idle time at the first stamped entry. `quorum_client_sessions` and
+`quorum_client_sessions_expired_total` are in `/metrics`.
+
+**Turn it on only once every node runs a version that knows `Timed` entries.** An older node cannot read one and would
+skip it, so its data would no longer match the others'. A leader's clock that jumps far ahead closes every session idle
+for longer than the limit from that jumped time; the limit is the margin.
 
 ### Response shapes
 
@@ -769,6 +784,7 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_SNAPSHOT_THRESHOLD` | `10000` | Snapshot after this many applied entries (`0` disables) |
 | `QUORUM_SNAPSHOT_RETAIN` | `1000` | Log entries kept behind a snapshot |
 | `QUORUM_SNAPSHOT_CHUNK_BYTES` | `65536` | Size of each InstallSnapshot chunk |
+| `QUORUM_SESSION_TIMEOUT_SECS` | `0` (off) | Close client sessions unused for this long (60 s to 30 days); every node must run this version first |
 | `QUORUM_TOKENS_FILE` | *(off)* | API token file; see [Security](#security) |
 | `QUORUM_AUTH_PROTECT_OBSERVABILITY` | `false` | Require a `read` token for `/health`, `/metrics`, `/ws` |
 | `QUORUM_TLS_CERT_FILE` / `QUORUM_TLS_KEY_FILE` | *(off)* | PEM certificate chain and key; both or neither |
@@ -800,7 +816,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **756 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **761 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1081,7 +1097,7 @@ Beyond the tests themselves, every phase was checked with:
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
 | `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes |
 | `api_test` / `sdk_test` | Status codes, binary values, key rules, SDK retries and leader tracking against a real cluster |
-| `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK |
+| `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; idle sessions close alike on every node through snapshots and restarts |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
 | `observability_test` | Strict Prometheus parser, metrics agree with `/health`, keys never create series |
 | `startup_config_test` | The real binary: bad settings refuse to start, secrets never logged |
@@ -1179,7 +1195,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 ## Known Limitations
 
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, a certificate from the cluster CA is accepted as the node it names; whoever holds the CA key can make one for any node.
-- **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Sessions are not refreshed by time: an idle session stays until 50,000 newer ones push it out.
+- **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Without `QUORUM_SESSION_TIMEOUT_SECS` an idle session stays until 50,000 newer ones push it out; with it, a client idle for longer than the limit finds its session closed and must open a new one.
 - **Snapshot format 2 is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **A snapshot is held fully in memory while it is transferred** (1 GiB cap), on both sides, and a transfer interrupted by a restart starts over. A node installing one holds the old and the new state for a moment.
 - **A dead member pins the leader's log** (it will not compact past it) until the member is removed.
@@ -1218,7 +1234,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Snapshots built and sent off the event loop, as a stream
 - [x] `AppendEntries` messages limited in size
 - [x] Certificate reload without a restart
-- [ ] Time-based expiry of client sessions
+- [x] Time-based expiry of client sessions
 
 ---
 
@@ -1245,7 +1261,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **756** |
+| Tests | **761** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

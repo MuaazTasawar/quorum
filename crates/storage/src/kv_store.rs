@@ -12,6 +12,10 @@ pub const MAX_SESSIONS: usize = 50_000;
 /// `first_unanswered`). Bounds the memory one client can make every node hold.
 pub const MAX_UNACKNOWLEDGED_PER_SESSION: usize = 4096;
 
+/// Idle sessions are looked for at most once per this much log time, so that 50,000 sessions
+/// are not walked through for every write.
+pub const SESSION_SWEEP_EVERY_MS: u64 = 1000;
+
 /// The actual command a client issues, encoded into `LogEntry.command` bytes
 /// at the raft-core layer. raft-core never inspects these - it only ever sees
 /// opaque `Vec<u8>`. This is the bridge between "generic replicated log" and
@@ -57,6 +61,18 @@ pub enum Command {
         first_unanswered: u64,
         command: Box<Command>,
     },
+    /// `command` (a `RegisterSession` or a `Session` write), stamped with the wall-clock time
+    /// of the node that accepted it (`now_ms`, milliseconds since the Unix epoch) and how long
+    /// a session may stay unused before it is closed (`idle_timeout_ms`).
+    ///
+    /// Time comes from the log, never from the applying node's clock, so every node closes
+    /// the same sessions at the same entry. The state machine's clock only moves forward: a
+    /// leader whose clock is behind its predecessor's does not move it back.
+    Timed {
+        now_ms: u64,
+        idle_timeout_ms: u64,
+        command: Box<Command>,
+    },
 }
 
 /// What applying one log entry did.
@@ -85,6 +101,10 @@ pub struct ClientSession {
     pub applied: BTreeSet<u64>,
     /// The log index that last used this session; the least recently used is evicted.
     pub last_used: u64,
+    /// The state machine's clock when this session was last used, or `None` if no time was
+    /// known then (an entry from before `Timed`, or from a snapshot written before it). Such a
+    /// session starts its idle count at the first sweep that sees it.
+    pub last_active_ms: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,7 +128,8 @@ impl Command {
             | Command::Delete { .. }
             | Command::NoOp
             | Command::RegisterSession
-            | Command::Session { .. } => None,
+            | Command::Session { .. }
+            | Command::Timed { .. } => None,
         }
     }
 
@@ -143,6 +164,11 @@ pub struct KvStore {
     changes: Option<HashMap<String, Option<Vec<u8>>>>,
     /// Each behind its own `Arc`, so freezing copies pointers; at most `MAX_SESSIONS` of them.
     sessions: BTreeMap<u64, Arc<ClientSession>>,
+    /// The latest time any `Timed` entry carried (milliseconds since the Unix epoch), 0 before
+    /// the first. Part of the state: it decides which sessions are idle.
+    clock_ms: u64,
+    /// Sessions closed for being idle since this process started. Not part of the state.
+    sessions_expired: u64,
 }
 
 /// The state machine as it was when [`KvStore::freeze`] was called. Does not change, and can be
@@ -151,13 +177,15 @@ pub struct KvStore {
 pub struct FrozenState {
     data: Arc<HashMap<String, Vec<u8>>>,
     sessions: BTreeMap<u64, Arc<ClientSession>>,
+    clock_ms: u64,
 }
 
-/// What a store is decoded from: the same two fields, in the same order, as `FrozenState`.
+/// What a store is decoded from: the same fields, in the same order, as `FrozenState`.
 #[derive(Deserialize)]
 struct StateOwned {
     data: HashMap<String, Vec<u8>>,
     sessions: BTreeMap<u64, Arc<ClientSession>>,
+    clock_ms: u64,
 }
 
 impl From<StateOwned> for KvStore {
@@ -166,6 +194,8 @@ impl From<StateOwned> for KvStore {
             data: Arc::new(state.data),
             changes: None,
             sessions: state.sessions,
+            clock_ms: state.clock_ms,
+            sessions_expired: 0,
         }
     }
 }
@@ -177,6 +207,7 @@ impl Serialize for KvStore {
         FrozenState {
             data: whole.data,
             sessions: whole.sessions,
+            clock_ms: whole.clock_ms,
         }
         .serialize(serializer)
     }
@@ -196,6 +227,19 @@ impl KvStore {
         }
     }
 
+    /// A store from a snapshot written before `Timed` existed: no clock, and sessions whose
+    /// last use has no time.
+    pub(crate) fn from_untimed(
+        data: HashMap<String, Vec<u8>>,
+        sessions: BTreeMap<u64, Arc<ClientSession>>,
+    ) -> Self {
+        Self {
+            data: Arc::new(data),
+            sessions,
+            ..Self::default()
+        }
+    }
+
     /// Hands out the state as it is now, for another thread to write to disk, and keeps later
     /// changes aside until [`thaw`](Self::thaw). Freezing again starts a new frozen state.
     pub fn freeze(&mut self) -> FrozenState {
@@ -204,6 +248,7 @@ impl KvStore {
         FrozenState {
             data: self.data.clone(),
             sessions: self.sessions.clone(),
+            clock_ms: self.clock_ms,
         }
     }
 
@@ -279,6 +324,43 @@ impl KvStore {
                 first_unanswered,
                 command,
             } => self.apply_in_session(index, *client_id, *seq, *first_unanswered, command),
+            Command::Timed {
+                now_ms,
+                idle_timeout_ms,
+                command,
+            } => {
+                let before = self.clock_ms;
+                self.clock_ms = self.clock_ms.max(*now_ms);
+                if self.clock_ms / SESSION_SWEEP_EVERY_MS != before / SESSION_SWEEP_EVERY_MS {
+                    self.expire_idle_sessions(*idle_timeout_ms);
+                }
+                self.apply_entry(index, command)
+            }
+        }
+    }
+
+    /// The time to record as a session's last use: the clock, once any time is known.
+    fn now(&self) -> Option<u64> {
+        (self.clock_ms > 0).then_some(self.clock_ms)
+    }
+
+    /// Closes every session unused for longer than `idle_timeout_ms` of log time (0 closes
+    /// none). A session with no recorded time starts its count now.
+    fn expire_idle_sessions(&mut self, idle_timeout_ms: u64) {
+        let now = self.clock_ms;
+        let before = self.sessions.len();
+        if idle_timeout_ms > 0 {
+            self.sessions.retain(|_, session| {
+                session
+                    .last_active_ms
+                    .is_none_or(|at| now.saturating_sub(at) <= idle_timeout_ms)
+            });
+        }
+        self.sessions_expired += (before - self.sessions.len()) as u64;
+        for session in self.sessions.values_mut() {
+            if session.last_active_ms.is_none() {
+                Arc::make_mut(session).last_active_ms = Some(now);
+            }
         }
     }
 
@@ -301,6 +383,7 @@ impl KvStore {
                 floor: 1,
                 applied: BTreeSet::new(),
                 last_used: index,
+                last_active_ms: self.now(),
             }),
         );
         ApplyOutcome::SessionRegistered(index)
@@ -320,6 +403,7 @@ impl KvStore {
         // Copied first if a frozen state still shares it: one session, never all of them.
         let session = Arc::make_mut(session);
         session.last_used = index;
+        session.last_active_ms = (self.clock_ms > 0).then_some(self.clock_ms);
         // Everything below `first_unanswered` is settled for good: forget it.
         if first_unanswered > session.floor {
             session.floor = first_unanswered;
@@ -348,6 +432,16 @@ impl KvStore {
     /// How many client sessions are open.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Sessions closed for being idle since this process started.
+    pub fn sessions_expired(&self) -> u64 {
+        self.sessions_expired
+    }
+
+    /// The latest time a `Timed` entry carried, in milliseconds since the Unix epoch (0 if none).
+    pub fn clock_ms(&self) -> u64 {
+        self.clock_ms
     }
 
     /// The session with this id, if it is open.
@@ -472,6 +566,47 @@ mod tests {
             first_unanswered,
             command: Box::new(command),
         }
+    }
+
+    fn timed(now_ms: u64, command: Command) -> Command {
+        Command::Timed {
+            now_ms,
+            idle_timeout_ms: 60_000,
+            command: Box::new(command),
+        }
+    }
+
+    #[test]
+    fn an_idle_session_is_closed_by_log_time_and_a_used_one_is_kept() {
+        let mut store = KvStore::new();
+        let t0 = 1_700_000_000_000;
+        store.apply_entry(1, &timed(t0, Command::RegisterSession));
+        store.apply_entry(2, &timed(t0, Command::RegisterSession));
+        // Session 2 is used 50 s later; session 1 is not.
+        store.apply_entry(3, &timed(t0 + 50_000, in_session(2, 1, 1, put("k", "v"))));
+        store.apply_entry(4, &timed(t0 + 61_000, Command::RegisterSession));
+        assert!(store.session(1).is_none(), "idle for 61 s");
+        assert!(store.session(2).is_some() && store.session(4).is_some());
+        assert_eq!(store.sessions_expired(), 1);
+        assert_eq!(
+            store.apply_entry(5, &timed(t0 + 62_000, in_session(1, 1, 1, put("k", "x")))),
+            ApplyOutcome::SessionUnknown
+        );
+        // A leader whose clock is behind does not move the clock back.
+        store.apply_entry(6, &timed(t0, Command::RegisterSession));
+        assert_eq!(store.clock_ms(), t0 + 62_000);
+    }
+
+    #[test]
+    fn a_session_with_no_known_time_starts_counting_at_the_first_sweep() {
+        let mut store = KvStore::new();
+        let t0 = 1_700_000_000_000;
+        store.apply_entry(1, &Command::RegisterSession);
+        assert_eq!(store.session(1).unwrap().last_active_ms, None);
+        store.apply_entry(2, &timed(t0, Command::RegisterSession));
+        assert_eq!(store.session(1).unwrap().last_active_ms, Some(t0));
+        store.apply_entry(3, &timed(t0 + 61_000, Command::RegisterSession));
+        assert!(store.session(1).is_none());
     }
 
     #[test]

@@ -474,6 +474,21 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   certificate refused, an old-CA connection closed. Live check with certgen: renewal picked up in one interval.
 - Compose single-file bind mounts: overwrite in place (certgen does), a host rename is not seen in the container.
 
+## Phase 43 (done): time-based client-session expiry (761 tests)
+- storage Command::Timed { now_ms, idle_timeout_ms, command } (appended variant; older encodings unchanged) wraps
+  RegisterSession / Session. KvStore.clock_ms = max of stamps (never back); sweep when clock_ms / 1000 changes
+  (SESSION_SWEEP_EVERY_MS), closing sessions with clock - last_active_ms > idle_timeout_ms (0 = none). ClientSession
+  .last_active_ms: Option; None (pre-Timed or v2 snapshot) is set to the clock at the first sweep instead of expiring.
+  Untimed use after a clock exists records the clock. sessions_expired: process counter, not state.
+- Snapshot format 3 (clock + last_active_ms); v2 read through KvStoreV2/ClientSessionV2 (no times), v1 as before.
+- node: QUORUM_SESSION_TIMEOUT_SECS (0/unset off, 60..=2592000) -> AppState.session_timeout; metrics_api stamps
+  POST /sessions and session writes (timed / stamped / session_registration) with SystemTime. Only the leader's stamp
+  reaches the log. ClusterSnapshot.client_sessions(_expired) -> quorum_client_sessions, ..._expired_total.
+- Off by default ON PURPOSE: an older node fails to decode Timed, logs and skips it (Applied(None)) -> its KV state would
+  diverge. Turn on only after every node is upgraded (README says so; startup log line too).
+- Tests: storage (idle vs used, clock not back, unknown time starts counting, v2 snapshot), config parse, HTTP stamping,
+  session_test cluster test through snapshots + full restart with a lagging-clock stamp. Mutation: 15/15 caught.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -484,7 +499,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 36 peer mutual TLS on Docker end to end, readable certificate errors, status catches a shut-out node (done)
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
 38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
-41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (leader-assigned time in log entries)
+41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

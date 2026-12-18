@@ -589,6 +589,7 @@ impl TestCluster {
             max_value_bytes,
             http_metrics: Default::default(),
             auth: std::sync::Arc::new(auth),
+            session_timeout: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
