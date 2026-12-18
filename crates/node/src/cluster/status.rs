@@ -56,6 +56,7 @@ impl Cluster {
                     .get(&id)
                     .map(|at| now.saturating_duration_since(*at).as_millis() as u64),
                 snapshot_transfer: self.snapshot_sends.contains_key(&id),
+                log_given_up: self.has_given_up_on(id),
                 learner: self.learners.contains_key(&id),
             })
             .collect()

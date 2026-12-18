@@ -176,6 +176,23 @@ impl TestCluster {
         )
     }
 
+    /// Like `start_with_snapshots`, with explicit limits.
+    pub fn start_with_snapshots_and_limits(
+        ids: &[NodeId],
+        threshold: u64,
+        retain: u64,
+        limits: Limits,
+    ) -> Self {
+        Self::start_full_with(
+            ids,
+            ReadMode::Linearizable,
+            limits,
+            threshold,
+            retain,
+            DEFAULT_SNAPSHOT_CHUNK_BYTES as usize,
+        )
+    }
+
     /// Like `start_with_snapshots`, and snapshots sent between nodes travel in pieces of
     /// `chunk_bytes` (small, to force many pieces).
     pub fn start_with_snapshot_chunks(

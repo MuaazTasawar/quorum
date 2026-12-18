@@ -459,6 +459,141 @@ fn a_leader_keeps_the_log_its_slowest_peer_still_needs() {
     assert_eq!(cluster.log.base_index(), 3);
 }
 
+/// Makes it long ago that `peer` last answered this leader.
+fn silence(cluster: &mut Cluster, peer: NodeId) {
+    let long_ago = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("the machine has been up for a minute");
+    cluster.leader_state.last_ack.insert(peer, long_ago);
+}
+
+/// Node 1 leads 2 and 3 with snapshots at every second entry. Entries 1 to 3 are committed
+/// with node 2; node 3 has confirmed nothing, so it holds back all three.
+fn leader_with_a_lagging_peer(dir: &TestDir, max_lag_bytes: u64) -> (Cluster, Outputs) {
+    let (mut cluster, outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 2;
+    cluster.config.limits.max_lag_bytes = max_lag_bytes;
+    cluster.persistent.current_term = 1;
+    cluster.become_leader();
+    ack(&mut cluster, 2, 1);
+    for _ in 0..2 {
+        let (put, _rx) = put_command_with_receiver("k", "v");
+        cluster.handle_client_command(put);
+    }
+    ack(&mut cluster, 2, 3);
+    assert_eq!(
+        (
+            cluster.persistence.snapshot_base(),
+            cluster.log.base_index()
+        ),
+        (3, 0)
+    );
+    (cluster, outputs)
+}
+
+/// One heartbeat interval, and the trimming that follows every event.
+fn tick(cluster: &mut Cluster) {
+    cluster.heartbeat_tick();
+    cluster.maybe_snapshot();
+}
+
+#[test]
+fn a_silent_peer_that_holds_back_too_much_log_no_longer_holds_it_back() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = leader_with_a_lagging_peer(&dir, 50);
+
+    // It still answers: however much it holds back, the log is kept for it.
+    tick(&mut cluster);
+    assert_eq!(cluster.log.base_index(), 0);
+    assert!(!cluster.has_given_up_on(3));
+
+    silence(&mut cluster, 3);
+    drain(&mut outputs, 3);
+    tick(&mut cluster);
+    assert_eq!(cluster.log.base_index(), 3, "trimmed up to the snapshot");
+    assert_eq!(wal_indices(dir.path()), Vec::<u64>::new());
+    let shown = cluster.peer_snapshots();
+    assert_eq!(
+        shown.iter().map(|p| p.log_given_up).collect::<Vec<_>>(),
+        vec![false, true]
+    );
+
+    // It answers again: it is sent the snapshot, and the log waits for it from here on.
+    cluster.leader_state.next_index.insert(3, 1);
+    ack(&mut cluster, 3, 0);
+    assert!(!cluster.has_given_up_on(3));
+    drain(&mut outputs, 3);
+    cluster.heartbeat_tick();
+    run_jobs(&mut cluster);
+    assert!(cluster.snapshot_sends.contains_key(&3));
+    for _ in 0..4 {
+        let (put, _rx) = put_command_with_receiver("k", "v");
+        cluster.handle_client_command(put);
+    }
+    ack(&mut cluster, 2, 7);
+    tick(&mut cluster);
+    assert!(cluster.persistence.snapshot_base() > 3);
+    assert_eq!(cluster.log.base_index(), 3, "not trimmed past its transfer");
+}
+
+#[test]
+fn a_silent_peer_within_the_limit_or_without_one_keeps_its_log() {
+    for limit in [1_000_000, 0] {
+        let dir = TestDir::new();
+        let (mut cluster, _outputs) = leader_with_a_lagging_peer(&dir, limit);
+        silence(&mut cluster, 3);
+        tick(&mut cluster);
+        assert_eq!(cluster.log.base_index(), 0, "limit {limit}");
+        assert!(!cluster.peer_snapshots()[1].log_given_up);
+    }
+}
+
+#[test]
+fn the_log_is_kept_for_a_silent_peer_if_the_snapshot_is_too_large_to_send() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = leader_with_a_lagging_peer(&dir, 50);
+    silence(&mut cluster, 3);
+    // Sparse: the length is set, nothing that large is written.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(storage::SNAPSHOT_FILE))
+        .unwrap()
+        .set_len(raft_core::MAX_SNAPSHOT_BYTES + 1)
+        .unwrap();
+    tick(&mut cluster);
+    assert_eq!(cluster.log.base_index(), 0);
+}
+
+#[test]
+fn no_snapshot_is_read_or_kept_in_memory_for_a_silent_peer() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = leader_with_a_lagging_peer(&dir, 50);
+    silence(&mut cluster, 3);
+    cluster.leader_state.next_index.insert(3, 1);
+    tick(&mut cluster);
+    assert_eq!(cluster.log.base_index(), 3);
+    drain(&mut outputs, 3);
+
+    // It is still knocked on every heartbeat, with nothing in hand.
+    cluster.heartbeat_tick();
+    let sent = drain(&mut outputs, 3);
+    assert!(
+        matches!(&sent[..], [RpcMessage::InstallSnapshot(r)] if r.data.is_empty() && !r.done),
+        "{sent:?}"
+    );
+    assert!(!run_job(&mut cluster), "the snapshot was not read");
+
+    // It answers, a transfer starts, and it falls silent in the middle.
+    ack(&mut cluster, 3, 0);
+    cluster.heartbeat_tick();
+    run_jobs(&mut cluster);
+    assert!(cluster.snapshot_sends.contains_key(&3) && cluster.snapshot_cache.is_some());
+    silence(&mut cluster, 3);
+    cluster.heartbeat_tick();
+    assert!(cluster.snapshot_sends.is_empty());
+    assert!(cluster.snapshot_cache.is_none(), "its memory is freed");
+}
+
 #[test]
 fn a_learner_that_is_still_catching_up_also_holds_the_log_back() {
     let dir = TestDir::new();

@@ -386,6 +386,18 @@ pub fn render(snapshot: &ClusterSnapshot, http: &HttpSnapshot) -> String {
                 u8::from(p.snapshot_transfer),
             );
         }
+        e.family(
+            "quorum_peer_log_given_up",
+            "gauge",
+            "1 once the leader no longer keeps the log for that silent peer (leader only).",
+        );
+        for p in &snapshot.peers {
+            e.sample(
+                "quorum_peer_log_given_up",
+                &[("peer", &p.id.to_string())],
+                u8::from(p.log_given_up),
+            );
+        }
     }
 
     if !http.requests.is_empty() {
@@ -664,6 +676,7 @@ mod tests {
                     next_index: 53,
                     millis_since_ack: Some(35),
                     snapshot_transfer: false,
+                    log_given_up: true,
                     learner: false,
                 },
                 PeerSnapshot {
@@ -672,6 +685,7 @@ mod tests {
                     next_index: 11,
                     millis_since_ack: None,
                     snapshot_transfer: true,
+                    log_given_up: false,
                     learner: true,
                 },
             ],
@@ -796,6 +810,12 @@ mod tests {
             value_of(&s, "quorum_peer_snapshot_transfer_active", &[("peer", "4")]),
             Some(1.0)
         );
+        for (peer, given_up) in [("2", 1.0), ("4", 0.0)] {
+            assert_eq!(
+                value_of(&s, "quorum_peer_log_given_up", &[("peer", peer)]),
+                Some(given_up)
+            );
+        }
 
         let (f, _) = parse(&render(&follower(), &HttpSnapshot::default())).unwrap();
         let per_peer = [
@@ -803,6 +823,7 @@ mod tests {
             "quorum_peer_replication_lag_entries",
             "quorum_peer_seconds_since_ack",
             "quorum_peer_snapshot_transfer_active",
+            "quorum_peer_log_given_up",
         ];
         assert!(
             f.iter().all(|s| !per_peer.contains(&s.name.as_str())),

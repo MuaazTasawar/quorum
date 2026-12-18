@@ -171,10 +171,6 @@ impl Log {
         self.entries.extend(new_entries);
     }
 
-    /// Entries strictly after `after_index`, used by the leader to figure out
-    /// what to send a follower whose `next_index` is behind. If `after_index` is
-    /// below the snapshot point the entries in between are gone and the result has
-    /// a gap; check `can_send_after` first.
     /// Entries from `first` on, as many as fit in about `max_bytes` (counting each entry's
     /// command and a fixed allowance for the rest), but at least one if there is one, so that an
     /// entry larger than the limit still goes. A `max_bytes` of 0 gives none.
@@ -199,6 +195,26 @@ impl Log {
         rest[..count].to_vec()
     }
 
+    /// Whether the entries after `after` up to and including `through` that are still held
+    /// take more than `max_bytes` (counted as in [`entries_from`](Self::entries_from)). Stops
+    /// counting as soon as they do.
+    pub fn holds_more_than(&self, after: u64, through: u64, max_bytes: u64) -> bool {
+        let skip = after.saturating_sub(self.base_index) as usize;
+        let mut size = 0u64;
+        self.entries
+            .iter()
+            .skip(skip)
+            .take_while(|entry| entry.index <= through)
+            .any(|entry| {
+                size += (entry.command.len() + ENTRY_OVERHEAD_BYTES) as u64;
+                size > max_bytes
+            })
+    }
+
+    /// Entries strictly after `after_index`, used by the leader to figure out
+    /// what to send a follower whose `next_index` is behind. If `after_index` is
+    /// below the snapshot point the entries in between are gone and the result has
+    /// a gap; check `can_send_after` first.
     pub fn entries_after(&self, after_index: u64) -> Vec<LogEntry> {
         self.entries
             .iter()
@@ -269,6 +285,22 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_log_holds_is_counted_from_where_it_starts_to_the_given_end() {
+        let mut log = Log::new();
+        for _ in 0..5 {
+            log.append(1, vec![0; 76]); // 100 bytes each with the overhead
+        }
+        assert!(log.holds_more_than(0, 5, 499));
+        assert!(!log.holds_more_than(0, 5, 500));
+        assert!(log.holds_more_than(2, 4, 199));
+        assert!(!log.holds_more_than(2, 4, 200), "entries 3 and 4 only");
+        assert!(!log.holds_more_than(4, 4, 0));
+        log.compact_through(3).unwrap();
+        assert!(log.holds_more_than(1, 5, 199));
+        assert!(!log.holds_more_than(1, 5, 200), "only 4 and 5 are left");
+    }
 
     fn log_of(n: u64) -> Log {
         let mut log = Log::new();

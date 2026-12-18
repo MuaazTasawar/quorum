@@ -203,6 +203,9 @@ pub struct PeerSnapshot {
     pub millis_since_ack: Option<u64>,
     /// True while the leader is sending it a snapshot.
     pub snapshot_transfer: bool,
+    /// True if it has stopped answering and held back so much log that the leader no longer
+    /// keeps the log for it: it will be sent a snapshot when it comes back.
+    pub log_given_up: bool,
     /// True if it is being brought up to date and is not yet a voting member.
     pub learner: bool,
 }

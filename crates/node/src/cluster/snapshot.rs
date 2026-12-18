@@ -12,6 +12,9 @@ const MAX_WINDOW_CHUNKS: usize = 16;
 /// ... and the most bytes, if the chunks are large (one chunk is always allowed).
 const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
+/// A peer that has not answered for this many (maximum) election timeouts counts as silent.
+const SILENT_AFTER_TIMEOUTS: u32 = 5;
+
 /// A complete snapshot from the leader that is being checked, decoded and written to disk.
 pub(super) struct Installing {
     index: u64,
@@ -121,7 +124,8 @@ impl Cluster {
     ///
     /// A leader additionally keeps everything its slowest peer, learners included,
     /// has not yet confirmed: that peer is caught up by sending it log entries, and
-    /// entries thrown away cannot be sent.
+    /// entries thrown away cannot be sent. Except for peers it has given up on (see
+    /// `give_up_on_silent_peers`): one dead node must not make the log grow for ever.
     pub(super) fn compact_log(&mut self) {
         let snapshot_index = self.persistence.snapshot_base();
         if snapshot_index <= self.log.base_index() {
@@ -149,14 +153,83 @@ impl Cluster {
         }
     }
 
-    /// The lowest index any other node (voter or learner) is known to hold; entries
-    /// at or below it have been replicated everywhere. `u64::MAX` if there are no
-    /// other nodes.
+    /// Whether this peer has not answered this leader for a long time. A peer that still
+    /// answers, however slowly it catches up, is never silent; nor is a learner that has yet
+    /// to answer for the first time (the catch-up timeout is what ends its wait).
+    fn is_silent(&self, peer_id: NodeId) -> bool {
+        let silent_after = self.election_timeout.max * SILENT_AFTER_TIMEOUTS;
+        self.leader_state
+            .last_ack
+            .get(&peer_id)
+            .is_some_and(|&at| raft_core::clock::now().saturating_duration_since(at) > silent_after)
+    }
+
+    /// Whether the log is trimmed without waiting for this peer. Over as soon as it answers.
+    pub(super) fn has_given_up_on(&self, peer_id: NodeId) -> bool {
+        self.log_given_up.contains(&peer_id) && self.is_silent(peer_id)
+    }
+
+    /// Once per heartbeat interval: stops keeping the log for peers that no longer answer AND
+    /// hold back more than `max_lag_bytes` of it. They are sent a snapshot when they return.
+    ///
+    /// Both conditions matter. A short outage costs the peer nothing, it is sent the entries it
+    /// missed. And a peer that answers is never given up on: if it was, one that catches up more
+    /// slowly than the log is trimmed would be sent snapshot after snapshot and never arrive.
+    ///
+    /// Also ends transfers to silent peers, so that the snapshot is not held in memory for a
+    /// node that is not there. The transfer starts again when the peer does.
+    pub(super) fn give_up_on_silent_peers(&mut self) {
+        let silent: Vec<NodeId> = self
+            .membership
+            .ids()
+            .chain(self.learners.keys().copied())
+            .filter(|&id| id != self.config.id && self.is_silent(id))
+            .collect();
+        self.snapshot_sends.retain(|id, _| !silent.contains(id));
+        self.log_given_up.retain(|id| silent.contains(id));
+
+        let limit = self.config.limits.max_lag_bytes;
+        if limit == 0 {
+            return;
+        }
+        let wanted = self
+            .persistence
+            .snapshot_base()
+            .saturating_sub(self.config.snapshot_retain);
+        for id in silent {
+            let confirmed = self.leader_state.match_index.get(&id).copied().unwrap_or(0);
+            if self.log_given_up.contains(&id)
+                || !self.log.holds_more_than(confirmed, wanted, limit)
+                || !self.snapshot_can_be_sent()
+            {
+                continue;
+            }
+            warn!(
+                peer_id = id,
+                confirmed,
+                limit_bytes = limit,
+                "peer has stopped answering and holds back too much of the log - trimming it \
+                 anyway; the peer will be sent a snapshot when it comes back"
+            );
+            self.log_given_up.insert(id);
+        }
+    }
+
+    /// Whether the newest snapshot is small enough to be transferred. If it is not, the log is
+    /// the only way to bring a peer up to date and must be kept for it.
+    fn snapshot_can_be_sent(&self) -> bool {
+        std::fs::metadata(self.persistence.snapshot_path())
+            .is_ok_and(|file| file.len() <= raft_core::MAX_SNAPSHOT_BYTES)
+    }
+
+    /// The lowest index any other node (voter or learner) the log is kept for is known to
+    /// hold; entries at or below it are not needed by any of them. `u64::MAX` if there are no
+    /// such nodes.
     pub(super) fn slowest_peer_match(&self) -> u64 {
         self.membership
             .ids()
             .chain(self.learners.keys().copied())
-            .filter(|&id| id != self.config.id)
+            .filter(|&id| id != self.config.id && !self.has_given_up_on(id))
             .map(|id| self.leader_state.match_index.get(&id).copied().unwrap_or(0))
             .min()
             .unwrap_or(u64::MAX)
@@ -236,10 +309,15 @@ impl Cluster {
     pub(super) fn send_snapshot(&mut self, peer_id: NodeId, seq: u64) {
         let (term, me) = (self.persistent.current_term, self.config.id);
         if !self.snapshot_sends.contains_key(&peer_id) {
-            let Some(sender) = self.start_snapshot_send() else {
-                self.load_snapshot_to_send();
-                // Until it is read, an empty first chunk: it tells the follower that this
-                // leader is alive, and the real transfer begins at offset 0 regardless.
+            let silent = self.is_silent(peer_id);
+            let sender = (!silent).then(|| self.start_snapshot_send()).flatten();
+            let Some(sender) = sender else {
+                if !silent {
+                    self.load_snapshot_to_send();
+                }
+                // Until it is read, or the peer answers at all, an empty first chunk: it tells
+                // the follower that this leader is alive, and the real transfer begins at
+                // offset 0 regardless.
                 let index = self.persistence.snapshot_base();
                 let keepalive = InstallSnapshotRequest {
                     term,

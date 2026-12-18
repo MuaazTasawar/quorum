@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-761_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-768_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **761 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **768 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -509,13 +509,15 @@ Implemented in [`raft-core/src/membership.rs`](crates/raft-core/src/membership.r
 
 ### Snapshots and InstallSnapshot (§7)
 
-After `QUORUM_SNAPSHOT_THRESHOLD` applied entries a node snapshots its state machine (with the membership at that index) and trims its log, keeping `QUORUM_SNAPSHOT_RETAIN` entries behind the snapshot. A leader never trims past the slowest peer's `match_index`. When a follower needs entries the leader has already compacted away, the leader streams the snapshot file in `QUORUM_SNAPSHOT_CHUNK_BYTES` chunks; the follower checks the checksum and the announced index/term, writes it to disk **before** changing any in-memory state, and keeps any log suffix that still matches.
+After `QUORUM_SNAPSHOT_THRESHOLD` applied entries a node snapshots its state machine (with the membership at that index) and trims its log, keeping `QUORUM_SNAPSHOT_RETAIN` entries behind the snapshot. A leader keeps what its slowest member has not confirmed, with one exception, below. When a follower needs entries the leader has already compacted away, the leader streams the snapshot file in `QUORUM_SNAPSHOT_CHUNK_BYTES` chunks; the follower checks the checksum and the announced index/term, writes it to disk **before** changing any in-memory state, and keeps any log suffix that still matches.
 
 Everything that takes time in proportion to the size of the state runs on a separate thread, so the node keeps sending heartbeats and answering clients meanwhile:
 
 - **Taking a snapshot** freezes the state machine instead of copying it: the writer thread shares the map as it is, new writes are kept aside, and they are folded back in when the file is ready. The finished file waits under a temporary name; the event loop renames it into place and only then trims the log. The file is flushed to disk every 4 MiB, so that the log's own `fsync` never waits behind all of it.
 - **Sending** starts once the file has been read and checked. The window opens by one chunk with every answer that shows progress, up to 16 chunks or 4 MiB, and falls back to one chunk when nothing has been confirmed for four heartbeats. The follower takes chunks strictly in order and always answers with its position, so a lost chunk is simply sent again from there.
 - **Installing** checks, decodes and writes the file on the separate thread. The follower answers "all of it is here, not installed yet" until the event loop has put it in place, then tells the leader at once. If the log overtook the snapshot meanwhile, or the node was elected leader, the snapshot is dropped.
+
+**A dead member does not make the log grow for ever.** Once a member has not answered for five maximum election timeouts (10 s by default) and more than `QUORUM_MAX_LAG_BYTES` of log (64 MiB by default) is being kept only for it, the leader logs a warning and trims the log anyway. When the member comes back it is sent the snapshot, then the entries after it. A short outage costs no snapshot, and a member that still answers is never given up on, however slow it is: otherwise one that catches up more slowly than the log is trimmed would be sent snapshot after snapshot. The log is also kept if the snapshot is over the 1 GiB transfer limit. No snapshot is read into memory for a member that is not answering. `quorum_peer_log_given_up{peer}` shows it in `/metrics`.
 
 With 100 MB of state the slowest write while a snapshot is taken went from about 3 s (long enough to lose the leader) to under 0.2 s: see [docs/benchmarks.md](docs/benchmarks.md#results-writes-during-a-snapshot).
 
@@ -783,6 +785,7 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_CATCH_UP_TIMEOUT_MS` | `20000` | How long a joining learner gets to catch up |
 | `QUORUM_SNAPSHOT_THRESHOLD` | `10000` | Snapshot after this many applied entries (`0` disables) |
 | `QUORUM_SNAPSHOT_RETAIN` | `1000` | Log entries kept behind a snapshot |
+| `QUORUM_MAX_LAG_BYTES` | `67108864` | Most log a leader keeps for a member that has stopped answering, before trimming it anyway (`0` = no limit) |
 | `QUORUM_SNAPSHOT_CHUNK_BYTES` | `65536` | Size of each InstallSnapshot chunk |
 | `QUORUM_SESSION_TIMEOUT_SECS` | `0` (off) | Close client sessions unused for this long (60 s to 30 days); every node must run this version first |
 | `QUORUM_TOKENS_FILE` | *(off)* | API token file; see [Security](#security) |
@@ -816,7 +819,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **761 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **768 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1095,7 +1098,7 @@ Beyond the tests themselves, every phase was checked with:
 | `simulation_test` | Seeded runs on virtual time with random faults; every history passes the linearizability checker (`common/linearizability.rs`) |
 | `backpressure_test` | Bounded queues, `Retry-After`, group commit, torn-WAL recovery |
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
-| `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes |
+| `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes, a dead node not holding back the log |
 | `api_test` / `sdk_test` | Status codes, binary values, key rules, SDK retries and leader tracking against a real cluster |
 | `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; idle sessions close alike on every node through snapshots and restarts |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
@@ -1196,9 +1199,9 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, a certificate from the cluster CA is accepted as the node it names; whoever holds the CA key can make one for any node.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Without `QUORUM_SESSION_TIMEOUT_SECS` an idle session stays until 50,000 newer ones push it out; with it, a client idle for longer than the limit finds its session closed and must open a new one.
-- **Snapshot format 2 is not read by older builds**: upgrade every node before snapshots are sent between them.
+- **The current snapshot format (3) is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **A snapshot is held fully in memory while it is transferred** (1 GiB cap), on both sides, and a transfer interrupted by a restart starts over. A node installing one holds the old and the new state for a moment.
-- **A dead member pins the leader's log** (it will not compact past it) until the member is removed.
+- **A slow member still holds the leader's log back.** A member that answers but cannot keep up with the writes is never given up on, so the log grows until it catches up or is removed. A dead one holds back at most `QUORUM_MAX_LAG_BYTES`.
 - **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
 - **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
 - **Local partitions are partial.** On one host, iptables cannot tell which process opened a connection and Windows Firewall ignores loopback; the Docker backend is the real partition. macOS local partitions and Windows pause are not supported.
@@ -1235,6 +1238,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] `AppendEntries` messages limited in size
 - [x] Certificate reload without a restart
 - [x] Time-based expiry of client sessions
+- [x] A limit on the log kept for a dead member
 
 ---
 
@@ -1261,7 +1265,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **761** |
+| Tests | **768** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

@@ -62,6 +62,7 @@ seconds: 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5
 | `quorum_peer_replication_lag_entries{peer}` | gauge | **Leader only.** Leader's last index minus the peer's match index. |
 | `quorum_peer_seconds_since_ack{peer}` | gauge | **Leader only.** Seconds since the peer last answered; absent if it never has. |
 | `quorum_peer_snapshot_transfer_active{peer}` | gauge | **Leader only.** 1 while a snapshot is being sent to that peer. |
+| `quorum_peer_log_given_up{peer}` | gauge | **Leader only.** 1 once that peer has stopped answering and held back more than `QUORUM_MAX_LAG_BYTES` of log, so the log is trimmed without it. It will be sent a snapshot when it returns. |
 | `quorum_http_requests_total{route,method,code}` | counter | Requests answered. |
 | `quorum_http_request_duration_seconds{route,method}` | histogram | Request latency. |
 
@@ -146,8 +147,9 @@ that is flushing sends no heartbeats): move `QUORUM_STORAGE_DIR` to faster stora
 (default 1000; it should stay well above the p99 of `quorum_wal_append_duration_seconds`). The node logs the timing it runs on
 at startup (`election timing`).
 
-A dead voting member pins the leader's log until it is removed (a known limitation), so `QuorumPeerSilent` is
-also the early warning for log growth.
+A dead voting member holds back the leader's log, by at most `QUORUM_MAX_LAG_BYTES` (64 MiB by default); after that
+`quorum_peer_log_given_up` is 1 for it and it will come back through a snapshot. The cluster still runs with one node
+fewer to spare until then, so `QuorumPeerSilent` stays worth acting on.
 
 ## The dashboard
 

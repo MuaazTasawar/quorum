@@ -45,6 +45,10 @@ pub const MAX_MAX_APPEND_BYTES: usize = 32 * 1024 * 1024;
 /// large ones belong in an object store with a pointer here.
 pub const DEFAULT_MAX_VALUE_BYTES: usize = 1024 * 1024;
 
+/// The most log, in bytes, a leader keeps by default for a member that has stopped answering.
+/// Past it the log is trimmed and that member is sent a snapshot when it comes back.
+pub const DEFAULT_MAX_LAG_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How many log entries are kept behind a snapshot, by default, so that a follower
 /// that is only slightly behind can still be sent entries rather than a snapshot.
 pub const DEFAULT_SNAPSHOT_RETAIN: u64 = 1000;
@@ -89,6 +93,9 @@ pub struct Limits {
     /// About how many bytes of entries one AppendEntries message may carry (an entry larger
     /// than this still goes, alone).
     pub max_append_bytes: usize,
+    /// The most log a leader keeps only because a member that no longer answers has not
+    /// confirmed it. 0 means no limit: it is kept until the member returns or is removed.
+    pub max_lag_bytes: u64,
 }
 
 impl Default for Limits {
@@ -97,6 +104,7 @@ impl Default for Limits {
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             max_batch: DEFAULT_MAX_BATCH,
             max_append_bytes: DEFAULT_MAX_APPEND_BYTES,
+            max_lag_bytes: DEFAULT_MAX_LAG_BYTES,
         }
     }
 }
@@ -250,7 +258,8 @@ impl NodeConfig {
     }
 }
 
-/// Reads `QUORUM_CHANNEL_CAPACITY`, `QUORUM_MAX_BATCH` and `QUORUM_MAX_APPEND_BYTES`.
+/// Reads `QUORUM_CHANNEL_CAPACITY`, `QUORUM_MAX_BATCH`, `QUORUM_MAX_APPEND_BYTES` and
+/// `QUORUM_MAX_LAG_BYTES`.
 pub fn limits_from_env() -> anyhow::Result<Limits> {
     Ok(Limits {
         channel_capacity: parse_limit(
@@ -265,6 +274,11 @@ pub fn limits_from_env() -> anyhow::Result<Limits> {
         )?,
         max_append_bytes: parse_max_append_bytes(
             std::env::var("QUORUM_MAX_APPEND_BYTES").ok().as_deref(),
+        )?,
+        max_lag_bytes: parse_count(
+            "QUORUM_MAX_LAG_BYTES",
+            std::env::var("QUORUM_MAX_LAG_BYTES").ok().as_deref(),
+            DEFAULT_MAX_LAG_BYTES,
         )?,
     })
 }
@@ -928,6 +942,11 @@ mod tests {
             let e = parse_session_timeout(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("QUORUM_SESSION_TIMEOUT_SECS"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn the_log_kept_for_a_silent_member_is_limited_by_default() {
+        assert_eq!(Limits::default().max_lag_bytes, 64 * 1024 * 1024);
     }
 
     #[test]

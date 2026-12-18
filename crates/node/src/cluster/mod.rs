@@ -180,6 +180,9 @@ pub struct Cluster {
     /// The snapshot file's bytes while any transfer is using them, shared by every
     /// follower being sent that snapshot. Dropped once no transfer needs it.
     snapshot_cache: Option<(u64, Term, Arc<Vec<u8>>)>,
+    /// Leader only: members that stopped answering while holding back more log than
+    /// `Limits::max_lag_bytes`. The log is trimmed without waiting for them.
+    log_given_up: std::collections::HashSet<NodeId>,
     /// The snapshot file is being read, to send it.
     loading_snapshot: bool,
     /// Follower only: the snapshot being received.
@@ -313,6 +316,7 @@ impl Cluster {
             snapshot_write: Histogram::default(),
             snapshot_sends: HashMap::new(),
             snapshot_cache: None,
+            log_given_up: Default::default(),
             loading_snapshot: false,
             incoming_snapshot: None,
             installing: None,

@@ -489,6 +489,19 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Tests: storage (idle vs used, clock not back, unknown time starts counting, v2 snapshot), config parse, HTTP stamping,
   session_test cluster test through snapshots + full restart with a lagging-clock stamp. Mutation: 15/15 caught.
 
+## Phase 44 (done): a dead member no longer pins the leader's log (768 tests)
+- node snapshot.rs: is_silent(peer) = last_ack older than 5 x election_timeout.max (no ack yet, i.e. a new learner, is not
+  silent; become_leader seeds last_ack, so a new leader gives everyone that long). give_up_on_silent_peers() on every
+  heartbeat tick: silent AND holds_more_than(match, snapshot_base - retain, max_lag_bytes) AND the snapshot file fits
+  MAX_SNAPSHOT_BYTES -> log_given_up (warn once). slowest_peer_match skips has_given_up_on = in the set && silent.
+- Live peers always pin, so base never passes a transfer in progress and a slow follower cannot loop on snapshots.
+- Silent peers: transfers dropped, snapshot not loaded; they get the empty keepalive chunk each heartbeat and the transfer
+  starts on the heartbeat after they answer. (Before, a new leader with a dead peer held the snapshot bytes for ever.)
+- raft-core Log::holds_more_than(after, through, max_bytes) stops counting at the limit.
+- Limits.max_lag_bytes = QUORUM_MAX_LAG_BYTES (default 64 MiB, 0 = no limit); quorum_peer_log_given_up{peer}.
+- Measured (release, 419 MB written with one of three nodes down, 2 runs each): leader log 420 MB -> 15 MB, peak memory
+  387/299 MB -> 57/83 MB (docs/benchmarks.md). A debug build is too slow for this: snapshots of 6.5 MB take seconds.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -500,6 +513,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 37 small fixes: storage directory lock, QUORUM_HEARTBEAT_MS, README roadmap (done)
 38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
 41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (done)
+44 bounded log for a dead member (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -559,7 +573,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Process-local counters reset on restart; use rate()/increase(). Leader-only per-peer metrics move with leadership.
 
 ## Known limitations (roadmap)
-A dead member pins the leader's log until it is removed; a snapshot is held fully in memory while being sent or
+A slow but live member holds the leader's log back without limit; a snapshot is held fully in memory while being sent or
 received (1 GiB cap) and a transfer interrupted by a restart starts over;
 no TLS/auth; the SDK has no request de-duplication (hence no automatic retry of unknown writes); chaos CLI is Windows and 3-node only.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

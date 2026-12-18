@@ -119,6 +119,26 @@ Before, every write sent the stopped follower all it was missing once more, and 
 leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
 the message never arrived.
 
+## Results: a member that stays down
+
+One of three nodes stopped while 6400 values of 64 KiB (about 419 MB) are written over 100 keys, with a snapshot every
+200 entries, then started again. Without a limit (`QUORUM_MAX_LAG_BYTES=0`, as before) the leader keeps every entry the
+stopped node is missing. With the default of 64 MiB it stops waiting once the node has been silent for 10 s and holds
+back more than that. Release build, two runs of each, taken in turn.
+
+| | No limit | 64 MiB (default) |
+|---|---:|---:|
+| Leader's log on disk after the writes | 420 MB, 420 MB | **15 MB, 15 MB** |
+| Entries in the leader's log | 6,408, 6,400 | **223, 228** |
+| Leader memory, peak while writing | 387 MB, 299 MB | **57 MB, 83 MB** |
+| Time to write the 419 MB | 56 s, 51 s | 49 s, 35 s |
+| The node caught up, once restarted | 7.2 s, 5.7 s | 3.2 s, 1.0 s |
+
+The log on disk and the memory are the point: without a limit both grow for as long as the node stays down. The times
+come from a laptop that was doing other work, and vary too much between runs to say more than "not slower". Catching up
+is quicker here because the 100 keys fit in a snapshot of about 6.5 MB; with much more data than writes missed, sending
+the snapshot would be the slower way, which is why the limit is not small.
+
 ## Results: the Docker Compose cluster
 
 The 5-node cluster from [`docker-compose.yml`](../docker-compose.yml) (release image, one named volume per node), on the

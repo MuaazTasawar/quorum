@@ -411,6 +411,47 @@ async fn a_node_added_after_the_log_was_compacted_catches_up_from_a_snapshot() {
 }
 
 #[tokio::test]
+async fn a_dead_follower_does_not_stop_the_leader_trimming_and_returns_by_snapshot() {
+    let limits = node::config::Limits {
+        max_lag_bytes: 1_000,
+        ..Default::default()
+    };
+    let cluster = TestCluster::start_with_snapshots_and_limits(&[1, 2, 3], 5, 0, limits);
+    let all = [1, 2, 3];
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    write(&cluster, &all, "warmup", "1").await;
+    let dead = all.into_iter().find(|&id| id != leader).unwrap();
+    let others: Vec<_> = all.into_iter().filter(|&id| id != dead).collect();
+    cluster.isolate(dead);
+    for i in 0..45 {
+        write(&cluster, &others, &format!("key-{i}"), &format!("v-{i}")).await;
+    }
+    let had = cluster.snapshot(dead).last_applied;
+    cluster
+        .wait_until(
+            common::longest_election_timeout() * 5 + SETTLE,
+            "the leader to trim past the dead node",
+            |c| {
+                c.leaders()
+                    .iter()
+                    .any(|&id| c.snapshot(id).log_base > had + 5)
+            },
+        )
+        .await;
+
+    cluster.heal();
+    cluster
+        .wait_until(SETTLE, "the returned node to catch up", |c| {
+            c.snapshot(dead).last_applied >= 45
+                && others
+                    .iter()
+                    .all(|&id| c.snapshot(id).last_applied == c.snapshot(dead).last_applied)
+        })
+        .await;
+    assert!(cluster.snapshot(dead).snapshots_installed >= 1);
+}
+
+#[tokio::test]
 async fn a_follower_behind_a_new_leaders_compacted_log_is_caught_up_from_a_snapshot() {
     // Followers trim their own logs without waiting for anyone, so when one becomes
     // leader its log may start after what a lagging peer needs. Only a snapshot helps.

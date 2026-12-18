@@ -36,6 +36,7 @@ impl Cluster {
         if self.volatile.role == Role::Leader {
             self.prune_abandoned_requests();
             self.tick_snapshot_sends();
+            self.give_up_on_silent_peers();
             self.broadcast_append_entries();
         }
     }
