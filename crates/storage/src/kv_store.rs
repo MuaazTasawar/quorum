@@ -85,7 +85,7 @@ pub enum ApplyOutcome {
     /// A session was opened with this id.
     SessionRegistered(u64),
     /// The request names a session the state machine does not have: never opened, or
-    /// evicted. Nothing changed; the client must open a new session.
+    /// closed for being idle or to make room. Nothing changed; the client must open a new session.
     SessionUnknown,
     /// The session already holds as many unacknowledged requests as it may. Nothing changed.
     SessionFull,

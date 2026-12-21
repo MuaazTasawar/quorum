@@ -18,6 +18,8 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
+    // First, so that a request to stop during a long recovery is not missed.
+    let mut stop = node::shutdown::StopSignal::new()?;
     let config = NodeConfig::from_env()?;
     tracing::info!(
         node_id = config.id,
@@ -183,7 +185,12 @@ async fn main() -> anyhow::Result<()> {
         .with_auth(auth)
         .with_certificates(certificates);
     let router = metrics_api::router(app_state);
-    tokio::spawn(async move {
+    let (stop_api, api_stops) = tokio::sync::oneshot::channel::<()>();
+    let api = tokio::spawn(async move {
+        // Also when the sender is dropped, however the node comes to its end.
+        let stopped = async move {
+            let _ = api_stops.await;
+        };
         let listener = match tokio::net::TcpListener::bind(&metrics_addr).await {
             Ok(l) => l,
             Err(e) => {
@@ -199,18 +206,34 @@ async fn main() -> anyhow::Result<()> {
                     config,
                     node::tls::DEFAULT_HANDSHAKE_TIMEOUT,
                 ) {
-                    Ok(listener) => axum::serve(listener, router).await,
+                    Ok(listener) => {
+                        axum::serve(listener, router)
+                            .with_graceful_shutdown(stopped)
+                            .await
+                    }
                     Err(e) => Err(e),
                 }
             }
-            None => axum::serve(listener, router).await,
+            None => {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(stopped)
+                    .await
+            }
         };
         if let Err(e) = served {
             tracing::error!(error = %e, "metrics API server error");
         }
     });
 
-    cluster.run().await;
-
+    tokio::select! {
+        // The cluster is let go between two steps, never inside one: a step does not wait.
+        signal = stop.received() => tracing::info!(signal, "asked to stop"),
+        () = cluster.run() => {}
+    }
+    // Every request still waiting on the cluster has its answer now; let them reach the clients,
+    // but do not wait for connections that have no reason to end.
+    let _ = stop_api.send(());
+    let _ = tokio::time::timeout(node::shutdown::ANSWER_TIME, api).await;
+    tracing::info!("stopped");
     Ok(())
 }

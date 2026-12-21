@@ -20,7 +20,7 @@ pub enum ClientCommandResult {
     /// time; the write is in effect.
     Duplicate,
     /// The write names a client session this cluster does not have (never opened, or
-    /// evicted). Nothing changed.
+    /// closed for being idle or to make room). Nothing changed.
     SessionUnknown,
     /// The session holds as many unacknowledged writes as it may. Nothing changed.
     SessionFull,

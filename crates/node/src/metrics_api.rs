@@ -239,6 +239,8 @@ async fn await_reply<T>(
 ) -> Result<T, AppError> {
     match tokio::time::timeout(timeout, receiver).await {
         Ok(Ok(reply)) => Ok(reply),
+        // The cluster took the request and went away without answering: the node is stopping.
+        Ok(Err(_)) if may_have_applied => Err(AppError::StoppedMidWrite),
         Ok(Err(_)) => Err(AppError::ChannelClosed),
         Err(_) => Err(AppError::Timeout { may_have_applied }),
     }

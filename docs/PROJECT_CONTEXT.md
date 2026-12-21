@@ -513,6 +513,25 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Alert rules in docs/observability.md: 30 days warn, 3 days page, refused for 10 min warn.
 - Tests: certificate_reload_test.rs checks both metrics on real processes through a renewal and through refused files.
 
+## Phase 46 (done): phases 41-45 on Docker Compose, clean stop on SIGTERM (773 tests, 775 on Unix)
+- A separate 5-node mTLS cluster derived from docker-compose.yml + docker-compose.tls.yml (`docker compose config --format
+  json`, then other container / network / volume names and ports: the files fix those names, so `-p` alone collides).
+- Rolling upgrade from the Phase 39 image, one node at a time under writes: 760 writes, none lost, longest wait 3.4 s; a
+  session opened on the old build still recognised its retry.
+- 5.9 MB missed (limit set to 8 MiB): back in 1.2 s from the log. 27 MB missed: given up, 225 entries kept, back in 1.7 s by
+  snapshot. Idle sessions closed on all nodes alike. Another node's certificate refused, a renewal, and a move to a new CA: no
+  election, 776 writes, none lost, longest wait 0.5 s.
+- Alert rules checked with promtool and a real Prometheus 3.16: QuorumCertificateAboutToExpire fired and cleared.
+- Found and fixed: the node is PID 1 in its container, so SIGTERM did nothing and every stop took 10 s and ended in a kill.
+  node::shutdown::StopSignal (made first in main) is selected against cluster.run(); then the API gets ANSWER_TIME (1 s) to
+  deliver answers. A write whose reply channel closes is now AppError::StoppedMidWrite (503, outcome_unknown TRUE: it may be in
+  the log); it was ChannelClosed (false). Still ChannelClosed when the request was never taken.
+- Also: certs/ in .dockerignore; a 410 no longer says only "never opened, or evicted" when the session was idle.
+- A stopping leader does not hand leadership over: the others wait for an election timeout, as after a crash.
+- Test scripts on Windows: connecting to a closed port on 127.0.0.1 takes 2 s, so do not poll stopped nodes.
+- After: docker stop about 1 s, exit code 0; a leader stopped under 8 writers: 227 acknowledged writes all kept, the 7 cut off
+  answered "unknown". shutdown_test.rs is Unix only (run in a Linux container with clippy; Windows counts 0 tests for it).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -525,6 +544,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
 41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (done)
 44 bounded log for a dead member (done) | 45 certificate expiry metric and alerts (done)
+46 phases 41-45 on Docker Compose, clean stop on SIGTERM (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -586,5 +606,5 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 ## Known limitations (roadmap)
 A slow but live member holds the leader's log back without limit; a snapshot is held fully in memory while being sent or
 received (1 GiB cap) and a transfer interrupted by a restart starts over;
-no TLS/auth; the SDK has no request de-duplication (hence no automatic retry of unknown writes); chaos CLI is Windows and 3-node only.
+a node that is stopped while leading does not hand leadership over, so writes pause for an election timeout.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

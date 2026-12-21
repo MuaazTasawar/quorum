@@ -18,6 +18,12 @@ use serde::Serialize;
 pub enum AppError {
     #[error("request channel closed - node is shutting down")]
     ChannelClosed,
+    /// The node stopped while a write was waiting for its answer. The write may already be in
+    /// the log, and then the rest of the cluster can still commit it.
+    #[error(
+        "the node stopped before the write was confirmed; it may or may not have been applied"
+    )]
+    StoppedMidWrite,
     #[error("invalid key: {0}")]
     InvalidKey(String),
     /// The request itself is malformed (bad JSON, bad base64, both or neither of
@@ -64,8 +70,12 @@ pub enum AppError {
     #[error("this token may not do that; it needs the {needed} role")]
     Forbidden { needed: &'static str },
     /// A session write names a client session the cluster does not have: it was never
-    /// opened, or it was evicted to make room. Nothing was applied by this request.
-    #[error("the client session is unknown (never opened, or evicted); open a new session")]
+    /// opened, or it was closed for being idle or to make room. Nothing was applied by this
+    /// request.
+    #[error(
+        "the client session is unknown (never opened, or closed for being idle or to make room); \
+         open a new session"
+    )]
     SessionUnknown,
     /// The session holds as many writes the client has not acknowledged as it may. Nothing
     /// was applied.
@@ -95,7 +105,7 @@ struct ErrorBody {
 impl AppError {
     fn status(&self) -> StatusCode {
         match self {
-            AppError::ChannelClosed => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::ChannelClosed | AppError::StoppedMidWrite => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InvalidKey(_) | AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::ValueTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -123,7 +133,7 @@ impl AppError {
 
     fn outcome_unknown(&self) -> bool {
         match self {
-            AppError::LeadershipLost => true,
+            AppError::LeadershipLost | AppError::StoppedMidWrite => true,
             AppError::Timeout { may_have_applied } => *may_have_applied,
             AppError::ChannelClosed
             | AppError::InvalidKey(_)
@@ -254,6 +264,13 @@ mod tests {
         let (status, body) = render(AppError::ChannelClosed).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(body.contains("\"outcome_unknown\":false"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_write_cut_off_by_the_node_stopping_is_503_with_an_unknown_outcome() {
+        let (status, body) = render(AppError::StoppedMidWrite).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("\"outcome_unknown\":true"), "{body}");
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-771_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-773_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **771 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **773 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -720,12 +720,12 @@ Always check `is_leader` first: a follower answers `200` with a redirect hint, n
 | `401` / `403` | Missing or wrong token / role too low | – |
 | `409` | Membership change refused (another in flight, unknown node, ...); nothing logged | – |
 | `413` | Value larger than `QUORUM_MAX_VALUE_BYTES` | – |
-| `410` | Session write naming a session the cluster does not have (evicted or never opened); nothing applied | – |
+| `410` | Session write naming a session the cluster does not have (never opened, or closed for being idle or to make room); nothing applied | – |
 | `415` | `PUT` with an unsupported `Content-Type` | – |
 | `421` | Raw (`application/octet-stream`) read sent to a follower | – |
 | `429` | The session holds 4,096 unacknowledged writes; nothing applied | – |
 | `503` | Overloaded (`Retry-After` set) or new leader not ready | `false` |
-| `503` | Leadership lost while the write was pending | `true` |
+| `503` | Leadership lost, or the node stopped, while the write was pending | `true` |
 | `504` | Deadline passed | `true` for writes, `false` for reads |
 
 ### Examples
@@ -819,7 +819,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **771 tests**. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **773 tests** (2 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -880,6 +880,8 @@ docker compose ps
 - **Multi-stage `Dockerfile`**: compiles `node` in `rust:1-slim-bookworm`, ships only the binary on `debian:bookworm-slim`.
 - **Raft port `7000` is internal only.** Only the HTTP API is published to the host.
 - **`restart: "no"`** is deliberate: a killed node stays down so you can watch the survivors elect a new leader. `docker compose start nodeN` brings it back, and its named volume means it rejoins with its log intact.
+- `docker compose stop` ends each node in about a second: on SIGTERM (or Ctrl-C) a node answers the requests it was working on and exits. A write cut off this way is a `503` with `outcome_unknown: true`.
+- **Upgrading without downtime:** replace one node at a time, the leader last, and wait until each has caught up (`last_applied` in `/health`) before the next. Done from the Phase 39 image to this version while writing, without losing a write. Set `QUORUM_SESSION_TIMEOUT_SECS` only once every node is upgraded.
 - `docker compose down -v` removes the containers **and** the data volumes.
 - **Peer mutual TLS:** `cargo run -p certgen -- cluster --nodes 5 --out certs`, then `docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build`. Each node gets the CA certificate and its own certificate and key (never the CA key).
   Run end to end: the nodes log `mutual TLS is on for the Raft peer port`, and kill, pause and partition behave as
@@ -1103,6 +1105,7 @@ Beyond the tests themselves, every phase was checked with:
 | `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; idle sessions close alike on every node through snapshots and restarts |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
 | `observability_test` | Strict Prometheus parser, metrics agree with `/health`, keys never create series |
+| `shutdown_test` | The real binary on SIGTERM and SIGINT (Unix only): ends at once with code 0 whatever connections are open, data kept |
 | `startup_config_test` | The real binary: bad settings refuse to start, secrets never logged |
 
 Plus `crates/client/tests/behaviour_test.rs` (the SDK against scripted fake servers) and `crates/node/tests/dashboard_logic.js` (the dashboard's logic in a Node VM, run by CI).
@@ -1240,6 +1243,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Time-based expiry of client sessions
 - [x] A limit on the log kept for a dead member
 - [x] Certificate expiry in the metrics, with alert rules
+- [x] A clean stop on SIGTERM, and a rolling upgrade tried on Docker
 
 ---
 
@@ -1266,7 +1270,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **771** |
+| Tests | **773** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

@@ -159,6 +159,35 @@ async fn a_full_read_queue_is_turned_away_with_503_and_retry_after() {
     assert_eq!(status, 504);
 }
 
+/// The cluster goes away while a write and a read wait for it, as when the node is told to stop.
+/// The write may already be in the log, so its client must not take it for refused.
+#[tokio::test]
+async fn a_write_cut_off_by_the_node_stopping_has_an_unknown_outcome() {
+    let (addr, mut command_rx, mut query_rx) = stuck_api(Duration::from_secs(30)).await;
+    let write =
+        tokio::spawn(async move { http(addr, "PUT", "/kv/a", Some(r#"{"value":"1"}"#)).await });
+    let read = tokio::spawn(async move { http(addr, "GET", "/kv/a", None).await });
+    drop(
+        command_rx
+            .recv()
+            .await
+            .expect("the write reached the cluster"),
+    );
+    drop(query_rx.recv().await.expect("the read reached the cluster"));
+    let (status, body) = write.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("\"outcome_unknown\":true"), "{body}");
+    let (status, body) = read.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("\"outcome_unknown\":false"), "{body}");
+
+    // A write that arrives after it has gone was never taken.
+    drop(command_rx);
+    let (status, body) = http(addr, "PUT", "/kv/a", Some(r#"{"value":"2"}"#)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("\"outcome_unknown\":false"), "{body}");
+}
+
 #[tokio::test]
 async fn health_is_not_affected_by_a_full_request_queue() {
     let (addr, _command_rx, _query_rx) = stuck_api(Duration::from_millis(600)).await;
