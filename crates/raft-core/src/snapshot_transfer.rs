@@ -3,6 +3,25 @@ use crate::state::Role;
 use crate::state::{LeaderState, NodeId, PersistentState, Term, VolatileState};
 use std::sync::Arc;
 
+/// Where a leader reads the snapshot it is sending: the snapshot file, read a chunk at a time,
+/// so a transfer never holds the whole snapshot in memory. (Bytes in memory serve in tests.)
+pub trait SnapshotSource: Send + Sync + std::fmt::Debug {
+    /// The size of the snapshot in bytes.
+    fn total_len(&self) -> u64;
+    /// `len` bytes from `offset`, all of them inside the snapshot.
+    fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>>;
+}
+
+impl SnapshotSource for Vec<u8> {
+    fn total_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        Ok(self[offset as usize..offset as usize + len].to_vec())
+    }
+}
+
 /// The largest snapshot a node will agree to receive. A transfer that announces more
 /// is refused, so a bug or a hostile peer cannot make a node allocate without limit.
 pub const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
@@ -22,14 +41,14 @@ const STALLED_AFTER_TICKS: u32 = 4;
 /// (a lost chunk, a slow link), at which point sending resumes from what it last confirmed. The
 /// receiver takes chunks strictly in order, so nothing more is needed to recover from a loss.
 ///
-/// It owns its bytes (shared by every follower being sent the same snapshot) for the
-/// whole transfer, so a newer snapshot taken on the leader meanwhile cannot change
-/// what is being sent half way through.
+/// It holds its source (the snapshot file, open, shared by every follower being sent the same
+/// snapshot) for the whole transfer, so a newer snapshot taken on the leader meanwhile cannot
+/// change what is being sent half way through.
 #[derive(Debug, Clone)]
 pub struct SnapshotSender {
     last_included_index: u64,
     last_included_term: Term,
-    data: Arc<Vec<u8>>,
+    data: Arc<dyn SnapshotSource>,
     /// Everything before this is confirmed by the follower.
     confirmed: u64,
     /// Everything before this has been sent.
@@ -47,7 +66,7 @@ impl SnapshotSender {
     pub fn new(
         last_included_index: u64,
         last_included_term: Term,
-        data: Arc<Vec<u8>>,
+        data: Arc<dyn SnapshotSource>,
         max_window: u64,
     ) -> Self {
         Self {
@@ -73,29 +92,30 @@ impl SnapshotSender {
     }
 
     pub fn total_len(&self) -> u64 {
-        self.data.len() as u64
+        self.data.total_len()
     }
 
     /// The next chunk to send, at most `chunk_bytes` long, or `None` if the window is full or
-    /// everything has been sent. Counts as sent; see [`not_sent`](Self::not_sent).
+    /// everything has been sent. Counts as sent; see [`not_sent`](Self::not_sent). If its bytes
+    /// cannot be read, nothing changes and the error is returned.
     pub fn next_chunk(
         &mut self,
         chunk_bytes: usize,
         term: Term,
         leader_id: NodeId,
         seq: u64,
-    ) -> Option<InstallSnapshotRequest> {
+    ) -> std::io::Result<Option<InstallSnapshotRequest>> {
         let chunk_bytes = chunk_bytes.max(1) as u64;
         if self.done_sent || self.sent - self.confirmed >= self.window * chunk_bytes {
-            return None;
+            return Ok(None);
         }
         let end = (self.sent + chunk_bytes).min(self.total_len());
         let mut request = self.probe(term, leader_id, seq);
-        request.data = self.data[self.sent as usize..end as usize].to_vec();
+        request.data = self.data.read_at(self.sent, (end - self.sent) as usize)?;
         request.done = end == self.total_len();
         self.done_sent = request.done;
         self.sent = end;
-        Some(request)
+        Ok(Some(request))
     }
 
     /// Takes back a chunk that could not be handed to the network after all.
@@ -164,8 +184,8 @@ impl SnapshotSender {
 pub enum ChunkOutcome {
     /// Stored; the transfer continues. `next_offset` is where the next chunk must start.
     Accepted { next_offset: u64 },
-    /// That was the last chunk and the whole snapshot is now assembled.
-    Complete(Vec<u8>),
+    /// That was the last chunk: the whole snapshot is here.
+    Complete,
     /// The chunk does not start where the next one should (lost, repeated or reordered).
     /// Nothing was stored; `expected` is where the sender must continue from.
     Misaligned { expected: u64 },
@@ -174,13 +194,14 @@ pub enum ChunkOutcome {
     Invalid,
 }
 
-/// The receiving side of one snapshot transfer: reassembles chunks in order.
+/// The receiving side of one snapshot transfer: takes chunks strictly in order. Pure
+/// bookkeeping: whoever holds it stores each accepted chunk (in a file) where it says.
 #[derive(Debug)]
 pub struct SnapshotAssembler {
     last_included_index: u64,
     last_included_term: Term,
     total_len: u64,
-    buffer: Vec<u8>,
+    received: u64,
 }
 
 impl SnapshotAssembler {
@@ -190,6 +211,17 @@ impl SnapshotAssembler {
         last_included_term: Term,
         total_len: u64,
     ) -> Option<Self> {
+        Self::resume(last_included_index, last_included_term, total_len, 0)
+    }
+
+    /// Carries on receiving a snapshot of which the first `have` bytes are already stored, or
+    /// `None` if its announced size is refused. More than the snapshot holds starts it over.
+    pub fn resume(
+        last_included_index: u64,
+        last_included_term: Term,
+        total_len: u64,
+        have: u64,
+    ) -> Option<Self> {
         if total_len > MAX_SNAPSHOT_BYTES {
             return None;
         }
@@ -197,8 +229,13 @@ impl SnapshotAssembler {
             last_included_index,
             last_included_term,
             total_len,
-            buffer: Vec::new(),
+            received: if have <= total_len { have } else { 0 },
         })
+    }
+
+    /// Forgets what was received: the transfer starts over.
+    pub fn restart(&mut self) {
+        self.received = 0;
     }
 
     /// True if this assembler is receiving the snapshot `request` belongs to.
@@ -209,24 +246,23 @@ impl SnapshotAssembler {
     }
 
     pub fn received(&self) -> u64 {
-        self.buffer.len() as u64
+        self.received
     }
 
-    pub fn accept(&mut self, offset: u64, data: &[u8], done: bool) -> ChunkOutcome {
-        let have = self.buffer.len() as u64;
+    /// Takes the chunk of `len` bytes at `offset`. On `Accepted` and `Complete` the caller
+    /// stores the chunk at `offset`; on anything else it stores nothing.
+    pub fn accept(&mut self, offset: u64, len: usize, done: bool) -> ChunkOutcome {
+        let have = self.received;
         if offset != have {
             return ChunkOutcome::Misaligned { expected: have };
         }
-        if have + data.len() as u64 > self.total_len {
+        let have = have + len as u64;
+        if have > self.total_len || (done && have != self.total_len) {
             return ChunkOutcome::Invalid;
         }
-        self.buffer.extend_from_slice(data);
-        let have = self.buffer.len() as u64;
+        self.received = have;
         if done {
-            if have != self.total_len {
-                return ChunkOutcome::Invalid;
-            }
-            return ChunkOutcome::Complete(std::mem::take(&mut self.buffer));
+            return ChunkOutcome::Complete;
         }
         ChunkOutcome::Accepted { next_offset: have }
     }
@@ -284,6 +320,19 @@ pub fn apply_snapshot_installed(
 mod tests {
     use super::*;
 
+    impl SnapshotSender {
+        /// `next_chunk` from bytes in memory, which cannot fail to be read.
+        fn next_chunk_ok(
+            &mut self,
+            chunk_bytes: usize,
+            term: Term,
+            leader_id: NodeId,
+            seq: u64,
+        ) -> Option<InstallSnapshotRequest> {
+            self.next_chunk(chunk_bytes, term, leader_id, seq).unwrap()
+        }
+    }
+
     fn bytes(n: usize) -> Arc<Vec<u8>> {
         Arc::new((0..n).map(|i| (i % 251) as u8).collect())
     }
@@ -294,7 +343,7 @@ mod tests {
 
     /// The offsets of every chunk the sender will let go right now.
     fn burst(sender: &mut SnapshotSender, chunk: usize) -> Vec<u64> {
-        std::iter::from_fn(|| sender.next_chunk(chunk, 1, 1, 0))
+        std::iter::from_fn(|| sender.next_chunk_ok(chunk, 1, 1, 0))
             .map(|c| c.offset)
             .collect()
     }
@@ -306,41 +355,43 @@ mod tests {
         let mut assembler = SnapshotAssembler::start(7, 2, 1000).unwrap();
         let mut chunks = 0;
         let mut on_the_way = std::collections::VecDeque::new();
-        let assembled = loop {
-            on_the_way.extend(std::iter::from_fn(|| sender.next_chunk(300, 3, 1, 9)));
+        let mut assembled = Vec::new();
+        loop {
+            on_the_way.extend(std::iter::from_fn(|| sender.next_chunk_ok(300, 3, 1, 9)));
             let chunk = on_the_way.pop_front().expect("the transfer is not stuck");
             assert!(chunk.data.len() <= 300);
             chunks += 1;
-            match assembler.accept(chunk.offset, &chunk.data, chunk.done) {
+            match assembler.accept(chunk.offset, chunk.data.len(), chunk.done) {
                 ChunkOutcome::Accepted { next_offset } => {
+                    assembled.extend_from_slice(&chunk.data);
                     assert!(sender.acknowledge(next_offset));
                 }
-                ChunkOutcome::Complete(all) => break all,
+                ChunkOutcome::Complete => {
+                    assembled.extend_from_slice(&chunk.data);
+                    break;
+                }
                 other => panic!("unexpected {other:?}"),
             }
-        };
+        }
         assert_eq!(chunks, 4);
         assert_eq!(assembled, *data);
     }
 
     #[test]
     fn only_the_last_chunk_is_marked_done() {
-        assert!(!sender(10, 1).next_chunk(4, 1, 1, 0).unwrap().done);
-        assert!(sender(10, 1).next_chunk(10, 1, 1, 0).unwrap().done);
-        assert!(sender(10, 1).next_chunk(1000, 1, 1, 0).unwrap().done);
+        assert!(!sender(10, 1).next_chunk_ok(4, 1, 1, 0).unwrap().done);
+        assert!(sender(10, 1).next_chunk_ok(10, 1, 1, 0).unwrap().done);
+        assert!(sender(10, 1).next_chunk_ok(1000, 1, 1, 0).unwrap().done);
     }
 
     #[test]
     fn an_empty_snapshot_is_one_empty_final_chunk() {
         let mut sender = sender(0, 4);
-        let chunk = sender.next_chunk(64, 1, 1, 0).unwrap();
+        let chunk = sender.next_chunk_ok(64, 1, 1, 0).unwrap();
         assert!(chunk.done && chunk.data.is_empty() && chunk.offset == 0);
-        assert!(sender.next_chunk(64, 1, 1, 0).is_none(), "and only one");
+        assert!(sender.next_chunk_ok(64, 1, 1, 0).is_none(), "and only one");
         let mut assembler = SnapshotAssembler::start(1, 1, 0).unwrap();
-        assert_eq!(
-            assembler.accept(0, &[], true),
-            ChunkOutcome::Complete(vec![])
-        );
+        assert_eq!(assembler.accept(0, 0, true), ChunkOutcome::Complete);
     }
 
     #[test]
@@ -381,16 +432,16 @@ mod tests {
     #[test]
     fn a_probe_carries_no_data_and_moves_nothing() {
         let mut sender = sender(100, 4);
-        sender.next_chunk(30, 1, 1, 5).unwrap();
+        sender.next_chunk_ok(30, 1, 1, 5).unwrap();
         let probe = sender.probe(1, 1, 6);
         assert_eq!((probe.offset, probe.data.len(), probe.done), (30, 0, false));
         assert_eq!((probe.total_len, probe.seq), (100, 6));
 
         // A follower that took the chunk before it confirms the same position again.
         let mut assembler = SnapshotAssembler::start(1, 1, 100).unwrap();
-        assembler.accept(0, &[1; 30], false);
+        assembler.accept(0, 30, false);
         assert_eq!(
-            assembler.accept(probe.offset, &probe.data, probe.done),
+            assembler.accept(probe.offset, probe.data.len(), probe.done),
             ChunkOutcome::Accepted { next_offset: 30 }
         );
         sender.acknowledge(30);
@@ -400,7 +451,7 @@ mod tests {
     #[test]
     fn a_chunk_that_could_not_be_queued_is_sent_again() {
         let mut sender = sender(20, 4);
-        let chunk = sender.next_chunk(20, 1, 1, 0).unwrap();
+        let chunk = sender.next_chunk_ok(20, 1, 1, 0).unwrap();
         assert!(chunk.done);
         sender.not_sent(&chunk);
         assert_eq!(burst(&mut sender, 20), vec![0]);
@@ -428,7 +479,7 @@ mod tests {
         sender.acknowledge(500);
         assert_eq!(sender.offset(), 10);
         // Nothing is left but to ask whether it is installed yet.
-        let last = sender.next_chunk(4, 1, 1, 0).unwrap();
+        let last = sender.next_chunk_ok(4, 1, 1, 0).unwrap();
         assert!(last.done && last.data.is_empty() && last.offset == 10);
     }
 
@@ -436,11 +487,11 @@ mod tests {
     fn a_repeated_chunk_is_not_stored_twice() {
         let mut assembler = SnapshotAssembler::start(1, 1, 100).unwrap();
         assert_eq!(
-            assembler.accept(0, &[1; 30], false),
+            assembler.accept(0, 30, false),
             ChunkOutcome::Accepted { next_offset: 30 }
         );
         assert_eq!(
-            assembler.accept(0, &[1; 30], false),
+            assembler.accept(0, 30, false),
             ChunkOutcome::Misaligned { expected: 30 }
         );
         assert_eq!(assembler.received(), 30);
@@ -449,9 +500,9 @@ mod tests {
     #[test]
     fn a_chunk_that_skips_ahead_is_refused_and_says_where_to_continue() {
         let mut assembler = SnapshotAssembler::start(1, 1, 100).unwrap();
-        assembler.accept(0, &[1; 30], false);
+        assembler.accept(0, 30, false);
         assert_eq!(
-            assembler.accept(60, &[1; 10], false),
+            assembler.accept(60, 10, false),
             ChunkOutcome::Misaligned { expected: 30 }
         );
     }
@@ -459,13 +510,60 @@ mod tests {
     #[test]
     fn data_running_past_the_announced_size_invalidates_the_transfer() {
         let mut assembler = SnapshotAssembler::start(1, 1, 50).unwrap();
-        assert_eq!(assembler.accept(0, &[1; 60], false), ChunkOutcome::Invalid);
+        assert_eq!(assembler.accept(0, 60, false), ChunkOutcome::Invalid);
     }
 
     #[test]
     fn a_final_chunk_that_leaves_the_snapshot_short_is_invalid() {
         let mut assembler = SnapshotAssembler::start(1, 1, 50).unwrap();
-        assert_eq!(assembler.accept(0, &[1; 40], true), ChunkOutcome::Invalid);
+        assert_eq!(assembler.accept(0, 40, true), ChunkOutcome::Invalid);
+    }
+
+    #[test]
+    fn a_transfer_resumes_from_what_is_stored_and_never_past_the_end() {
+        let mut assembler = SnapshotAssembler::resume(7, 2, 100, 40).unwrap();
+        assert_eq!(assembler.received(), 40);
+        assert_eq!(
+            assembler.accept(0, 30, false),
+            ChunkOutcome::Misaligned { expected: 40 }
+        );
+        assert_eq!(assembler.accept(40, 60, true), ChunkOutcome::Complete);
+        // More stored than the snapshot holds cannot be part of it.
+        assert_eq!(
+            SnapshotAssembler::resume(7, 2, 100, 101)
+                .unwrap()
+                .received(),
+            0
+        );
+        assert!(SnapshotAssembler::resume(7, 2, MAX_SNAPSHOT_BYTES + 1, 0).is_none());
+    }
+
+    #[test]
+    fn a_restarted_transfer_takes_the_first_chunk_again() {
+        let mut assembler = SnapshotAssembler::start(7, 2, 100).unwrap();
+        assembler.accept(0, 30, false);
+        assembler.restart();
+        assert_eq!(
+            assembler.accept(0, 30, false),
+            ChunkOutcome::Accepted { next_offset: 30 }
+        );
+    }
+
+    #[test]
+    fn a_chunk_that_cannot_be_read_changes_nothing() {
+        #[derive(Debug)]
+        struct Unreadable;
+        impl SnapshotSource for Unreadable {
+            fn total_len(&self) -> u64 {
+                100
+            }
+            fn read_at(&self, _: u64, _: usize) -> std::io::Result<Vec<u8>> {
+                Err(std::io::Error::other("disk gone"))
+            }
+        }
+        let mut sender = SnapshotSender::new(1, 1, Arc::new(Unreadable), 4);
+        assert!(sender.next_chunk(30, 1, 1, 0).is_err());
+        assert_eq!(sender.probe(1, 1, 0).offset, 0, "nothing counts as sent");
     }
 
     #[test]
@@ -478,13 +576,13 @@ mod tests {
     fn a_chunk_is_recognised_as_belonging_to_the_transfer_in_progress() {
         let assembler = SnapshotAssembler::start(7, 2, 100).unwrap();
         let same = SnapshotSender::new(7, 2, bytes(100), 1)
-            .next_chunk(10, 1, 1, 0)
+            .next_chunk_ok(10, 1, 1, 0)
             .unwrap();
         let other_index = SnapshotSender::new(8, 2, bytes(100), 1)
-            .next_chunk(10, 1, 1, 0)
+            .next_chunk_ok(10, 1, 1, 0)
             .unwrap();
         let other_len = SnapshotSender::new(7, 2, bytes(101), 1)
-            .next_chunk(10, 1, 1, 0)
+            .next_chunk_ok(10, 1, 1, 0)
             .unwrap();
         assert!(assembler.is_receiving(&same));
         assert!(!assembler.is_receiving(&other_index));

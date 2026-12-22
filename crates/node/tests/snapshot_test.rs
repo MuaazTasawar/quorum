@@ -520,3 +520,84 @@ async fn a_follower_behind_a_new_leaders_compacted_log_is_caught_up_from_a_snaps
         Some(b"fine".to_vec())
     );
 }
+
+/// The partial snapshot file in node `id`'s directory, and how much it holds.
+fn stored_part(cluster: &TestCluster, id: NodeId) -> Option<u64> {
+    std::fs::read_dir(cluster.node_dir(id))
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .and_then(|e| std::fs::metadata(e.path()).ok())
+        .map(|m| m.len())
+}
+
+#[tokio::test]
+async fn a_follower_that_crashes_mid_transfer_finishes_the_same_snapshot_after_a_restart() {
+    // The leader trims its log without waiting for a member that is silent and holds back
+    // more than a kilobyte of it, so that member can only come back by snapshot.
+    let limits = node::config::Limits {
+        max_lag_bytes: 1_000,
+        ..Default::default()
+    };
+    let mut cluster =
+        TestCluster::start_with_snapshot_chunks_and_limits(&[1, 2, 3], (5, 0, 1024), limits);
+    let all = [1, 2, 3];
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    write(&cluster, &all, "warmup", "1").await;
+    let follower = all.into_iter().find(|&id| id != leader).unwrap();
+    let others: Vec<NodeId> = all.into_iter().filter(|&id| id != follower).collect();
+    cluster.crash(follower).await;
+    let big = "x".repeat(8 * 1024);
+    for i in 0..150 {
+        write(&cluster, &others, &format!("key-{i}"), &format!("{i}{big}")).await;
+    }
+    // It waits for the member to count as silent (five election timeouts) first.
+    cluster
+        .wait_until(SETTLE * 3, "the leader to trim its log", |c| {
+            c.snapshot(leader).log_base > 50
+        })
+        .await;
+
+    // It comes back and a snapshot of over a megabyte starts to arrive in 1 KiB pieces...
+    cluster.restart(follower).await;
+    cluster
+        .wait_until(SETTLE, "part of the snapshot to be stored", |c| {
+            stored_part(c, follower).is_some_and(|len| len > 0)
+        })
+        .await;
+    // ...and it is cut off and crashes part way through.
+    cluster.cut_link(leader, follower);
+    cluster.crash(follower).await;
+    let stored = stored_part(&cluster, follower).expect("the part is on disk");
+    assert!(
+        cluster.snapshot(leader).last_applied > 100,
+        "the snapshot is large"
+    );
+
+    cluster.restart(follower).await;
+    assert_eq!(
+        stored_part(&cluster, follower),
+        Some(stored),
+        "a restart keeps what was received"
+    );
+    cluster.heal();
+    cluster
+        .wait_until(SETTLE, "the follower to be brought up to date", |c| {
+            c.snapshot(follower).last_applied == c.snapshot(leader).last_applied
+        })
+        .await;
+    assert!(cluster.snapshot(follower).snapshots_installed >= 1);
+    assert_eq!(stored_part(&cluster, follower), None);
+    // What it holds is the leader's state, byte for byte where it counts.
+    cluster.isolate(leader);
+    let survivors = [
+        follower,
+        others.into_iter().find(|&id| id != leader).unwrap(),
+    ];
+    for i in (0..150).step_by(7) {
+        assert_eq!(
+            read(&cluster, &survivors, &format!("key-{i}")).await,
+            Some(format!("{i}{big}").into_bytes())
+        );
+    }
+}

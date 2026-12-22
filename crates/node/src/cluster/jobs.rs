@@ -26,7 +26,7 @@ pub(super) enum JobResult {
         took: std::time::Duration,
     },
     /// The snapshot file was read (and checked) to send it to followers.
-    Loaded(Result<(SnapshotMetadata, Vec<u8>), String>),
+    Loaded(Result<(SnapshotMetadata, storage::SnapshotFile), String>),
     /// A snapshot from the leader was checked, decoded and written under a temporary name.
     Received(Result<ReceivedSnapshot, String>),
     /// State that was replaced has been freed.

@@ -120,6 +120,8 @@ impl Persistence {
                 s.metadata.last_included_term,
             )
         });
+        // A snapshot that was being received and is no newer than this one is of no use.
+        crate::snapshot_file::remove_partials_through(&dir, base_index);
 
         let WalRecovery {
             mut entries,
@@ -429,6 +431,25 @@ mod tests {
         assert_eq!(recovered.entries[1].command, b"b".to_vec());
         assert_eq!(recovered.hard_state.current_term, 3);
         assert_eq!(recovered.hard_state.voted_for, Some(2));
+    }
+
+    #[test]
+    fn a_partial_snapshot_the_stored_snapshot_covers_is_removed_at_startup() {
+        let dir = TestDir::new();
+        {
+            let mut p = Persistence::open(&dir.0).unwrap().persistence;
+            for i in 1..=6 {
+                p.append(&entry(1, i, "x")).unwrap();
+            }
+            p.save_snapshot_only(meta(6, 1), &KvStore::new()).unwrap();
+        }
+        let older = dir.0.join("snapshot.5-1-100.part");
+        let newer = dir.0.join("snapshot.9-1-100.part");
+        std::fs::write(&older, [1; 10]).unwrap();
+        std::fs::write(&newer, [1; 10]).unwrap();
+        Persistence::open(&dir.0).unwrap();
+        assert!(!older.exists());
+        assert!(newer.exists(), "it may still be resumed");
     }
 
     #[test]

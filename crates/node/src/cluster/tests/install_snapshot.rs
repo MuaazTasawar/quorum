@@ -943,3 +943,201 @@ fn snapshot_files(dir: &TestDir) -> Vec<String> {
         .filter(|name| name.contains("snap"))
         .collect()
 }
+
+// ---- received into a file, and resumed ------------------------------------------
+
+/// How many bytes of a snapshot being received are stored, if one is.
+fn stored_part(dir: &TestDir) -> Option<u64> {
+    std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap())
+        .find(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        // Asked of the file itself: a listing's size can lag behind a file that is open.
+        .map(|e| std::fs::metadata(e.path()).unwrap().len())
+}
+
+/// Delivers `bytes[from..]` in chunks of `size` and returns the answers.
+fn send_rest(
+    cluster: &mut Cluster,
+    outputs: &mut Outputs,
+    bytes: &[u8],
+    from: usize,
+    size: usize,
+) -> Vec<InstallSnapshotResponse> {
+    let total = bytes.len() as u64;
+    let mut offset = from;
+    while offset < bytes.len() {
+        let end = (offset + size).min(bytes.len());
+        cluster.handle_rpc(
+            2,
+            chunk_from_leader(
+                1,
+                9,
+                1,
+                offset as u64,
+                total,
+                &bytes[offset..end],
+                end == bytes.len(),
+            ),
+        );
+        offset = end;
+    }
+    run_jobs(cluster);
+    install_responses(outputs, 2)
+}
+
+fn some_snapshot() -> Vec<u8> {
+    let keys: Vec<(String, String)> = (0..20).map(|i| (format!("k{i}"), "v".repeat(20))).collect();
+    let keys: Vec<(&str, &str)> = keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    snapshot_bytes(9, 1, &[(1, ""), (2, ""), (3, "")], &keys)
+}
+
+/// A follower holding the first 60 bytes of `bytes`.
+fn holding_sixty(dir: &TestDir, bytes: &[u8]) -> (Cluster, Outputs) {
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    let total = bytes.len() as u64;
+    cluster.handle_rpc(2, chunk_from_leader(1, 9, 1, 0, total, &bytes[..30], false));
+    cluster.handle_rpc(
+        2,
+        chunk_from_leader(1, 9, 1, 30, total, &bytes[30..60], false),
+    );
+    assert_eq!(
+        install_responses(&mut outputs, 2)
+            .last()
+            .unwrap()
+            .next_offset,
+        60
+    );
+    (cluster, outputs)
+}
+
+#[test]
+fn a_snapshot_being_received_is_stored_in_a_file_as_it_arrives() {
+    let dir = TestDir::new();
+    let bytes = some_snapshot();
+    let (_cluster, _outputs) = holding_sixty(&dir, &bytes);
+    let name = format!("snapshot.9-1-{}.part", bytes.len());
+    assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes[..60]);
+}
+
+#[test]
+fn a_node_restarted_mid_transfer_carries_on_from_what_it_stored() {
+    let dir = TestDir::new();
+    let bytes = some_snapshot();
+    let (cluster, _outputs) = holding_sixty(&dir, &bytes);
+    drop(cluster);
+
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    // The leader carries on where it was, past what reached this node.
+    let total = bytes.len() as u64;
+    cluster.handle_rpc(
+        2,
+        chunk_from_leader(1, 9, 1, 90, total, &bytes[90..120], false),
+    );
+    let answer = install_responses(&mut outputs, 2).remove(0);
+    assert_eq!(answer.next_offset, 60, "from what is stored, not from 0");
+
+    let answers = send_rest(&mut cluster, &mut outputs, &bytes, 60, 40);
+    assert!(answers.last().unwrap().installed);
+    assert_eq!(
+        cluster.kv_store.get("k7"),
+        Some(&"v".repeat(20).into_bytes())
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join(storage::SNAPSHOT_FILE)).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        stored_part(&dir),
+        None,
+        "the partial file became the snapshot"
+    );
+}
+
+#[test]
+fn a_new_transfer_of_the_same_file_carries_on_from_what_is_stored() {
+    let dir = TestDir::new();
+    let bytes = some_snapshot();
+    let (mut cluster, mut outputs) = holding_sixty(&dir, &bytes);
+    // A new leader, or the same one starting again: the first chunk carries the header.
+    let total = bytes.len() as u64;
+    cluster.handle_rpc(2, chunk_from_leader(1, 9, 1, 0, total, &bytes[..30], false));
+    assert_eq!(install_responses(&mut outputs, 2).remove(0).next_offset, 60);
+    assert!(
+        send_rest(&mut cluster, &mut outputs, &bytes, 60, 40)
+            .last()
+            .unwrap()
+            .installed
+    );
+}
+
+#[test]
+fn a_first_chunk_too_short_to_show_it_is_the_same_file_starts_over() {
+    let dir = TestDir::new();
+    let bytes = some_snapshot();
+    let (mut cluster, mut outputs) = holding_sixty(&dir, &bytes);
+    let total = bytes.len() as u64;
+    // Ten bytes do not reach past the header, which holds the checksum.
+    cluster.handle_rpc(2, chunk_from_leader(1, 9, 1, 0, total, &bytes[..10], false));
+    assert_eq!(install_responses(&mut outputs, 2).remove(0).next_offset, 10);
+    assert_eq!(stored_part(&dir), Some(10));
+}
+
+#[test]
+fn an_empty_chunk_at_the_start_does_not_move_the_leader_ahead() {
+    let dir = TestDir::new();
+    let bytes = some_snapshot();
+    let (mut cluster, mut outputs) = holding_sixty(&dir, &bytes);
+    cluster.handle_rpc(
+        2,
+        chunk_from_leader(1, 9, 1, 0, bytes.len() as u64, &[], false),
+    );
+    assert_eq!(install_responses(&mut outputs, 2).remove(0).next_offset, 0);
+    assert_eq!(stored_part(&dir), Some(60), "and keeps what it has");
+}
+
+#[test]
+fn a_leader_with_no_snapshot_open_yet_leaves_the_stored_part_alone() {
+    let dir = TestDir::new();
+    let bytes = some_snapshot();
+    let (mut cluster, mut outputs) = holding_sixty(&dir, &bytes);
+    cluster.handle_rpc(2, chunk_from_leader(1, 9, 1, 0, 0, &[], false));
+    assert_eq!(install_responses(&mut outputs, 2).remove(0).next_offset, 0);
+    assert_eq!(stored_part(&dir), Some(60));
+    assert!(cluster.incoming_snapshot.is_some());
+}
+
+#[test]
+fn a_part_of_a_snapshot_the_node_no_longer_needs_is_removed() {
+    let dir = TestDir::new();
+    let bytes = some_snapshot();
+    let (mut cluster, mut outputs) = holding_sixty(&dir, &bytes);
+    cluster.volatile.commit_index = 9; // entries reached it meanwhile
+    cluster.handle_rpc(
+        2,
+        chunk_from_leader(1, 9, 1, 60, bytes.len() as u64, &bytes[60..90], false),
+    );
+    assert!(install_responses(&mut outputs, 2).remove(0).installed);
+    assert_eq!(stored_part(&dir), None);
+    assert!(cluster.incoming_snapshot.is_none());
+}
+
+#[test]
+fn a_damaged_snapshot_leaves_nothing_behind_and_is_received_afresh() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    let bytes = some_snapshot();
+    let mut damaged = bytes.clone();
+    let near_end = damaged.len() - 3;
+    damaged[near_end] ^= 0xFF;
+    let answers = send_rest(&mut cluster, &mut outputs, &damaged, 0, 40);
+    assert!(!answers.last().unwrap().installed);
+    assert!(
+        snapshot_files(&dir).is_empty(),
+        "{:?}",
+        snapshot_files(&dir)
+    );
+
+    let answers = send_rest(&mut cluster, &mut outputs, &bytes, 0, 40);
+    assert!(answers.last().unwrap().installed);
+}

@@ -5,6 +5,7 @@ pub mod kv_store;
 pub mod lock;
 pub mod persistence;
 pub mod snapshot;
+pub mod snapshot_file;
 pub mod wal;
 
 pub use hard_state::{load_hard_state, save_hard_state, HardStateError};
@@ -21,5 +22,8 @@ pub use snapshot::{
     decode_snapshot, encode_snapshot, load_snapshot, peek_snapshot_metadata, save_snapshot,
     write_snapshot_bytes, PreparedSnapshot, SnapshotError, SnapshotMetadata, SNAPSHOT_FILE,
     SNAPSHOT_FORMAT_VERSION,
+};
+pub use snapshot_file::{
+    decode_snapshot_file, remove_partials_through, PartialSnapshot, SnapshotFile,
 };
 pub use wal::{Wal, WalError, WalFormat, WalRecovery, WAL_FORMAT_VERSION};

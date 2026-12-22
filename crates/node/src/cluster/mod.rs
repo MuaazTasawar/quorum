@@ -191,14 +191,14 @@ pub struct Cluster {
     snapshot_sends: HashMap<NodeId, SnapshotSender>,
     /// The snapshot file's bytes while any transfer is using them, shared by every
     /// follower being sent that snapshot. Dropped once no transfer needs it.
-    snapshot_cache: Option<(u64, Term, Arc<Vec<u8>>)>,
+    snapshot_cache: Option<(u64, Term, Arc<storage::SnapshotFile>)>,
     /// Leader only: members that stopped answering while holding back more log than
     /// `Limits::max_lag_bytes`. The log is trimmed without waiting for them.
     log_given_up: std::collections::HashSet<NodeId>,
     /// The snapshot file is being read, to send it.
     loading_snapshot: bool,
     /// Follower only: the snapshot being received.
-    incoming_snapshot: Option<SnapshotAssembler>,
+    incoming_snapshot: Option<snapshot::Incoming>,
     /// Follower only: the snapshot that was received in full and is being made ready.
     installing: Option<snapshot::Installing>,
     /// A snapshot of this node's own state is being written; `kv_store` is frozen meanwhile.

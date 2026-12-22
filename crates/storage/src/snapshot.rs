@@ -32,7 +32,7 @@ pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 const OLDEST_READABLE_VERSION: u32 = 1;
 
 /// magic (4) + version (4) + payload length (8) + payload CRC-32 (4).
-const HEADER_LEN: usize = 4 + 4 + 8 + 4;
+pub(crate) const HEADER_LEN: usize = 4 + 4 + 8 + 4;
 
 /// Marks the point up to which a snapshot has captured the state machine, and
 /// everything else a node needs in order to carry on without the entries it covers.
@@ -152,6 +152,19 @@ pub struct PreparedSnapshot {
 }
 
 impl PreparedSnapshot {
+    /// A complete snapshot file already on the disk (synced), at `path`.
+    pub(crate) fn from_complete_file(path: PathBuf) -> Self {
+        Self {
+            tmp_path: path,
+            adopted: false,
+        }
+    }
+
+    /// Where the file is until it is adopted.
+    pub fn path(&self) -> &Path {
+        &self.tmp_path
+    }
+
     /// Writes a snapshot of `state` for the snapshot file `path`. The state is encoded straight
     /// into the file, so nothing but a write buffer is held in memory for it. The file is the
     /// same, byte for byte, as [`encode_snapshot`] would give.
@@ -243,12 +256,12 @@ pub(crate) fn remove_leftovers(dir: &Path) {
 /// Left to itself the system collects hundreds of megabytes in memory and writes them out in one
 /// go, and the node's log, which has to reach the same disk before a write is acknowledged, waits
 /// behind all of it. This way it never waits behind more than one piece.
-struct SteadyWriter<'a> {
+pub(crate) struct SteadyWriter<'a> {
     file: &'a mut File,
     unsynced: usize,
 }
 
-const SYNC_EVERY: usize = 4 << 20;
+pub(crate) const SYNC_EVERY: usize = 4 << 20;
 
 impl<'a> SteadyWriter<'a> {
     fn new(file: &'a mut File) -> Self {
@@ -311,9 +324,17 @@ pub fn save_snapshot(
     write_snapshot_bytes(path, &encode_snapshot(&metadata, state)?)
 }
 
-/// Checks the header and checksum of snapshot file bytes and returns the format version
-/// and the payload.
-fn verified_payload(bytes: &[u8]) -> Result<(u32, &[u8]), SnapshotError> {
+/// What a snapshot file's header says: its format version, and the length and checksum of
+/// the payload after it.
+pub(crate) struct Header {
+    pub version: u32,
+    pub payload_len: u64,
+    pub payload_crc: u32,
+}
+
+/// Reads a snapshot file's header. Anything shorter than a header, or without the magic
+/// number, is not a snapshot; a version this build does not read is refused.
+pub(crate) fn parse_header(bytes: &[u8]) -> Result<Header, SnapshotError> {
     if bytes.len() < HEADER_LEN || bytes[..4] != MAGIC {
         return Err(SnapshotError::BadMagic);
     }
@@ -324,31 +345,50 @@ fn verified_payload(bytes: &[u8]) -> Result<(u32, &[u8]), SnapshotError> {
             supported: SNAPSHOT_FORMAT_VERSION,
         });
     }
-    let expected_len = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
-    let expected_crc = u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes"));
+    Ok(Header {
+        version,
+        payload_len: u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")),
+        payload_crc: u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes")),
+    })
+}
+
+/// Checks the header and checksum of snapshot file bytes and returns the format version
+/// and the payload.
+fn verified_payload(bytes: &[u8]) -> Result<(u32, &[u8]), SnapshotError> {
+    let header = parse_header(bytes)?;
     let payload = &bytes[HEADER_LEN..];
-    if payload.len() as u64 != expected_len {
+    if payload.len() as u64 != header.payload_len {
         return Err(SnapshotError::Truncated {
-            expected: expected_len,
+            expected: header.payload_len,
             found: payload.len() as u64,
         });
     }
-    if crc32(payload) != expected_crc {
+    if crc32(payload) != header.payload_crc {
         return Err(SnapshotError::ChecksumMismatch);
     }
-    Ok((version, payload))
+    Ok((header.version, payload))
 }
 
 /// Decodes snapshot file bytes, refusing anything damaged, truncated or of an
 /// unsupported version.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
-    match verified_payload(bytes)? {
-        (1, payload) => {
-            let decoded: SnapshotPayloadV1 = bincode::deserialize(payload)?;
+    let (version, payload) = verified_payload(bytes)?;
+    decode_payload(version, payload)
+}
+
+/// Decodes a payload of the given format version from `reader`, which must already have been
+/// checked against the header's checksum: nothing else stands between damage and the decoder.
+pub(crate) fn decode_payload(
+    version: u32,
+    reader: impl std::io::Read,
+) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
+    match version {
+        1 => {
+            let decoded: SnapshotPayloadV1 = bincode::deserialize_from(reader)?;
             Ok((decoded.metadata, KvStore::from_data(decoded.state.data)))
         }
-        (2, payload) => {
-            let decoded: SnapshotPayloadV2 = bincode::deserialize(payload)?;
+        2 => {
+            let decoded: SnapshotPayloadV2 = bincode::deserialize_from(reader)?;
             let sessions = decoded
                 .state
                 .sessions
@@ -368,8 +408,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(SnapshotMetadata, KvStore), Snap
                 KvStore::from_untimed(decoded.state.data, sessions),
             ))
         }
-        (_, payload) => {
-            let decoded: SnapshotPayload = bincode::deserialize(payload)?;
+        _ => {
+            let decoded: SnapshotPayload = bincode::deserialize_from(reader)?;
             Ok((decoded.metadata, decoded.state))
         }
     }
@@ -399,7 +439,7 @@ pub fn load_snapshot(
     if !path.exists() {
         return Ok(None);
     }
-    decode_snapshot(&std::fs::read(path)?).map(Some)
+    crate::snapshot_file::decode_snapshot_file(path).map(Some)
 }
 
 #[cfg(test)]

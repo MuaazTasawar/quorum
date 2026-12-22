@@ -549,6 +549,26 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Docker, 5 nodes with mTLS, 8 writers, leader stopped: no write acknowledged for 1.8-2.6 s before, 0.2-0.8 s after; 8 writes
   unknown or unanswered per run before, 0 after; nothing lost either way.
 
+## Phase 48 (done): snapshots sent and received through files, resumed after a restart (816 tests, 819 on Unix)
+- raft-core: SnapshotSource trait (total_len, read_at); SnapshotSender holds Arc<dyn SnapshotSource>, next_chunk returns
+  io::Result<Option<..>> and changes nothing on a read error. SnapshotAssembler keeps only `received`; accept(offset, len,
+  done); ChunkOutcome::Complete carries no bytes; resume(.., have) (more than the size: 0) and restart().
+- storage/snapshot_file.rs: SnapshotFile::open_checked (verify = streamed CRC + exact length, then metadata) implements
+  SnapshotSource with positional reads (read_exact_at / seek_read). PartialSnapshot "snapshot.<index>-<term>-<size>.part":
+  opened not truncated (longer than the size: emptied), other parts deleted, append only at the end, continues_with(first)
+  (needs at least the 20-byte header, which holds the payload CRC), sync_due every 4 MiB (synced off the loop), complete()
+  -> PreparedSnapshot. decode_snapshot_file: verify first, then decode from the file; load_snapshot uses it.
+  Persistence::open removes parts the stored snapshot covers. Windows: an open file keeps reading the old contents when a
+  rename replaces it (checked), and a DirEntry's size can lag behind a file still open (use fs::metadata).
+- node: snapshot_cache holds Arc<SnapshotFile>; a read error stops that transfer and drops the cache. Incoming {assembler,
+  file}. A keepalive (total_len 0) touches nothing; offset 0 with a stored part: empty data -> answer 0, continues_with ->
+  answer what is stored, else start over. Logs "found part of this snapshot already stored - carrying on from it".
+- A wiped member restarted under the same id is never caught up (next_index never goes below match_index + 1): remove and
+  re-add it instead, as the README says. Found while measuring; not a bug.
+- Measured (release, 229 MB snapshot): leader +231 MB -> +3 MB during the transfer, returning node peak 490 -> 350 MB; killed
+  with 94 and 120 MB stored, it carried on from them after a restart. Mutation checks: 17 caught (one redundant bounds
+  check removed). crates/node/tests/install_snapshot_test.rs is an empty placeholder since Phase 12 (tests are elsewhere).
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -562,6 +582,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (done)
 44 bounded log for a dead member (done) | 45 certificate expiry metric and alerts (done)
 46 phases 41-45 on Docker Compose, clean stop on SIGTERM (done) | 47 leadership handover on stop (done)
+48 snapshots sent and received through files, resumed after a restart (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -621,7 +642,6 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Process-local counters reset on restart; use rate()/increase(). Leader-only per-peer metrics move with leadership.
 
 ## Known limitations (roadmap)
-A slow but live member holds the leader's log back without limit; a snapshot is held fully in memory while being sent or
-received (1 GiB cap) and a transfer interrupted by a restart starts over;
+A slow but live member holds the leader's log back without limit; the state must fit in memory (snapshots up to 1 GiB);
 a leader that is killed (not stopped) still leaves the others to wait out an election timeout.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

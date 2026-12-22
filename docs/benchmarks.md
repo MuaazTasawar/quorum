@@ -136,6 +136,22 @@ Before, every write sent the stopped follower all it was missing once more, and 
 leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
 the message never arrived.
 
+## Results: a snapshot sent through files
+
+One of three nodes stopped while 5000 values of 60 KB are written (a 229 MB snapshot), then started again and sent the
+snapshot. Release builds on this machine, Phase 47 against Phase 48. Memory is private bytes, sampled every 50 ms.
+
+| | Before | After |
+|---|---:|---:|
+| Leader memory during the transfer | +231 MB | **+3 MB** |
+| Returning node, peak | 490 MB | **350 MB** (the state alone) |
+| Returning node killed with part of the snapshot stored, then restarted | starts from 0 | **carries on** from 98.6 and 125.8 MB of 240 MB |
+
+- Before, the leader read the whole file into memory to send it, and the follower collected every chunk in memory before
+  decoding it. Now the leader reads each chunk from the open file and the follower writes each to a file as it arrives.
+- The transfer itself took 2-3 s over loopback; most of the 6.7-7.8 s until the node caught up is decoding and
+  installing the state, which is unchanged. Resuming saves the transfer, so it matters most over a slow network.
+
 ## Results: a member that stays down
 
 One of three nodes stopped while 6400 values of 64 KiB (about 419 MB) are written over 100 keys, with a snapshot every

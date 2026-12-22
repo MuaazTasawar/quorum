@@ -5,7 +5,7 @@
 
 use super::jobs::{guarded, JobResult, ReceivedSnapshot};
 use super::*;
-use storage::PreparedSnapshot;
+use storage::{PartialSnapshot, PreparedSnapshot};
 
 /// The most chunks of a snapshot that may be on their way to a follower at once...
 const MAX_WINDOW_CHUNKS: usize = 16;
@@ -14,6 +14,29 @@ const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
 /// A peer that has not answered for this many (maximum) election timeouts counts as silent.
 const SILENT_AFTER_TIMEOUTS: u32 = 5;
+
+/// A snapshot being received from the leader: where the transfer is, and the file it is stored
+/// in as it arrives.
+pub(super) struct Incoming {
+    assembler: SnapshotAssembler,
+    file: PartialSnapshot,
+}
+
+/// Puts what was written to a file on the disk, away from the event loop when there is a
+/// runtime to do it on.
+fn sync_in_background(handle: std::io::Result<std::fs::File>) {
+    let Ok(file) = handle else { return };
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(move || {
+                let _ = file.sync_data();
+            });
+        }
+        Err(_) => {
+            let _ = file.sync_data();
+        }
+    }
+}
 
 /// A complete snapshot from the leader that is being checked, decoded and written to disk.
 pub(super) struct Installing {
@@ -235,13 +258,16 @@ impl Cluster {
             .unwrap_or(u64::MAX)
     }
 
-    /// Begins a transfer of the newest snapshot, if its bytes are at hand. They are read once
-    /// and shared by every follower being sent that snapshot, and kept for the whole transfer,
-    /// so a newer snapshot taken meanwhile cannot change what is half sent.
+    /// Begins a transfer of the newest snapshot, if its file is open. It is checked once and
+    /// shared by every follower being sent that snapshot, read a chunk at a time, and held open
+    /// for the whole transfer, so a newer snapshot taken meanwhile cannot change what is half
+    /// sent.
     fn start_snapshot_send(&self) -> Option<SnapshotSender> {
-        let (index, term, data) = self.snapshot_cache.as_ref()?;
-        (*index == self.persistence.snapshot_base())
-            .then(|| SnapshotSender::new(*index, *term, data.clone(), self.snapshot_window()))
+        let (index, term, file) = self.snapshot_cache.as_ref()?;
+        (*index == self.persistence.snapshot_base()).then(|| {
+            let source: Arc<dyn raft_core::SnapshotSource> = file.clone();
+            SnapshotSender::new(*index, *term, source, self.snapshot_window())
+        })
     }
 
     /// How many chunks may be on their way to one follower at once. A quarter of its queue at
@@ -252,8 +278,9 @@ impl Cluster {
         MAX_WINDOW_CHUNKS.min(by_bytes).min(by_queue).max(1) as u64
     }
 
-    /// Starts reading the snapshot file, unless that is already under way. Reading it also
-    /// checks it: a snapshot damaged on this disk is not sent on.
+    /// Starts opening the snapshot file, unless that is already under way. It is read all the
+    /// way through to check it (a snapshot damaged on this disk is not sent on), but not kept
+    /// in memory.
     fn load_snapshot_to_send(&mut self) {
         if self.loading_snapshot {
             return;
@@ -261,16 +288,16 @@ impl Cluster {
         self.loading_snapshot = true;
         let path = self.persistence.snapshot_path().to_path_buf();
         self.jobs.submit(Box::new(move || {
-            JobResult::Loaded(guarded(move || {
-                let bytes = std::fs::read(&path)?;
-                Ok((storage::peek_snapshot_metadata(&bytes)?, bytes))
-            }))
+            JobResult::Loaded(guarded(move || storage::SnapshotFile::open_checked(&path)))
         }));
     }
 
-    fn snapshot_loaded(&mut self, result: Result<(storage::SnapshotMetadata, Vec<u8>), String>) {
+    fn snapshot_loaded(
+        &mut self,
+        result: Result<(storage::SnapshotMetadata, storage::SnapshotFile), String>,
+    ) {
         self.loading_snapshot = false;
-        let (metadata, bytes) = match result {
+        let (metadata, file) = match result {
             Ok(loaded) => loaded,
             Err(error) => {
                 // The next heartbeat that finds a peer in need of it tries again.
@@ -284,7 +311,7 @@ impl Cluster {
         self.snapshot_cache = Some((
             metadata.last_included_index,
             metadata.last_included_term,
-            Arc::new(bytes),
+            Arc::new(file),
         ));
         let mut waiting: Vec<NodeId> = self
             .peer_outboxes
@@ -352,11 +379,19 @@ impl Cluster {
         let (term, me) = (self.persistent.current_term, self.config.id);
         let chunk_bytes = self.config.snapshot_chunk_bytes;
         let mut any = false;
-        while let Some(chunk) = self
-            .snapshot_sends
-            .get_mut(&peer_id)
-            .and_then(|sender| sender.next_chunk(chunk_bytes, term, me, seq))
-        {
+        while let Some(sender) = self.snapshot_sends.get_mut(&peer_id) {
+            let chunk = match sender.next_chunk(chunk_bytes, term, me, seq) {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    // The file is open, so this is the disk failing. Start again later from a
+                    // fresh look at the file.
+                    error!(%error, peer_id, "could not read the snapshot being sent - stopping the transfer");
+                    self.snapshot_sends.remove(&peer_id);
+                    self.snapshot_cache = None;
+                    break;
+                }
+            };
             any = true;
             let position = InstallSnapshotRequest {
                 data: Vec::new(),
@@ -429,9 +464,10 @@ impl Cluster {
         }
     }
 
-    /// Handles one chunk of a snapshot from the leader. The snapshot is assembled in
-    /// memory; once complete it is checked, decoded and written to disk by a job, and only
-    /// then installed. Until it is, the answer is "all of it is here, not installed yet".
+    /// Handles one chunk of a snapshot from the leader. Chunks are stored in a file as they
+    /// arrive; once the snapshot is complete it is checked and decoded from that file by a job,
+    /// and only then installed. Until it is, the answer is "all of it is here, not installed
+    /// yet". The file outlives a restart: a transfer of the same snapshot carries on from it.
     pub(super) fn handle_install_snapshot(&mut self, from: NodeId, req: InstallSnapshotRequest) {
         let reply = |me: &Cluster, next_offset: u64, installed: bool| {
             RpcMessage::InstallSnapshotResponse(InstallSnapshotResponse {
@@ -467,6 +503,7 @@ impl Cluster {
         // Everything this snapshot covers is already committed here.
         if req.last_included_index <= self.volatile.commit_index {
             self.incoming_snapshot = None;
+            storage::remove_partials_through(self.storage_dir(), self.volatile.commit_index);
             let answer = reply(self, req.total_len, true);
             self.send_to(from, answer);
             return;
@@ -485,50 +522,113 @@ impl Cluster {
             return;
         }
 
-        if req.offset == 0 {
-            // The start of a transfer: whatever was half received is abandoned.
-            self.incoming_snapshot = SnapshotAssembler::start(
-                req.last_included_index,
-                req.last_included_term,
-                req.total_len,
-            );
-            if self.incoming_snapshot.is_none() {
-                warn!(
-                    total_len = req.total_len,
-                    "refusing a snapshot larger than the limit"
-                );
-                let answer = reply(self, 0, false);
-                self.send_to(from, answer);
-                return;
-            }
-        } else if !self
-            .incoming_snapshot
-            .as_ref()
-            .is_some_and(|a| a.is_receiving(&req))
-        {
-            // Not part of a transfer this node knows about (it restarted, or the leader
-            // moved on to a different snapshot): ask for it from the start.
-            self.incoming_snapshot = None;
+        // A leader that has not opened its snapshot yet sends an empty chunk with no size, to
+        // show it is alive. It says nothing about any transfer.
+        if req.total_len == 0 {
             let answer = reply(self, 0, false);
             self.send_to(from, answer);
             return;
         }
 
-        let outcome = self
+        let receiving = self
             .incoming_snapshot
-            .as_mut()
-            .expect("set just above")
-            .accept(req.offset, &req.data, req.done);
+            .as_ref()
+            .is_some_and(|incoming| incoming.assembler.is_receiving(&req));
+        if !receiving {
+            self.incoming_snapshot = None;
+            match self.open_incoming(&req) {
+                Ok(Some(incoming)) => self.incoming_snapshot = Some(incoming),
+                Ok(None) => {
+                    warn!(
+                        total_len = req.total_len,
+                        "refusing a snapshot larger than the limit"
+                    );
+                    let answer = reply(self, 0, false);
+                    self.send_to(from, answer);
+                    return;
+                }
+                Err(error) => {
+                    warn!(%error, "cannot store the snapshot being received");
+                    let answer = reply(self, 0, false);
+                    self.send_to(from, answer);
+                    return;
+                }
+            }
+        }
+
+        let incoming = self.incoming_snapshot.as_mut().expect("set just above");
+        if req.offset == 0 && incoming.assembler.received() > 0 {
+            // A transfer that starts (again) while part of this snapshot is stored: from before
+            // a restart, or from an earlier leader. Carry on from it if it is the same file.
+            let have = incoming.assembler.received();
+            if req.data.is_empty() {
+                let answer = reply(self, 0, false); // nothing to compare yet: from the start
+                self.send_to(from, answer);
+                return;
+            }
+            match incoming.file.continues_with(&req.data) {
+                Ok(true) => {
+                    info!(
+                        last_included_index = req.last_included_index,
+                        have, "carrying on with a snapshot part of which is already here"
+                    );
+                    let answer = reply(self, have, false);
+                    self.send_to(from, answer);
+                    return;
+                }
+                Ok(false) => {
+                    if let Err(error) = incoming.file.restart() {
+                        warn!(%error, "cannot store the snapshot being received");
+                        self.incoming_snapshot = None;
+                        let answer = reply(self, 0, false);
+                        self.send_to(from, answer);
+                        return;
+                    }
+                    incoming.assembler.restart();
+                }
+                Err(error) => {
+                    warn!(%error, "cannot read the snapshot being received");
+                    self.incoming_snapshot = None;
+                    let answer = reply(self, 0, false);
+                    self.send_to(from, answer);
+                    return;
+                }
+            }
+        }
+
+        let outcome = incoming
+            .assembler
+            .accept(req.offset, req.data.len(), req.done);
+        if matches!(
+            outcome,
+            ChunkOutcome::Accepted { .. } | ChunkOutcome::Complete
+        ) {
+            if let Err(error) = incoming.file.append(req.offset, &req.data) {
+                // Opened afresh with the next chunk, from whatever reached the file.
+                warn!(%error, "cannot store the snapshot being received");
+                self.incoming_snapshot = None;
+                let answer = reply(self, 0, false);
+                self.send_to(from, answer);
+                return;
+            }
+            if let Some(handle) = incoming.file.sync_due() {
+                sync_in_background(handle);
+            }
+        }
         let answer = match outcome {
             ChunkOutcome::Accepted { next_offset } => reply(self, next_offset, false),
             ChunkOutcome::Misaligned { expected } => reply(self, expected, false),
             ChunkOutcome::Invalid => {
                 warn!("a snapshot chunk contradicted the transfer - starting it over");
-                self.incoming_snapshot = None;
+                if incoming.file.restart().is_err() {
+                    self.incoming_snapshot = None;
+                } else {
+                    incoming.assembler.restart();
+                }
                 reply(self, 0, false)
             }
-            ChunkOutcome::Complete(bytes) => {
-                self.incoming_snapshot = None;
+            ChunkOutcome::Complete => {
+                let Incoming { file, .. } = self.incoming_snapshot.take().expect("set above");
                 self.installing = Some(Installing {
                     index: req.last_included_index,
                     term: req.last_included_term,
@@ -536,13 +636,14 @@ impl Cluster {
                     from,
                     seq: req.seq,
                 });
-                let path = self.persistence.snapshot_path().to_path_buf();
                 self.jobs.submit(Box::new(move || {
                     JobResult::Received(guarded(move || {
-                        // Checked before anything is written.
-                        let (metadata, state) = storage::decode_snapshot(&bytes)?;
+                        // On the disk, then checked all the way through before it is decoded.
+                        // Dropped on failure, which deletes it: the next transfer starts afresh.
+                        let prepared = file.complete()?;
+                        let (metadata, state) = storage::decode_snapshot_file(prepared.path())?;
                         Ok(ReceivedSnapshot {
-                            prepared: PreparedSnapshot::write_bytes(&path, &bytes)?,
+                            prepared,
                             metadata,
                             state,
                         })
@@ -552,6 +653,39 @@ impl Cluster {
             }
         };
         self.send_to(from, answer);
+    }
+
+    /// Where this node keeps its storage.
+    fn storage_dir(&self) -> &std::path::Path {
+        self.persistence
+            .snapshot_path()
+            .parent()
+            .expect("the snapshot file is inside the storage directory")
+    }
+
+    /// The file for receiving this snapshot, with whatever of it is already stored there, or
+    /// `None` if the snapshot is larger than this node accepts (then no file is made).
+    fn open_incoming(&self, req: &InstallSnapshotRequest) -> std::io::Result<Option<Incoming>> {
+        let (index, term, total) = (
+            req.last_included_index,
+            req.last_included_term,
+            req.total_len,
+        );
+        if SnapshotAssembler::start(index, term, total).is_none() {
+            return Ok(None);
+        }
+        let file = PartialSnapshot::open(self.storage_dir(), index, term, total)?;
+        if !file.is_empty() {
+            info!(
+                last_included_index = index,
+                have = file.len(),
+                total,
+                "found part of this snapshot already stored - carrying on from it"
+            );
+        }
+        let assembler = SnapshotAssembler::resume(index, term, total, file.len())
+            .expect("the size was accepted just above");
+        Ok(Some(Incoming { assembler, file }))
     }
 
     /// A snapshot from the leader has been checked and written to disk (or could not be):

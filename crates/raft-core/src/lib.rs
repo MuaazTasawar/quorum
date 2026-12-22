@@ -26,6 +26,6 @@ pub use replication::{
 };
 pub use snapshot_transfer::{
     accept_leader_term, apply_snapshot_installed, ChunkOutcome, SnapshotAssembler, SnapshotSender,
-    MAX_SNAPSHOT_BYTES,
+    SnapshotSource, MAX_SNAPSHOT_BYTES,
 };
 pub use state::{LeaderState, NodeId, PersistentState, Role, Term, VolatileState};
