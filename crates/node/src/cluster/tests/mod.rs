@@ -16,6 +16,7 @@ mod basics;
 mod batching;
 mod elections;
 mod flow;
+mod handover;
 mod install_snapshot;
 mod membership;
 mod reads;
@@ -108,6 +109,26 @@ fn make_cluster_timed(
     connector: PeerConnector,
     election_timeout: ElectionTimeoutConfig,
 ) -> (Cluster, Outputs) {
+    let (cluster, _handle, outputs) = make_cluster_with_handle(
+        dir,
+        peer_ids,
+        read_mode,
+        limits,
+        connector,
+        election_timeout,
+    );
+    (cluster, outputs)
+}
+
+/// Like `make_cluster_timed`, keeping the handle clients reach the node through.
+fn make_cluster_with_handle(
+    dir: &Path,
+    peer_ids: &[NodeId],
+    read_mode: ReadMode,
+    limits: Limits,
+    connector: PeerConnector,
+    election_timeout: ElectionTimeoutConfig,
+) -> (Cluster, ClusterHandle, Outputs) {
     let peers = peer_ids.iter().map(|&id| (id, String::new())).collect();
     let config = NodeConfig {
         id: 1,
@@ -133,9 +154,9 @@ fn make_cluster_timed(
     }
     let (_inbox_tx, inbox_rx) = mpsc::channel(limits.channel_capacity);
     let recovered = Persistence::open(dir).expect("storage should open");
-    let (mut cluster, _handle) = Cluster::new(config, recovered, outboxes, inbox_rx, connector);
+    let (mut cluster, handle) = Cluster::new(config, recovered, outboxes, inbox_rx, connector);
     cluster.jobs = jobs::Jobs::new(jobs::Runner::ByHand);
-    (cluster, outputs)
+    (cluster, handle, outputs)
 }
 
 /// Runs the oldest snapshot job that is waiting and gives the cluster its result. Returns

@@ -24,6 +24,17 @@ impl Cluster {
     /// until the entries are durable and committed, exactly as before; batching
     /// only lets requests that arrived together share the cost of the disk sync.
     pub(super) fn handle_client_commands(&mut self, commands: Vec<ClientCommand>) {
+        // A leader that is handing over takes no new writes: the follower taking over has to
+        // catch up with a log that has stopped growing. Nothing is logged, so the writes are
+        // simply sent on to it.
+        if let Some(handover) = &self.handover {
+            for cmd in commands {
+                let _ = cmd.respond_to.send(ClientCommandResult::NotLeader {
+                    leader_hint: Some(handover.target),
+                });
+            }
+            return;
+        }
         if self.volatile.role != Role::Leader {
             for cmd in commands {
                 let _ = cmd.respond_to.send(ClientCommandResult::NotLeader {

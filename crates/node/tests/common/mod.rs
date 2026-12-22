@@ -111,6 +111,8 @@ fn spawn_link(
 struct TestNode {
     handle: ClusterHandle,
     join: JoinHandle<()>,
+    /// Asks the node to stop the way a signal does: a leader hands leadership over first.
+    stop: oneshot::Sender<()>,
 }
 
 pub struct TestCluster {
@@ -337,8 +339,11 @@ impl TestCluster {
 
         let recovered = Persistence::open(self.node_dir(id)).expect("storage should open");
         let (cluster, handle) = Cluster::new(config, recovered, peer_outboxes, inbox_rx, connector);
-        let join = tokio::spawn(cluster.run());
-        self.nodes.insert(id, TestNode { handle, join });
+        let (stop, stop_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(cluster.run_until(async move {
+            let _ = stop_rx.await;
+        }));
+        self.nodes.insert(id, TestNode { handle, join, stop });
     }
 
     // ---- membership ---------------------------------------------------------
@@ -409,6 +414,18 @@ impl TestCluster {
         let node = self.nodes.remove(&id).expect("node should be running");
         node.join.abort();
         let _ = node.join.await;
+        self.network.unregister(id);
+    }
+
+    /// Asks node `id` to stop as a signal would, and waits until it has: a leader first hands
+    /// leadership over. The node is then off the network, like a crashed one.
+    pub async fn stop(&mut self, id: NodeId) {
+        let node = self.nodes.remove(&id).expect("node should be running");
+        let _ = node.stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), node.join)
+            .await
+            .expect("a stopping node should be done within its handover timeout")
+            .expect("the node task should not panic");
         self.network.unregister(id);
     }
 

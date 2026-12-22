@@ -17,11 +17,12 @@
 
 use raft_core::{
     accept_leader_term, advance_commit_index, apply_snapshot_installed, build_append_entries,
-    handle_append_entries, handle_append_entries_response, handle_pre_vote, handle_request_vote,
-    start_election, ChunkOutcome, ConfigChange, ConfigHistory, ElectionTimeoutConfig,
-    InstallSnapshotRequest, InstallSnapshotResponse, LeaderState, Log, LogEntry, Membership,
-    NodeId, PersistentState, PreVoteRequest, PreVoteResponse, RequestVoteResponse, Role,
-    RpcMessage, SnapshotAssembler, SnapshotSender, Term, VolatileState, VoteTally,
+    choose_transfer_target, handle_append_entries, handle_append_entries_response, handle_pre_vote,
+    handle_request_vote, start_election, ChunkOutcome, ConfigChange, ConfigHistory,
+    ElectionTimeoutConfig, InstallSnapshotRequest, InstallSnapshotResponse, LeaderState, Log,
+    LogEntry, Membership, NodeId, PersistentState, PreVoteRequest, PreVoteResponse,
+    RequestVoteResponse, Role, RpcMessage, SnapshotAssembler, SnapshotSender, Term,
+    TimeoutNowRequest, VolatileState, VoteTally,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -128,6 +129,17 @@ fn config_change_of(command: &[u8]) -> Option<ConfigChange> {
         .and_then(|c| c.config_change())
 }
 
+/// A leader handing leadership over before it stops (Raft dissertation §3.10).
+struct Handover {
+    /// The follower that is to take over.
+    target: NodeId,
+    started: Instant,
+    /// Past this, the node stops anyway: the cluster then elects a leader the usual way.
+    deadline: Instant,
+    /// `TimeoutNow` has gone to `target`.
+    told: bool,
+}
+
 /// An in-progress pre-vote round: the term this node WOULD use, and the answers
 /// collected so far. Nothing here is persisted or visible to peers as a term
 /// change; if the round fails it simply evaporates.
@@ -206,6 +218,8 @@ pub struct Cluster {
     /// Index of the no-op this node appended when it last became leader.
     noop_index: u64,
     snapshot_tx: watch::Sender<ClusterSnapshot>,
+    /// Set once the node has been asked to stop while leading.
+    handover: Option<Handover>,
 }
 
 impl Cluster {
@@ -329,6 +343,7 @@ impl Cluster {
             heartbeat_seq: 0,
             noop_index: 0,
             snapshot_tx,
+            handover: None,
         };
 
         // The log may name members this process was not told about on startup, and
@@ -354,13 +369,60 @@ impl Cluster {
         self.election_timeout.heartbeat_interval()
     }
 
-    pub async fn run(mut self) {
+    pub async fn run(self) {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Runs the node until `stop` completes. A leader then hands leadership over to the
+    /// follower that holds the most of the log, so the cluster carries on after one round of
+    /// votes instead of an election timeout, and returns once that follower leads. Any other
+    /// node returns at once.
+    pub async fn run_until(mut self, stop: impl std::future::Future<Output = ()>) {
+        self.run_steps(stop).await;
+        self.answer_queued_requests();
+    }
+
+    /// Requests still queued when the node stops were never taken, so nothing of them is in
+    /// the log: each is told "not the leader", which a client may safely retry elsewhere,
+    /// instead of finding its reply channel closed and having to treat the write as unknown.
+    fn answer_queued_requests(&mut self) {
+        self.command_rx.close();
+        self.query_rx.close();
+        let leader_hint = self.known_leader.filter(|&id| id != self.config.id);
+        while let Ok(cmd) = self.command_rx.try_recv() {
+            let _ = cmd
+                .respond_to
+                .send(ClientCommandResult::NotLeader { leader_hint });
+        }
+        while let Ok(query) = self.query_rx.try_recv() {
+            let _ = query
+                .respond_to
+                .send(QueryResult::NotLeader { leader_hint });
+        }
+    }
+
+    async fn run_steps(&mut self, stop: impl std::future::Future<Output = ()>) {
         let mut heartbeat_ticker = tokio::time::interval(self.heartbeat_interval());
+        tokio::pin!(stop);
+        let mut stopping = false;
 
         loop {
             let election_sleep = tokio::time::sleep_until(self.election_deadline);
+            let handover_deadline = self.handover.as_ref().map(|h| h.deadline);
+            let handover_sleep =
+                tokio::time::sleep_until(handover_deadline.unwrap_or_else(Instant::now));
 
             tokio::select! {
+                () = &mut stop, if !stopping => {
+                    stopping = true;
+                    if !self.begin_handover() {
+                        return;
+                    }
+                }
+                () = handover_sleep, if handover_deadline.is_some() => {
+                    warn!("leadership was not handed over in time; stopping anyway");
+                    return;
+                }
                 Some((from, msg)) = self.inbox_rx.recv() => {
                     self.handle_rpc(from, msg);
                 }
@@ -391,6 +453,9 @@ impl Cluster {
             self.drive_admin();
             self.complete_ready_reads();
             self.publish_snapshot();
+            if self.drive_handover() {
+                return;
+            }
         }
     }
 }

@@ -86,6 +86,23 @@ A 25 s write run with 16 clients; 10 s in, the bench tool finds the leader and k
   the election. (The benchmark does not read its data back; that writes survive a leader crash is what
   `cluster_integration_test` and the linearizability-checked simulation show.)
 
+## Results: a leader that is stopped
+
+The 5-node Compose cluster with peer mutual TLS, 8 clients writing as fast as they can and following `leader_hint`.
+4 s in, the leader is stopped with `docker stop` (SIGTERM). Phase 46's build (`0919e95`) against Phase 47's, 4 runs each.
+The pause is from the last write acknowledged by the old leader to the first acknowledged by the new one.
+
+| Build | No write acknowledged for | Writes left unknown or unanswered | Acknowledged writes missing |
+|---|---:|---:|---:|
+| Before (the followers wait out an election timeout) | 1.77, 2.57, 2.02, 1.98 s | 8, 8, 8, 8 | 0 |
+| After (the leader hands over) | 0.57, 0.32, 0.82, 0.22 s | **0** | 0 |
+
+- The handover itself took 0.25-0.46 s, and 1.6 s once when the machine was busy. Every write the stopping leader
+  received was either applied or answered "not the leader" with the new leader's id, so the client simply sent it there.
+- Before, each run's 8 writes in flight were cut off: `503` with `outcome_unknown: true`, or no answer at all.
+- This machine was busy during these runs (a plain `docker stop` took 1.5-4 s, against about 1 s in Phase 46), so the
+  absolute numbers are high for both builds; the difference between them is the election timeout that is no longer waited.
+
 ## Results: writes during a snapshot
 
 What a client sees while the nodes take a snapshot of a large state, and while a new node is sent one. Before: the

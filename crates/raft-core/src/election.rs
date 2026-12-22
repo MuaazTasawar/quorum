@@ -1,9 +1,9 @@
 use crate::log::Log;
 use crate::membership::Membership;
 use crate::messages::{PreVoteRequest, PreVoteResponse, RequestVoteRequest, RequestVoteResponse};
-use crate::state::{NodeId, PersistentState, Role, VolatileState};
+use crate::state::{LeaderState, NodeId, PersistentState, Role, VolatileState};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Election timeouts must be randomized within a range so that, when a leader
 /// dies, followers don't all become candidates in the same instant and split
@@ -209,6 +209,34 @@ pub fn handle_pre_vote(
         vote_granted: granted,
         request_term: req.term,
     }
+}
+
+/// The follower a leader hands leadership over to (Raft dissertation §3.10): a voting member
+/// that answered within `window`, holding the most of the log, the lowest id among equals.
+/// `None` when there is no one to hand over to. The leader still waits until the chosen one
+/// holds the whole log before it tells it to campaign.
+pub fn choose_transfer_target(
+    leader: &LeaderState,
+    membership: &Membership,
+    self_id: NodeId,
+    now: Instant,
+    window: Duration,
+) -> Option<NodeId> {
+    membership
+        .ids()
+        .filter(|&id| id != self_id)
+        .filter(|id| {
+            leader
+                .last_ack
+                .get(id)
+                .is_some_and(|&at| now.saturating_duration_since(at) <= window)
+        })
+        .max_by_key(|id| {
+            (
+                leader.match_index.get(id).copied().unwrap_or(0),
+                std::cmp::Reverse(*id),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -449,5 +477,55 @@ mod tests {
             last_log_term: 0,
         };
         assert!(handle_request_vote(&mut persistent, &mut volatile, &log, &real).vote_granted);
+    }
+    #[test]
+    fn the_handover_goes_to_the_live_member_with_the_most_of_the_log() {
+        let membership = Membership::of_ids([1, 2, 3, 4, 5]);
+        let now = crate::clock::now();
+        let window = Duration::from_secs(2);
+        let mut leader = LeaderState::default();
+        for (id, matched) in [(2, 40), (3, 90), (4, 90), (5, 95)] {
+            leader.match_index.insert(id, matched);
+            leader.record_ack(id, now);
+        }
+        // Node 5 has the most, but it has not answered for a while.
+        leader.record_ack(5, now - Duration::from_secs(3));
+        // Node 6 has everything, but it is a learner.
+        leader.match_index.insert(6, 100);
+        leader.record_ack(6, now);
+        let chosen = choose_transfer_target(&leader, &membership, 1, now, window);
+        assert_eq!(chosen, Some(3), "3 and 4 hold the same: the lower id");
+
+        leader.record_ack(5, now);
+        assert_eq!(
+            choose_transfer_target(&leader, &membership, 1, now, window),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn there_is_no_one_to_hand_over_to_alone_or_with_only_silent_members() {
+        let now = crate::clock::now();
+        let window = Duration::from_secs(2);
+        let leader = LeaderState::default();
+        let alone = Membership::of_ids([1]);
+        assert_eq!(
+            choose_transfer_target(&leader, &alone, 1, now, window),
+            None
+        );
+        // Members that never answered this leader.
+        let three = Membership::of_ids([1, 2, 3]);
+        assert_eq!(
+            choose_transfer_target(&leader, &three, 1, now, window),
+            None
+        );
+        // The leader itself is never chosen, whatever it holds.
+        let mut leader = LeaderState::default();
+        leader.match_index.insert(1, 100);
+        leader.record_ack(1, now);
+        assert_eq!(
+            choose_transfer_target(&leader, &three, 1, now, window),
+            None
+        );
     }
 }

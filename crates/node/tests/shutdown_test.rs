@@ -39,14 +39,24 @@ impl Drop for Node {
 impl Node {
     /// A cluster of one, or with `peers` a member of a larger one.
     fn start(dir: &Path, peers: &str) -> Self {
+        Self::start_member(1, free_port(), dir, peers, "300")
+    }
+
+    fn start_member(
+        id: u64,
+        listen_port: u16,
+        dir: &Path,
+        peers: &str,
+        election_timeout_ms: &str,
+    ) -> Self {
         let port = free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_node"))
-            .env("QUORUM_NODE_ID", "1")
-            .env("QUORUM_LISTEN_ADDR", format!("127.0.0.1:{}", free_port()))
+            .env("QUORUM_NODE_ID", id.to_string())
+            .env("QUORUM_LISTEN_ADDR", format!("127.0.0.1:{listen_port}"))
             .env("QUORUM_METRICS_ADDR", format!("127.0.0.1:{port}"))
             .env("QUORUM_PEERS", peers)
             .env("QUORUM_STORAGE_DIR", dir)
-            .env("QUORUM_ELECTION_TIMEOUT_MS", "300")
+            .env("QUORUM_ELECTION_TIMEOUT_MS", election_timeout_ms)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -153,5 +163,62 @@ fn a_node_without_a_majority_stops_too() {
     let (code, took) = node.stop("TERM");
     assert_eq!(code, Some(0));
     assert!(took < Duration::from_secs(4), "took {took:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn is_leader(node: &Node) -> bool {
+    node.http("GET", "/health", "")
+        .is_some_and(|a| a.contains("\"role\":\"Leader\""))
+}
+
+#[test]
+fn a_leader_asked_to_stop_hands_over_before_an_election_timeout_could_pass() {
+    let dir = scratch_dir("handover");
+    let listen: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    // A one-second election timeout: without a handover no follower even asks for votes
+    // until a second after the leader went quiet.
+    let mut nodes: Vec<Node> = (1..=3u64)
+        .map(|id| {
+            let peers: Vec<String> = (1..=3u64)
+                .filter(|&p| p != id)
+                .map(|p| format!("{p}=127.0.0.1:{}", listen[p as usize - 1]))
+                .collect();
+            let own = dir.join(format!("node{id}"));
+            Node::start_member(id, listen[id as usize - 1], &own, &peers.join(","), "1000")
+        })
+        .collect();
+    let mut leader = None;
+    assert!(eventually(|| {
+        leader = nodes.iter().position(is_leader);
+        leader.is_some()
+    }));
+    let leader = leader.unwrap();
+    let put = nodes[leader]
+        .http("PUT", "/kv/before", r#"{"value":"v"}"#)
+        .unwrap();
+    assert!(put.contains("\"applied\":true"), "{put}");
+
+    let asked = Instant::now();
+    let (code, took) = nodes[leader].stop("TERM");
+    let mut stopped = nodes.remove(leader);
+    let mut new_leader = None;
+    assert!(eventually(|| {
+        new_leader = nodes.iter().position(is_leader);
+        new_leader.is_some()
+    }));
+    let changed_after = asked.elapsed();
+
+    assert_eq!(code, Some(0));
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert!(
+        changed_after < Duration::from_millis(1000),
+        "a new leader only after {changed_after:?}"
+    );
+    let read = nodes[new_leader.unwrap()]
+        .http("GET", "/kv/before", "")
+        .unwrap();
+    assert!(read.contains("\"found\":true"), "{read}");
+    let _ = stopped.child.wait();
+    drop(nodes);
     let _ = std::fs::remove_dir_all(&dir);
 }

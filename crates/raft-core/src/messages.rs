@@ -122,6 +122,16 @@ pub struct InstallSnapshotResponse {
     pub seq: u64,
 }
 
+/// Sent by a leader that is handing leadership over (Raft dissertation §3.10) to the follower
+/// it chose, once that follower holds the whole log: "start an election now". The follower
+/// campaigns at once, without a pre-vote and without waiting for its timer, so the cluster
+/// changes leader in one round of votes instead of after an election timeout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeoutNowRequest {
+    pub term: Term,
+    pub leader_id: NodeId,
+}
+
 /// Top-level envelope for everything sent over the wire between nodes.
 /// The `transport` crate frames and deserializes into this; raft-core only
 /// ever sees `RpcMessage` variants, never raw bytes.
@@ -140,6 +150,9 @@ pub enum RpcMessage {
     // of the wire encoding, and every node in a cluster must run the same build.
     InstallSnapshot(InstallSnapshotRequest),
     InstallSnapshotResponse(InstallSnapshotResponse),
+    /// Builds older than this one cannot read it: they close the connection, the handover
+    /// does not happen, and the cluster elects a leader the usual way.
+    TimeoutNow(TimeoutNowRequest),
 }
 
 impl RpcMessage {
@@ -155,6 +168,7 @@ impl RpcMessage {
             RpcMessage::PreVote(req) => Some(req.candidate_id),
             RpcMessage::AppendEntries(req) => Some(req.leader_id),
             RpcMessage::InstallSnapshot(req) => Some(req.leader_id),
+            RpcMessage::TimeoutNow(req) => Some(req.leader_id),
             RpcMessage::RequestVoteResponse(_)
             | RpcMessage::AppendEntriesResponse(_)
             | RpcMessage::PreVoteResponse(_)

@@ -63,6 +63,45 @@ mod tests {
     use raft_core::{RequestVoteRequest, RpcMessage};
     use std::io::Cursor;
 
+    /// The position of a variant is its number on the wire. Nodes of the previous build must
+    /// still read every message they know, so new variants only ever go at the end.
+    #[test]
+    fn every_message_keeps_its_number_on_the_wire() {
+        use raft_core::TimeoutNowRequest;
+        let number = |msg: &RpcMessage| {
+            let bytes = bincode::serialize(msg).unwrap();
+            u32::from_le_bytes(bytes[..4].try_into().unwrap())
+        };
+        assert_eq!(number(&RpcMessage::Hello(1)), 0);
+        let vote = RequestVoteRequest {
+            term: 1,
+            candidate_id: 1,
+            last_log_index: 0,
+            last_log_term: 0,
+        };
+        assert_eq!(number(&RpcMessage::RequestVote(vote)), 1);
+        let timeout_now = RpcMessage::TimeoutNow(TimeoutNowRequest {
+            term: 7,
+            leader_id: 3,
+        });
+        assert_eq!(number(&timeout_now), 9, "after InstallSnapshotResponse (8)");
+    }
+
+    #[tokio::test]
+    async fn timeout_now_round_trips_through_the_codec() {
+        use raft_core::TimeoutNowRequest;
+        let mut buf = Vec::new();
+        let msg = RpcMessage::TimeoutNow(TimeoutNowRequest {
+            term: 7,
+            leader_id: 3,
+        });
+        write_frame(&mut buf, &msg).await.unwrap();
+        match read_frame(&mut Cursor::new(buf)).await.unwrap() {
+            Some(RpcMessage::TimeoutNow(req)) => assert_eq!((req.term, req.leader_id), (7, 3)),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_snapshot_chunk_and_its_answer_round_trip_through_the_codec() {
         use raft_core::{InstallSnapshotRequest, InstallSnapshotResponse};

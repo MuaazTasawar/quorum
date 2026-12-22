@@ -532,6 +532,23 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - After: docker stop about 1 s, exit code 0; a leader stopped under 8 writers: 227 acknowledged writes all kept, the 7 cut off
   answered "unknown". shutdown_test.rs is Unix only (run in a Linux container with clippy; Windows counts 0 tests for it).
 
+## Phase 47 (done): a stopping leader hands leadership over (793 tests, 796 on Unix)
+- raft-core: RpcMessage::TimeoutNow(TimeoutNowRequest {term, leader_id}) appended at the END (wire number 9, pinned by a
+  codec test; older builds cannot decode it and drop the connection, so the handover just times out). claimed_sender covers it.
+  election::choose_transfer_target: a voting member that answered within the max election timeout, most match_index, lowest id.
+- node: Cluster::run_until(stop) (run() = run_until(pending)); main passes the signal future. On stop a leader calls
+  begin_handover (false for a follower or with no live member: return at once), refuses new writes with NotLeader{hint: target},
+  sends TimeoutNow once the target's match_index >= last index AND pending_commands is empty (so no write ends "unknown"),
+  and returns once another node is known_leader; deadline = election_timeout.max, then it stops anyway.
+- take_over: believed only in the current term from the node this one follows (never a newer term, never a leader); a voting
+  member only; begin_election directly (no pre-vote). Followers grant real votes without leader stickiness, so no flag is needed.
+- On return, answer_queued_requests closes the command and query channels and answers what is queued NotLeader: those were
+  never logged, so not StoppedMidWrite. Found on Docker: two writes queued at exit came back 503 unknown.
+- Tests: raft-core 2, cluster unit 12 (tests/handover.rs), handover_test 4, codec 2, shutdown_test 1 (3 real nodes, Unix).
+  TestCluster::stop(id) stops a node the way a signal does. Mutation checks: 17 caught (a redundant leader guard was removed).
+- Docker, 5 nodes with mTLS, 8 writers, leader stopped: no write acknowledged for 1.8-2.6 s before, 0.2-0.8 s after; 8 writes
+  unknown or unanswered per run before, 0 after; nothing lost either way.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -544,7 +561,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 38 per-record WAL checksums (done) | 39 peer certificates tied to node ids (done) | 40 snapshots off the event loop, streamed (done)
 41 bounded AppendEntries (done) | 42 certificate reload without restart (done) | 43 time-based session expiry (done)
 44 bounded log for a dead member (done) | 45 certificate expiry metric and alerts (done)
-46 phases 41-45 on Docker Compose, clean stop on SIGTERM (done)
+46 phases 41-45 on Docker Compose, clean stop on SIGTERM (done) | 47 leadership handover on stop (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -606,5 +623,5 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 ## Known limitations (roadmap)
 A slow but live member holds the leader's log back without limit; a snapshot is held fully in memory while being sent or
 received (1 GiB cap) and a transfer interrupted by a restart starts over;
-a node that is stopped while leading does not hand leadership over, so writes pause for an election timeout.
+a leader that is killed (not stopped) still leaves the others to wait out an election timeout.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

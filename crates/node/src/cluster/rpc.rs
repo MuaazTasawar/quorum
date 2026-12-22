@@ -92,6 +92,8 @@ impl Cluster {
         match msg {
             RpcMessage::Hello(_) => {} // handshake only matters at connect time
 
+            RpcMessage::TimeoutNow(req) => self.take_over(req),
+
             RpcMessage::RequestVote(req) if !self.membership.contains(req.candidate_id) => {
                 // A node that is not a voting member (a removed server that never
                 // heard, or one not yet admitted) has no business starting an

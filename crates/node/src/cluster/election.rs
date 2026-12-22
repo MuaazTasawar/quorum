@@ -163,6 +163,102 @@ impl Cluster {
         }
     }
 
+    /// Asked to stop. A leader picks the follower to take over and returns true; the event
+    /// loop then carries on until [`drive_handover`](Self::drive_handover) says it is done.
+    /// Anything else (a follower, a leader alone) has nothing to hand over: false.
+    pub(super) fn begin_handover(&mut self) -> bool {
+        if self.volatile.role != Role::Leader {
+            return false;
+        }
+        let Some(target) = choose_transfer_target(
+            &self.leader_state,
+            &self.membership,
+            self.config.id,
+            raft_core::clock::now(),
+            self.election_timeout.max,
+        ) else {
+            return false;
+        };
+        info!(
+            target,
+            "asked to stop while leading - handing leadership over"
+        );
+        let started = Instant::now();
+        self.handover = Some(Handover {
+            target,
+            started,
+            deadline: started + self.election_timeout.max,
+            told: false,
+        });
+        // The target may already hold everything.
+        self.drive_handover();
+        true
+    }
+
+    /// Moves a handover along; true once it is over. While this node leads, it waits for the
+    /// target to hold the whole log and for every write waiting on this node to be answered
+    /// (none are taken meanwhile, so that is soon), then tells the target to campaign. Writes
+    /// still waiting when this node steps down could only be told their outcome is unknown. It is over when another node
+    /// leads: this node has stepped down on the target's vote request and heard from the new
+    /// leader, so nothing is left that needs it.
+    pub(super) fn drive_handover(&mut self) -> bool {
+        let Some(handover) = self.handover.as_mut() else {
+            return false;
+        };
+        if self.volatile.role == Role::Leader {
+            let target = handover.target;
+            let caught_up = self
+                .leader_state
+                .match_index
+                .get(&target)
+                .copied()
+                .unwrap_or(0)
+                >= self.log.last_index();
+            if caught_up && self.pending_commands.is_empty() && !handover.told {
+                handover.told = true;
+                info!(
+                    target,
+                    "the chosen follower holds the whole log - telling it to take over"
+                );
+                let req = TimeoutNowRequest {
+                    term: self.persistent.current_term,
+                    leader_id: self.config.id,
+                };
+                self.send_to(target, RpcMessage::TimeoutNow(req));
+            }
+            return false;
+        }
+        match self.known_leader {
+            Some(leader) if leader != self.config.id => {
+                info!(
+                    new_leader = leader,
+                    took_ms = handover.started.elapsed().as_millis() as u64,
+                    "leadership handed over"
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The leader told this node to campaign now (it is stopping). Believed only from the node
+    /// this node follows, in this node's term: a leader only ever hands over to a follower that
+    /// has answered it in its term, so anything else is stale and is ignored. (A leader never
+    /// acts on it: it follows no one.)
+    pub(super) fn take_over(&mut self, req: TimeoutNowRequest) {
+        let from_own_leader = req.term == self.persistent.current_term
+            && self.known_leader == Some(req.leader_id)
+            && req.leader_id != self.config.id;
+        if !from_own_leader || !self.membership.contains(self.config.id) {
+            return;
+        }
+        info!(
+            leader = req.leader_id,
+            "the leader is handing over to this node - starting an election now"
+        );
+        self.begin_election();
+    }
+
     pub(super) fn become_leader(&mut self) {
         self.leader_elections_won += 1;
         info!(term = self.persistent.current_term, "became leader");

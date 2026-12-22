@@ -225,11 +225,14 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    tokio::select! {
-        // The cluster is let go between two steps, never inside one: a step does not wait.
-        signal = stop.received() => tracing::info!(signal, "asked to stop"),
-        () = cluster.run() => {}
-    }
+    // A leader hands leadership over before this returns (at most an election timeout); the
+    // cluster is let go between two steps, never inside one.
+    cluster
+        .run_until(async move {
+            let signal = stop.received().await;
+            tracing::info!(signal, "asked to stop");
+        })
+        .await;
     // Every request still waiting on the cluster has its answer now; let them reach the clients,
     // but do not wait for connections that have no reason to end.
     let _ = stop_api.send(());
