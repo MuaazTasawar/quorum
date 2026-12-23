@@ -37,6 +37,7 @@ impl Cluster {
             self.prune_abandoned_requests();
             self.tick_snapshot_sends();
             self.give_up_on_silent_peers();
+            self.find_outrun_peers();
             self.broadcast_append_entries();
         }
     }

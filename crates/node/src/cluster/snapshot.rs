@@ -147,18 +147,29 @@ impl Cluster {
     ///
     /// A leader additionally keeps everything its slowest peer, learners included,
     /// has not yet confirmed: that peer is caught up by sending it log entries, and
-    /// entries thrown away cannot be sent. Except for peers it has given up on (see
-    /// `give_up_on_silent_peers`): one dead node must not make the log grow for ever.
+    /// entries thrown away cannot be sent. Except for peers that are to be sent the snapshot
+    /// instead (see `give_up_on_silent_peers` and `find_outrun_peers`): one dead or slow node
+    /// must not make the log grow for ever.
+    ///
+    /// Trimming rewrites the log file, all of what is kept. So while a peer holds the log back,
+    /// each of its answers making a few more entries unneeded, it waits until at least half as
+    /// many entries can go as stay: otherwise a slow peer would have the file rewritten with
+    /// every answer, and slow down every write.
     pub(super) fn compact_log(&mut self) {
         let snapshot_index = self.persistence.snapshot_base();
         if snapshot_index <= self.log.base_index() {
             return;
         }
-        let mut upto = snapshot_index.saturating_sub(self.config.snapshot_retain);
+        let wanted = snapshot_index.saturating_sub(self.config.snapshot_retain);
+        let mut upto = wanted;
         if self.volatile.role == Role::Leader {
             upto = upto.min(self.slowest_peer_match());
         }
         if upto <= self.log.base_index() {
+            return;
+        }
+        let (dropped, stay) = (upto - self.log.base_index(), self.log.last_index() - upto);
+        if upto < wanted && dropped < stay.div_ceil(2) {
             return;
         }
         let kept = self.log.entries_after(upto);
@@ -196,8 +207,7 @@ impl Cluster {
     /// hold back more than `max_lag_bytes` of it. They are sent a snapshot when they return.
     ///
     /// Both conditions matter. A short outage costs the peer nothing, it is sent the entries it
-    /// missed. And a peer that answers is never given up on: if it was, one that catches up more
-    /// slowly than the log is trimmed would be sent snapshot after snapshot and never arrive.
+    /// missed. And a peer that answers is making progress; see `find_outrun_peers` for those.
     ///
     /// Also ends transfers to silent peers, so that the snapshot is not held in memory for a
     /// node that is not there. The transfer starts again when the peer does.
@@ -223,7 +233,7 @@ impl Cluster {
             let confirmed = self.leader_state.match_index.get(&id).copied().unwrap_or(0);
             if self.log_given_up.contains(&id)
                 || !self.log.holds_more_than(confirmed, wanted, limit)
-                || !self.snapshot_can_be_sent()
+                || self.sendable_snapshot_bytes().is_none()
             {
                 continue;
             }
@@ -238,21 +248,80 @@ impl Cluster {
         }
     }
 
-    /// Whether the newest snapshot is small enough to be transferred. If it is not, the log is
-    /// the only way to bring a peer up to date and must be kept for it.
-    fn snapshot_can_be_sent(&self) -> bool {
-        std::fs::metadata(self.persistence.snapshot_path())
-            .is_ok_and(|file| file.len() <= raft_core::MAX_SNAPSHOT_BYTES)
+    /// Once per heartbeat interval: finds the peers that answer but have fallen so far behind
+    /// that the log held only for them is over `max_lag_bytes` AND larger than the snapshot.
+    /// The log is then trimmed past them, so that they are sent the snapshot.
+    ///
+    /// The second condition is what makes this safe to do to a peer that is making progress:
+    /// the snapshot replaces more bytes of log than it has itself, so it is never the longer
+    /// way. A transfer that has begun is always finished, and the log after that snapshot kept
+    /// (see `slowest_peer_match`): replacing it with a newer one half way could go on for ever.
+    pub(super) fn find_outrun_peers(&mut self) {
+        let before = std::mem::take(&mut self.outrun);
+        let limit = self.config.limits.max_lag_bytes;
+        if limit == 0 {
+            return;
+        }
+        let wanted = self
+            .persistence
+            .snapshot_base()
+            .saturating_sub(self.config.snapshot_retain);
+        let peers: Vec<NodeId> = self
+            .membership
+            .ids()
+            .chain(self.learners.keys().copied())
+            .filter(|&id| id != self.config.id)
+            .collect();
+        for id in peers {
+            // 0 can also mean that a new leader does not know yet what the peer has.
+            let confirmed = self.leader_state.match_index.get(&id).copied().unwrap_or(0);
+            if confirmed == 0
+                || self.is_silent(id)
+                || self.needs_snapshot(id)
+                || !self.log.holds_more_than(confirmed, wanted, limit)
+            {
+                continue;
+            }
+            let Some(snapshot_bytes) = self.sendable_snapshot_bytes() else {
+                return;
+            };
+            if !self.log.holds_more_than(confirmed, wanted, snapshot_bytes) {
+                continue;
+            }
+            if !before.contains(&id) {
+                warn!(
+                    peer_id = id,
+                    confirmed,
+                    limit_bytes = limit,
+                    snapshot_bytes,
+                    "peer answers but is too far behind - sending it a snapshot, which is less \
+                     than the log it is missing"
+                );
+                *self.outrun_total.entry(id).or_default() += 1;
+            }
+            self.outrun.insert(id);
+        }
+    }
+
+    /// The size of the newest snapshot, if it is small enough to be transferred. If it is not,
+    /// the log is the only way to bring a peer up to date and must be kept for it.
+    fn sendable_snapshot_bytes(&self) -> Option<u64> {
+        let bytes = std::fs::metadata(self.persistence.snapshot_path())
+            .ok()?
+            .len();
+        (bytes <= raft_core::MAX_SNAPSHOT_BYTES).then_some(bytes)
     }
 
     /// The lowest index any other node (voter or learner) the log is kept for is known to
     /// hold; entries at or below it are not needed by any of them. `u64::MAX` if there are no
-    /// such nodes.
+    /// such nodes. A peer being sent a snapshot counts, so the log after that snapshot stays.
     pub(super) fn slowest_peer_match(&self) -> u64 {
         self.membership
             .ids()
             .chain(self.learners.keys().copied())
-            .filter(|&id| id != self.config.id && !self.has_given_up_on(id))
+            .filter(|&id| {
+                id != self.config.id && !self.has_given_up_on(id) && !self.outrun.contains(&id)
+            })
             .map(|id| self.leader_state.match_index.get(&id).copied().unwrap_or(0))
             .min()
             .unwrap_or(u64::MAX)
@@ -367,6 +436,8 @@ impl Cluster {
                 "peer is behind the start of the log - sending it a snapshot"
             );
             self.snapshot_sends.insert(peer_id, sender);
+            // From here on the log after this snapshot is kept for it.
+            self.outrun.remove(&peer_id);
         }
         if !self.stream_snapshot(peer_id, seq) {
             let probe = self.snapshot_sends[&peer_id].probe(term, me, seq);

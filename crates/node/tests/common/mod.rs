@@ -64,12 +64,25 @@ pub fn several_election_timeouts() -> Duration {
 #[derive(Default)]
 pub struct Network {
     blocked: Mutex<HashSet<(NodeId, NodeId)>>,
+    /// Nodes that data reaches slowly, and how many bytes a second get through to them.
+    slow: Mutex<HashMap<NodeId, u64>>,
     inboxes: Mutex<HashMap<NodeId, Inbox>>,
 }
 
 impl Network {
     fn is_blocked(&self, from: NodeId, to: NodeId) -> bool {
         self.blocked.lock().unwrap().contains(&(from, to))
+    }
+
+    /// How long a message takes to get through to `to`.
+    fn time_to_send(&self, to: NodeId, msg: &RpcMessage) -> Option<Duration> {
+        let bytes_per_second = *self.slow.lock().unwrap().get(&to)?;
+        let bytes: usize = match msg {
+            RpcMessage::AppendEntries(r) => r.entries.iter().map(|e| e.command.len()).sum(),
+            RpcMessage::InstallSnapshot(r) => r.data.len(),
+            _ => 0,
+        };
+        (bytes > 0).then(|| Duration::from_secs_f64(bytes as f64 / bytes_per_second as f64))
     }
 
     fn inbox(&self, to: NodeId) -> Option<Inbox> {
@@ -98,6 +111,9 @@ fn spawn_link(
         while let Some(msg) = rx.recv().await {
             if network.is_blocked(from, to) {
                 continue;
+            }
+            if let Some(time) = network.time_to_send(to, &msg) {
+                tokio::time::sleep(time).await;
             }
             if let Some(inbox) = network.inbox(to) {
                 // Like a real socket, waiting for room pushes back on the sender.
@@ -484,6 +500,12 @@ impl TestCluster {
     /// where a follower stops hearing its leader but can still talk to everyone.
     pub fn cut_link(&self, from: NodeId, to: NodeId) {
         self.network.blocked.lock().unwrap().insert((from, to));
+    }
+
+    /// Lets log entries and snapshots through to `id` at no more than `bytes_per_second`.
+    pub fn slow_down(&self, id: NodeId, bytes_per_second: u64) {
+        let mut slow = self.network.slow.lock().unwrap();
+        slow.insert(id, bytes_per_second);
     }
 
     /// Restores every cut link.

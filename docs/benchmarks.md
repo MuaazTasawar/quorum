@@ -136,6 +136,29 @@ Before, every write sent the stopped follower all it was missing once more, and 
 leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
 the message never arrived.
 
+## Results: a member on a slow link
+
+Three nodes, one of them reached through a proxy that lets 0.5 MB/s through. 5000 values of 64 KiB (312 MB) over 100 keys
+from 4 writers, a snapshot every 200 entries, `QUORUM_MAX_APPEND_BYTES=131072`, `QUORUM_ELECTION_TIMEOUT_MS=10000`. Release
+builds, Phase 48 against Phase 49, two runs of each, taken in turn.
+
+| | Before | After |
+|---|---:|---:|
+| Time for all the writes | 816 s, 966 s | **32 s, 33 s** |
+| Writes per second | 6.1, 5.2 | **156, 152** |
+| Slow member caught up, after the last write | 29 s, 31 s | **20 s, 20 s** |
+| Snapshots sent to the slow member | 0, 0 | 3, 3 |
+| Leader's log on disk, peak | 20 MB, 21 MB | 153 MB, 156 MB |
+| Leader memory, peak | 102 MB, 103 MB | 209 MB, 194 MB |
+
+- Before, the slow member decided how far the log could be trimmed, and each of its answers allowed a few entries more. The
+  leader rewrote its whole log file for each, on the thread that also handles writes, so the cluster ran at the slow
+  member's speed. Now it waits until at least half as many entries can go as stay.
+- That also kept the log small before: nothing could be written fast enough to fill it. The larger log and memory now are
+  the price of full speed: the 64 MiB limit, plus what is written while one snapshot is on its way.
+- With the default 1 s election timeout and 1 MiB messages the slow member, which then waits more than a second for a
+  heartbeat behind a message, took over leadership in three of four runs, on both builds.
+
 ## Results: a snapshot sent through files
 
 One of three nodes stopped while 5000 values of 60 KB are written (a 229 MB snapshot), then started again and sent the

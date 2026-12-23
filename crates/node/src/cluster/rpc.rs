@@ -64,6 +64,7 @@ impl Cluster {
         self.drop_learners();
         // Snapshot transfers are this leader's alone; the next leader starts its own.
         self.snapshot_sends.clear();
+        self.outrun.clear();
         self.snapshot_cache = None;
         if !self.pending_reads.is_empty() {
             info!(

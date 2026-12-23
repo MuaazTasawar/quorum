@@ -502,7 +502,7 @@ fn a_silent_peer_that_holds_back_too_much_log_no_longer_holds_it_back() {
     let dir = TestDir::new();
     let (mut cluster, mut outputs) = leader_with_a_lagging_peer(&dir, 50);
 
-    // It still answers: however much it holds back, the log is kept for it.
+    // It answers, and this leader does not know yet what it has: the log is kept for it.
     tick(&mut cluster);
     assert_eq!(cluster.log.base_index(), 0);
     assert!(!cluster.has_given_up_on(3));
@@ -560,8 +560,235 @@ fn the_log_is_kept_for_a_silent_peer_if_the_snapshot_is_too_large_to_send() {
         .unwrap()
         .set_len(raft_core::MAX_SNAPSHOT_BYTES + 1)
         .unwrap();
+    // That can take seconds on a slow disk: node 2 has answered meanwhile, or the leader
+    // would step down.
+    let now = raft_core::clock::now();
+    cluster.leader_state.record_ack(2, now);
     tick(&mut cluster);
     assert_eq!(cluster.log.base_index(), 0);
+}
+
+/// Commits `count` writes of `bytes` bytes to `key` with node 2, taking snapshots on the way.
+fn write_with_node_2(cluster: &mut Cluster, key: &str, bytes: usize, count: usize) {
+    for _ in 0..count {
+        let (put, _rx) = put_command_with_receiver(key, &"x".repeat(bytes));
+        cluster.handle_client_command(put);
+        let last = cluster.log.last_index();
+        ack(cluster, 2, last);
+    }
+}
+
+/// Node 1 leads 2 and 3 with snapshots at every second entry and a limit of 1000 bytes. Both
+/// have entry 2, a value of `state_bytes`; node 3 answers but confirms nothing after it.
+fn leader_with_a_slow_peer(dir: &TestDir, state_bytes: usize) -> (Cluster, Outputs) {
+    let (mut cluster, outputs) = make_cluster_in(dir.path(), &[2, 3]);
+    cluster.config.snapshot_threshold = 2;
+    cluster.config.limits.max_lag_bytes = 1_000;
+    cluster.persistent.current_term = 1;
+    cluster.become_leader();
+    ack(&mut cluster, 2, 1);
+    write_with_node_2(&mut cluster, "state", state_bytes, 1);
+    ack(&mut cluster, 3, 2);
+    (cluster, outputs)
+}
+
+/// A heartbeat interval in which node 3 answers, but has got no further.
+fn tick_answered(cluster: &mut Cluster) {
+    let now = raft_core::clock::now();
+    cluster.leader_state.record_ack(2, now);
+    cluster.leader_state.record_ack(3, now);
+    tick(cluster);
+}
+
+fn installed(cluster: &mut Cluster, from: NodeId, index: u64) {
+    let resp = InstallSnapshotResponse {
+        term: cluster.persistent.current_term,
+        next_offset: 0,
+        installed: true,
+        last_included_index: index,
+        seq: cluster.heartbeat_seq,
+    };
+    cluster.handle_rpc(from, RpcMessage::InstallSnapshotResponse(resp));
+    settle(cluster);
+}
+
+#[test]
+fn a_slow_peer_missing_more_log_than_the_snapshot_is_sent_the_snapshot() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = leader_with_a_slow_peer(&dir, 10);
+    write_with_node_2(&mut cluster, "k", 200, 10);
+    assert_eq!(cluster.log.base_index(), 2, "kept until the next heartbeat");
+    let snapshot = cluster.persistence.snapshot_base();
+    assert!(snapshot > 10);
+
+    tick_answered(&mut cluster);
+    assert_eq!(cluster.log.base_index(), snapshot, "no longer held back");
+    let shown = cluster.peer_snapshots();
+    assert_eq!(
+        shown.iter().map(|p| p.outrun_total).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert!(!shown[1].log_given_up, "that is for a silent peer");
+
+    tick_answered(&mut cluster);
+    run_jobs(&mut cluster);
+    assert_eq!(cluster.snapshot_sends[&3].last_included_index(), snapshot);
+
+    // However much is written during the transfer, what follows that snapshot is kept, and the
+    // transfer is not replaced by one of a newer snapshot.
+    for _ in 0..3 {
+        write_with_node_2(&mut cluster, "k", 200, 10);
+        tick_answered(&mut cluster);
+        run_jobs(&mut cluster);
+    }
+    assert!(cluster.persistence.snapshot_base() > snapshot + 20);
+    assert_eq!(cluster.log.base_index(), snapshot);
+    assert_eq!(cluster.snapshot_sends[&3].last_included_index(), snapshot);
+    assert_eq!(cluster.peer_snapshots()[1].outrun_total, 1);
+
+    // Installed: it goes on from the log.
+    drain(&mut outputs, 3);
+    installed(&mut cluster, 3, snapshot);
+    let sent = drain(&mut outputs, 3);
+    assert!(
+        matches!(&sent[..], [RpcMessage::AppendEntries(r), ..]
+            if r.prev_log_index == snapshot && !r.entries.is_empty()),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_slow_peer_is_sent_the_log_while_that_is_less_than_the_snapshot() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = leader_with_a_slow_peer(&dir, 20_000);
+    write_with_node_2(&mut cluster, "k", 200, 20);
+    tick_answered(&mut cluster);
+    assert_eq!(
+        cluster.log.base_index(),
+        2,
+        "over the limit, but the shorter way"
+    );
+    assert_eq!(cluster.peer_snapshots()[1].outrun_total, 0);
+
+    write_with_node_2(&mut cluster, "k", 200, 100);
+    tick_answered(&mut cluster);
+    assert_eq!(
+        cluster.log.base_index(),
+        cluster.persistence.snapshot_base()
+    );
+    assert_eq!(cluster.peer_snapshots()[1].outrun_total, 1);
+}
+
+#[test]
+fn a_peer_is_only_outrun_if_it_answers_and_the_leader_knows_what_it_has() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = leader_with_a_slow_peer(&dir, 10);
+    write_with_node_2(&mut cluster, "k", 200, 10);
+
+    // As right after an election: next to be sent the newest entry, nothing confirmed yet.
+    let last = cluster.log.last_index();
+    cluster.leader_state.match_index.insert(3, 0);
+    cluster.leader_state.next_index.insert(3, last + 1);
+    tick_answered(&mut cluster);
+    assert_eq!(cluster.log.base_index(), 2);
+
+    cluster.leader_state.match_index.insert(3, 2);
+    silence(&mut cluster, 3);
+    cluster.heartbeat_tick();
+    assert!(cluster.has_given_up_on(3));
+    assert_eq!(cluster.peer_snapshots()[1].outrun_total, 0);
+
+    // Counted once, however long it takes until the log can be trimmed.
+    let now = raft_core::clock::now();
+    cluster.leader_state.record_ack(3, now);
+    cluster.heartbeat_tick();
+    cluster.heartbeat_tick();
+    assert_eq!(cluster.peer_snapshots()[1].outrun_total, 1);
+}
+
+#[test]
+fn a_slow_peer_within_the_limit_or_without_one_keeps_its_log() {
+    for limit in [1_000_000, 0] {
+        let dir = TestDir::new();
+        let (mut cluster, _outputs) = leader_with_a_slow_peer(&dir, 10);
+        cluster.config.limits.max_lag_bytes = limit;
+        write_with_node_2(&mut cluster, "k", 200, 20);
+        tick_answered(&mut cluster);
+        assert_eq!(cluster.log.base_index(), 2, "limit {limit}");
+    }
+}
+
+#[test]
+fn the_log_is_kept_for_a_slow_peer_if_the_snapshot_is_too_large_to_send() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = leader_with_a_slow_peer(&dir, 10);
+    write_with_node_2(&mut cluster, "k", 200, 20);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(storage::SNAPSHOT_FILE))
+        .unwrap()
+        .set_len(raft_core::MAX_SNAPSHOT_BYTES + 1)
+        .unwrap();
+    tick_answered(&mut cluster);
+    assert_eq!(cluster.log.base_index(), 2);
+}
+
+#[test]
+fn a_slow_peer_does_not_have_the_log_file_rewritten_with_every_answer() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = leader_with_a_slow_peer(&dir, 10);
+    cluster.config.limits.max_lag_bytes = 0;
+    write_with_node_2(&mut cluster, "k", 10, 30);
+    assert_eq!(
+        (cluster.log.base_index(), cluster.log.last_index()),
+        (2, 32)
+    );
+
+    // At 12, 10 entries can go and 20 stay; before that, less than half as many.
+    for confirmed in 3..12 {
+        ack(&mut cluster, 3, confirmed);
+        assert_eq!(cluster.log.base_index(), 2, "at {confirmed}");
+    }
+    ack(&mut cluster, 3, 12);
+    assert_eq!(cluster.log.base_index(), 12);
+    assert_eq!(wal_indices(dir.path()), (13..=32).collect::<Vec<_>>());
+
+    // With nobody holding it back, the log is trimmed however little that saves.
+    ack(&mut cluster, 3, 32);
+    let trimmed = cluster.log.base_index();
+    assert_eq!(trimmed, cluster.persistence.snapshot_base());
+    cluster.config.snapshot_retain = 20;
+    write_with_node_2(&mut cluster, "k", 10, 22);
+    ack(&mut cluster, 3, 54);
+    assert_eq!(
+        cluster.log.base_index(),
+        cluster.persistence.snapshot_base() - 20
+    );
+}
+
+#[test]
+fn the_log_after_a_snapshot_is_kept_from_the_moment_its_transfer_starts() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs) = leader_with_a_slow_peer(&dir, 10);
+    write_with_node_2(&mut cluster, "k", 200, 10);
+    tick_answered(&mut cluster);
+    let snapshot = cluster.persistence.snapshot_base();
+    // An answer from the peer starts the transfer, before the next heartbeat.
+    let seq = cluster.heartbeat_seq;
+    cluster.send_append_entries_to(3, seq);
+    run_jobs(&mut cluster);
+    assert!(cluster.snapshot_sends.contains_key(&3));
+
+    write_with_node_2(&mut cluster, "k", 200, 10);
+    assert!(cluster.persistence.snapshot_base() > snapshot);
+    assert_eq!(cluster.log.base_index(), snapshot);
+    installed(&mut cluster, 3, snapshot);
+    write_with_node_2(&mut cluster, "k", 200, 2);
+    assert_eq!(
+        cluster.log.base_index(),
+        snapshot,
+        "nor once it is installed"
+    );
 }
 
 #[test]

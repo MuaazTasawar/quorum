@@ -206,6 +206,9 @@ pub struct PeerSnapshot {
     /// True if it has stopped answering and held back so much log that the leader no longer
     /// keeps the log for it: it will be sent a snapshot when it comes back.
     pub log_given_up: bool,
+    /// How often it fell so far behind, while answering, that it was sent a snapshot instead of
+    /// the log, since the leader's process started.
+    pub outrun_total: u64,
     /// True if it is being brought up to date and is not yet a voting member.
     pub learner: bool,
 }

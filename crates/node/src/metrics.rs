@@ -403,6 +403,18 @@ pub fn render(
                 u8::from(p.log_given_up),
             );
         }
+        e.family(
+            "quorum_peer_outrun_total",
+            "counter",
+            "Times that peer, while answering, fell so far behind that it was sent a snapshot instead of the log (leader only).",
+        );
+        for p in &snapshot.peers {
+            e.sample(
+                "quorum_peer_outrun_total",
+                &[("peer", &p.id.to_string())],
+                p.outrun_total,
+            );
+        }
     }
 
     // Only a node that uses TLS has certificates.
@@ -714,6 +726,7 @@ mod tests {
                     millis_since_ack: Some(35),
                     snapshot_transfer: false,
                     log_given_up: true,
+                    outrun_total: 0,
                     learner: false,
                 },
                 PeerSnapshot {
@@ -723,6 +736,7 @@ mod tests {
                     millis_since_ack: None,
                     snapshot_transfer: true,
                     log_given_up: false,
+                    outrun_total: 3,
                     learner: true,
                 },
             ],
@@ -853,6 +867,12 @@ mod tests {
                 Some(given_up)
             );
         }
+        for (peer, outrun) in [("2", 0.0), ("4", 3.0)] {
+            assert_eq!(
+                value_of(&s, "quorum_peer_outrun_total", &[("peer", peer)]),
+                Some(outrun)
+            );
+        }
 
         let (f, _) = parse(&render(&follower(), &HttpSnapshot::default(), &[])).unwrap();
         let per_peer = [
@@ -861,6 +881,7 @@ mod tests {
             "quorum_peer_seconds_since_ack",
             "quorum_peer_snapshot_transfer_active",
             "quorum_peer_log_given_up",
+            "quorum_peer_outrun_total",
         ];
         assert!(
             f.iter().all(|s| !per_peer.contains(&s.name.as_str())),

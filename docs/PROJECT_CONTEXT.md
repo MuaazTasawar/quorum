@@ -569,6 +569,22 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   with 94 and 120 MB stored, it carried on from them after a restart. Mutation checks: 17 caught (one redundant bounds
   check removed). crates/node/tests/install_snapshot_test.rs is an empty placeholder since Phase 12 (tests are elsewhere).
 
+## Phase 49 (done): a slow member holds back neither the log nor the writes (824 tests, 827 on Unix)
+- cluster/snapshot.rs find_outrun_peers, every heartbeat tick: a peer that answers, match_index > 0 (0 = a new leader does not
+  know yet), not already in need of a snapshot, holds_more_than(match, snapshot_base - retain) both max_lag_bytes and the
+  snapshot file's size, file <= MAX_SNAPSHOT_BYTES -> `outrun` set, skipped by slowest_peer_match, so the next compact_log
+  trims past it and it is sent the snapshot. Mark removed when the transfer starts (send_snapshot): from then on its old
+  match_index keeps the log after that snapshot. No new setting. outrun_total -> quorum_peer_outrun_total{peer}, alert
+  QuorumPeerTooSlow.
+- Bug found by measuring (older than this phase): with a slow peer as the limit of trimming, every answer from it made
+  compact_log rewrite and fsync the whole WAL on the event loop; writes ran at the slow link's speed. compact_log now waits
+  until dropped >= half of what stays, unless nobody holds the log back.
+- Measured, 0.5 MB/s link to one member, 312 MB written: 816 / 966 s -> 32 / 33 s; log peak 153 MB (limit 64 MiB + writes
+  during one transfer). A slow link needs QUORUM_MAX_APPEND_BYTES / QUORUM_ELECTION_TIMEOUT_MS to match, or the member
+  starts elections.
+- Harness: TestCluster::slow_down(id, bytes_per_second). Mutation checks: 14 caught. Flaky test fixed: extending a file to
+  1 GB can take seconds, long enough for a test leader nobody answers to step down.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -583,6 +599,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 44 bounded log for a dead member (done) | 45 certificate expiry metric and alerts (done)
 46 phases 41-45 on Docker Compose, clean stop on SIGTERM (done) | 47 leadership handover on stop (done)
 48 snapshots sent and received through files, resumed after a restart (done)
+49 a slow member holds back neither the log nor the writes (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -642,6 +659,6 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Process-local counters reset on restart; use rate()/increase(). Leader-only per-peer metrics move with leadership.
 
 ## Known limitations (roadmap)
-A slow but live member holds the leader's log back without limit; the state must fit in memory (snapshots up to 1 GiB);
+The state must fit in memory (snapshots up to 1 GiB);
 a leader that is killed (not stopped) still leaves the others to wait out an election timeout.
 The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.

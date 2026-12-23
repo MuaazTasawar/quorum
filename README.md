@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-816_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-824_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **816 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **824 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -518,7 +518,9 @@ Everything that takes time in proportion to the size of the state runs on a sepa
 - **Receiving** stores each chunk in `snapshot.<index>-<term>-<size>.part` as it arrives, so the follower does not hold the snapshot in memory either. The file outlives a restart: a node that is stopped or crashes part way through carries on from what it has, and a new transfer of the same snapshot (after the leader restarts, or from a new leader) carries on from it too, if its first chunk matches the stored header, which holds the payload's checksum. Anything else starts over. Every case is safe, because the whole file is checked against its checksum before it is used.
 - **Installing** checks the file all the way through, then decodes it from disk, on the separate thread; the checked file is renamed into place. Loading the snapshot at startup reads the file the same way. The follower answers "all of it is here, not installed yet" until the event loop has put it in place, then tells the leader at once. If the log overtook the snapshot meanwhile, or the node was elected leader, the snapshot is dropped.
 
-**A dead member does not make the log grow for ever.** Once a member has not answered for five maximum election timeouts (10 s by default) and more than `QUORUM_MAX_LAG_BYTES` of log (64 MiB by default) is being kept only for it, the leader logs a warning and trims the log anyway. When the member comes back it is sent the snapshot, then the entries after it. A short outage costs no snapshot, and a member that still answers is never given up on, however slow it is: otherwise one that catches up more slowly than the log is trimmed would be sent snapshot after snapshot. The log is also kept if the snapshot is over the 1 GiB transfer limit. No snapshot is read into memory for a member that is not answering. `quorum_peer_log_given_up{peer}` shows it in `/metrics`.
+**A dead member does not make the log grow for ever.** Once a member has not answered for five maximum election timeouts (10 s by default) and more than `QUORUM_MAX_LAG_BYTES` of log (64 MiB by default) is being kept only for it, the leader logs a warning and trims the log anyway. When the member comes back it is sent the snapshot, then the entries after it. A short outage costs no snapshot. The log is also kept if the snapshot is over the 1 GiB transfer limit. No snapshot is read into memory for a member that is not answering. `quorum_peer_log_given_up{peer}` shows it in `/metrics`.
+
+**Nor does a slow one.** A member that answers, but cannot keep up with the writes, is sent a snapshot instead of the log once the log kept for it is over `QUORUM_MAX_LAG_BYTES` **and larger than the snapshot**: from there on the snapshot is the shorter way, so the switch never costs the member time. A transfer that has begun is always finished, and the log after that snapshot is kept meanwhile, so the log is limited to that size plus what is written during one transfer. `quorum_peer_outrun_total{peer}` counts how often it happens; a member for which it keeps rising is too slow for the cluster's writes. While a member holds the log back, the log file is rewritten only when at least half as many entries can go as stay, so its answers do not slow the writes down: see [docs/benchmarks.md](docs/benchmarks.md#results-a-member-on-a-slow-link).
 
 With 100 MB of state the slowest write while a snapshot is taken went from about 3 s (long enough to lose the leader) to under 0.2 s: see [docs/benchmarks.md](docs/benchmarks.md#results-writes-during-a-snapshot).
 
@@ -787,7 +789,7 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_CATCH_UP_TIMEOUT_MS` | `20000` | How long a joining learner gets to catch up |
 | `QUORUM_SNAPSHOT_THRESHOLD` | `10000` | Snapshot after this many applied entries (`0` disables) |
 | `QUORUM_SNAPSHOT_RETAIN` | `1000` | Log entries kept behind a snapshot |
-| `QUORUM_MAX_LAG_BYTES` | `67108864` | Most log a leader keeps for a member that has stopped answering, before trimming it anyway (`0` = no limit) |
+| `QUORUM_MAX_LAG_BYTES` | `67108864` | Most log a leader keeps for a member that has stopped answering, or that answers but is too slow (then at least the size of the snapshot), before trimming it anyway (`0` = no limit) |
 | `QUORUM_SNAPSHOT_CHUNK_BYTES` | `65536` | Size of each InstallSnapshot chunk |
 | `QUORUM_SESSION_TIMEOUT_SECS` | `0` (off) | Close client sessions unused for this long (60 s to 30 days); every node must run this version first |
 | `QUORUM_TOKENS_FILE` | *(off)* | API token file; see [Security](#security) |
@@ -821,7 +823,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **816 tests** (3 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **824 tests** (3 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1103,7 +1105,7 @@ Beyond the tests themselves, every phase was checked with:
 | `simulation_test` | Seeded runs on virtual time with random faults; every history passes the linearizability checker (`common/linearizability.rs`) |
 | `backpressure_test` | Bounded queues, `Retry-After`, group commit, torn-WAL recovery |
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
-| `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes, a dead node not holding back the log |
+| `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes, a dead or slow node not holding back the log |
 | `api_test` / `sdk_test` | Status codes, binary values, key rules, SDK retries and leader tracking against a real cluster |
 | `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; idle sessions close alike on every node through snapshots and restarts |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
@@ -1208,7 +1210,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Without `QUORUM_SESSION_TIMEOUT_SECS` an idle session stays until 50,000 newer ones push it out; with it, a client idle for longer than the limit finds its session closed and must open a new one.
 - **The current snapshot format (3) is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **The state must fit in memory**, and a node installing a snapshot holds the old and the new state for a moment. Snapshot files are sent and received through the disk, but at most 1 GiB is accepted, a limit older builds also apply.
-- **A slow member still holds the leader's log back.** A member that answers but cannot keep up with the writes is never given up on, so the log grows until it catches up or is removed. A dead one holds back at most `QUORUM_MAX_LAG_BYTES`.
+- **A member on a slow link needs matching timing.** Heartbeats queue behind the log entries sent to it: if one message of `QUORUM_MAX_APPEND_BYTES` takes longer than the election timeout to arrive, the member starts elections. Lower the message size or raise `QUORUM_ELECTION_TIMEOUT_MS`.
 - **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
 - **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
 - **Local partitions are partial.** On one host, iptables cannot tell which process opened a connection and Windows Firewall ignores loopback; the Docker backend is the real partition. macOS local partitions and Windows pause are not supported.
@@ -1250,6 +1252,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] A clean stop on SIGTERM, and a rolling upgrade tried on Docker
 - [x] A stopping leader hands leadership over
 - [x] Snapshots sent and received through files, a transfer resumed after a restart
+- [x] A slow member no longer holds back the leader's log, nor slows down writes
 
 ---
 
@@ -1276,7 +1279,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **816** |
+| Tests | **824** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

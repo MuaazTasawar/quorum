@@ -262,6 +262,7 @@ impl Cluster {
         }
         self.peer_outboxes.remove(&id);
         self.snapshot_sends.remove(&id);
+        self.outrun_total.remove(&id);
         self.leader_state.next_index.remove(&id);
         self.leader_state.match_index.remove(&id);
         self.leader_state.flow.remove(&id);
@@ -273,6 +274,7 @@ impl Cluster {
         if self.learners.remove(&id).is_some() && !self.membership.contains(id) {
             self.peer_outboxes.remove(&id);
             self.snapshot_sends.remove(&id);
+            self.outrun_total.remove(&id);
             self.leader_state.next_index.remove(&id);
             self.leader_state.match_index.remove(&id);
             self.leader_state.flow.remove(&id);

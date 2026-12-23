@@ -601,3 +601,39 @@ async fn a_follower_that_crashes_mid_transfer_finishes_the_same_snapshot_after_a
         );
     }
 }
+
+#[tokio::test]
+async fn a_follower_slower_than_the_writes_does_not_hold_the_log_back_and_still_arrives() {
+    let limits = node::config::Limits {
+        max_lag_bytes: 50_000,
+        max_append_bytes: 16 * 1024,
+        ..Default::default()
+    };
+    let cluster =
+        TestCluster::start_with_snapshot_chunks_and_limits(&[1, 2, 3], (5, 0, 4096), limits);
+    let all = [1, 2, 3];
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    write(&cluster, &all, "warmup", "1").await;
+    let slow = all.into_iter().find(|&id| id != leader).unwrap();
+    // The writes below come to 2.4 MB, 48 s at this speed; the state is only 40 KB.
+    cluster.slow_down(slow, 50_000);
+    let big = "x".repeat(8 * 1024);
+    for i in 0..300 {
+        let (key, value) = (format!("key-{}", i % 5), format!("{i}{big}"));
+        write(&cluster, &all, &key, &value).await;
+    }
+    cluster
+        .wait_until(SETTLE, "the slow follower to catch up", |c| {
+            c.snapshot(slow).last_applied >= 301
+        })
+        .await;
+    let seen = cluster.snapshot(slow);
+    assert!(seen.snapshots_installed >= 1);
+    for id in cluster.leaders() {
+        assert!(cluster.snapshot(id).log_base > 200, "the log was trimmed");
+    }
+    assert_eq!(
+        read(&cluster, &all, "key-4").await,
+        Some(format!("299{big}").into_bytes())
+    );
+}

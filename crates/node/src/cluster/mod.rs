@@ -195,6 +195,11 @@ pub struct Cluster {
     /// Leader only: members that stopped answering while holding back more log than
     /// `Limits::max_lag_bytes`. The log is trimmed without waiting for them.
     log_given_up: std::collections::HashSet<NodeId>,
+    /// Leader only: members that answer, but have fallen so far behind that the snapshot is
+    /// less to send than the log. The log is trimmed past them so that they are sent it.
+    outrun: std::collections::HashSet<NodeId>,
+    /// How often that has happened to each member since this node started.
+    outrun_total: HashMap<NodeId, u64>,
     /// The snapshot file is being read, to send it.
     loading_snapshot: bool,
     /// Follower only: the snapshot being received.
@@ -331,6 +336,8 @@ impl Cluster {
             snapshot_sends: HashMap::new(),
             snapshot_cache: None,
             log_given_up: Default::default(),
+            outrun: Default::default(),
+            outrun_total: HashMap::new(),
             loading_snapshot: false,
             incoming_snapshot: None,
             installing: None,
