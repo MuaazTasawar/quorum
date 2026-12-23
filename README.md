@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-847_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-848_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **847 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **848 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -402,7 +402,7 @@ flowchart TD
     D -- no --> H["421 / is_leader=false<br/>+ leader_hint"]
     D -- yes --> M{"QUORUM_LOCAL_READS?"}
     M -- "true (opt-in)" --> V["answer from local KvStore<br/>(may be stale after a partition)"]
-    M -- "false (default)" --> RI["ReadIndex: read_index = commit_index<br/>tag the read with the next heartbeat round"]
+    M -- "false (default)" --> RI["ReadIndex: read_index = commit_index<br/>tag the read with the next heartbeat round,<br/>shared by all reads waiting for it"]
     RI --> HB["majority acknowledges that round<br/>(proves still leader)"]
     HB --> AP["wait until last_applied >= read_index"]
     AP --> V2["answer: linearizable"]
@@ -410,10 +410,12 @@ flowchart TD
 
 A new leader serves no linearizable reads until its own no-op has committed, because only then does it know the true commit index.
 
+**Reads share heartbeat rounds.** While the newest round is still unproven, reads that arrive wait for the next one, and all of them share it. A round begun for a write or by the heartbeat timer serves them too. Under load the leader therefore sends about one round per round trip, not one per batch of reads.
+
 **Reads from followers.** With `QUORUM_FOLLOWER_READS=true` a follower answers reads as well, and they are just as current. It asks the leader for its commit index; the leader answers once a heartbeat round that began after the question proves that it still leads; the follower answers its clients once it has applied that far. One question covers every read waiting at that moment, and reads that arrive while it is open wait for the next one. A read the follower cannot answer within an election timeout (no answer from the leader, or the follower is too far behind) is redirected to the leader.
 
-- **When it helps:** many reads, few writes, each node on its own server, and a leader that is short of CPU or bandwidth. With each node limited to half a core, read-only throughput rose by 29% and 53% in two runs.
-- **When it does not:** each such read costs an extra trip to the leader and waits behind the follower's own disk writes. With 10% writes, throughput fell by about 15%, and with all three nodes competing for one laptop's CPU everything got slower. That is why it is off by default: see [docs/benchmarks.md](docs/benchmarks.md#results-reads-spread-over-all-nodes).
+- **When it helps:** many reads, few writes, each node on its own server, and a leader that is short of CPU or bandwidth. With each node limited to half a core, read-only throughput rose by 43% in two runs.
+- **When it does not:** each such read costs an extra trip to the leader and waits behind the follower's own disk writes. With 10% writes, throughput fell by about 18%, and with all three nodes competing for one laptop's CPU everything got slower. That is why it is off by default: see [docs/benchmarks.md](docs/benchmarks.md#results-reads-spread-over-all-nodes).
 - **Turn it on only when every node runs this version or newer.** An older node closes the connection when it is asked.
 
 ---
@@ -833,7 +835,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **847 tests** (3 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **848 tests** (3 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1264,6 +1266,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] A stopping leader hands leadership over
 - [x] Snapshots sent and received through files, a transfer resumed after a restart
 - [x] Linearizable reads answered by followers
+- [x] Reads share heartbeat rounds
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
 ---
@@ -1291,7 +1294,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **847** |
+| Tests | **848** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

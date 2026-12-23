@@ -96,8 +96,8 @@ impl Cluster {
     /// In `Linearizable` mode the reads are parked until `complete_ready_reads` can
     /// prove two things: that a majority still recognised this node as leader
     /// after they arrived, and that this node has applied everything that was
-    /// committed when they arrived. The whole batch shares ONE heartbeat round,
-    /// which is sound because every read in it arrived before that round began. In
+    /// committed when they arrived. All reads waiting when a heartbeat
+    /// round begins share it, which is sound because they arrived before it did. In
     /// `Local` mode each is answered at once from local state.
     pub(super) fn handle_client_queries(&mut self, queries: Vec<ClientQuery>) {
         if self.volatile.role != Role::Leader {
@@ -135,13 +135,11 @@ impl Cluster {
             return;
         }
 
-        // Start a heartbeat round NOW, after every one of these reads arrived. A
-        // majority answering this round (or any later one) proves we were still
-        // the leader at a moment no earlier than their arrival. An older round
-        // would prove nothing: it could have been answered before a newer leader
-        // existed.
-        self.broadcast_append_entries();
-        let required_seq = self.heartbeat_seq;
+        // A majority answering the NEXT round (or any later one) proves we were still
+        // the leader at a moment no earlier than the arrival of these reads. A round
+        // that has already begun would prove nothing: it could have been answered
+        // before a newer leader existed.
+        let required_seq = self.heartbeat_seq + 1;
 
         for query in accepted {
             self.pending_reads.push(PendingRead {
@@ -151,14 +149,50 @@ impl Cluster {
                 required_seq,
             });
         }
+        self.start_read_round();
+    }
+
+    /// Moves every waiting read on as far as it can go. Called at the end of every event-loop
+    /// pass, after committed entries are applied.
+    pub(super) fn drive_reads(&mut self) {
+        self.start_read_round();
+        self.complete_ready_reads();
+        self.answer_proven_read_indexes();
+        self.drive_follower_reads();
+    }
+
+    /// Begins the heartbeat round that waiting reads need, their own and followers', unless the
+    /// newest round is still unproven. They then wait for that one to be settled, and every
+    /// read that has arrived by then shares the next: under load, one round per round trip
+    /// instead of one per batch of reads.
+    ///
+    /// Nothing waits for long. A round begun for any other reason, a write or the heartbeat
+    /// timer, serves them just as well, so even if the newest round is lost altogether they
+    /// have theirs within a heartbeat interval.
+    pub(super) fn start_read_round(&mut self) {
+        if self.volatile.role != Role::Leader {
+            return;
+        }
+        let newest = self.heartbeat_seq;
+        let one_is_needed = self
+            .pending_reads
+            .last()
+            .is_some_and(|r| r.required_seq > newest)
+            || self.remote_reads.values().any(|r| r.required_seq > newest);
+        if one_is_needed
+            && self
+                .leader_state
+                .has_quorum_acked(newest, self.config.id, &self.membership)
+        {
+            self.broadcast_append_entries();
+        }
     }
 
     /// Answers every waiting read that is now safe to answer. A read is safe once
     /// (1) a majority has answered a heartbeat round that began after it arrived,
     /// so leadership is proven, and (2) the state machine has applied up to the
     /// read's index, so the value it reads includes everything committed before
-    /// the read began. Called at the end of every event-loop pass, after
-    /// committed entries are applied.
+    /// the read began.
     pub(super) fn complete_ready_reads(&mut self) {
         if self.pending_reads.is_empty() || self.volatile.role != Role::Leader {
             return;

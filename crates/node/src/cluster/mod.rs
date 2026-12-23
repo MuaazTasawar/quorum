@@ -466,9 +466,7 @@ impl Cluster {
             self.apply_committed_entries();
             self.maybe_snapshot();
             self.drive_admin();
-            self.complete_ready_reads();
-            self.answer_proven_read_indexes();
-            self.drive_follower_reads();
+            self.drive_reads();
             self.publish_snapshot();
             if self.drive_handover() {
                 return;

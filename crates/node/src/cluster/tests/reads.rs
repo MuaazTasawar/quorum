@@ -60,32 +60,64 @@ fn a_read_waits_for_a_new_leaders_first_commit_even_after_leadership_is_proven()
     assert!(matches!(reply.try_recv(), Ok(QueryResult::Value(None))));
 }
 
+fn answered(reply: &mut oneshot::Receiver<QueryResult>) -> bool {
+    matches!(reply.try_recv(), Ok(QueryResult::Value(None)))
+}
+
 #[test]
-fn each_read_waits_for_its_own_round() {
+fn reads_that_arrive_during_a_round_share_the_next_one() {
     let dir = TestDir::new();
     let mut cluster = settled_leader(&dir);
+    let ask = |cluster: &mut Cluster, key: &str| {
+        let (query, reply) = read_query(key);
+        cluster.handle_client_query(query);
+        cluster.drive_reads();
+        reply
+    };
+    let mut first = ask(&mut cluster, "a");
+    assert_eq!(cluster.heartbeat_seq, 2);
+    let mut second = ask(&mut cluster, "b");
+    let mut third = ask(&mut cluster, "c");
+    // A follower's question waits with them.
+    cluster.handle_rpc(3, RpcMessage::ReadIndex(ReadIndexRequest { id: 7 }));
+    cluster.drive_reads();
+    assert_eq!(cluster.heartbeat_seq, 2, "round 2 is still open");
 
-    let (first, mut first_reply) = read_query("a");
-    cluster.handle_client_query(first); // round 2
-    let (second, mut second_reply) = read_query("b");
-    cluster.handle_client_query(second); // round 3
-
-    // Round 2 confirmed: that satisfies the first read but not the second,
-    // which only began after round 2 had already been sent.
+    // Round 2 is proven: enough for the first read only, the others came after it began.
     cluster.handle_rpc(2, append_ack(1, 2, true, 1));
-    cluster.complete_ready_reads();
-    assert!(matches!(
-        first_reply.try_recv(),
-        Ok(QueryResult::Value(None))
-    ));
-    assert!(second_reply.try_recv().is_err());
+    cluster.drive_reads();
+    assert!(answered(&mut first));
+    assert!(second.try_recv().is_err() && third.try_recv().is_err());
+    assert_eq!(cluster.remote_reads.len(), 1);
+    assert_eq!(cluster.heartbeat_seq, 3, "one round for all of them");
 
     cluster.handle_rpc(2, append_ack(1, 3, true, 1));
-    cluster.complete_ready_reads();
-    assert!(matches!(
-        second_reply.try_recv(),
-        Ok(QueryResult::Value(None))
-    ));
+    cluster.drive_reads();
+    assert!(answered(&mut second) && answered(&mut third));
+    assert!(cluster.remote_reads.is_empty());
+    assert_eq!(cluster.heartbeat_seq, 3, "nobody is waiting for another");
+}
+
+#[test]
+fn a_round_begun_for_a_write_or_by_the_timer_serves_waiting_reads_too() {
+    for by_a_write in [true, false] {
+        let dir = TestDir::new();
+        let mut cluster = settled_leader(&dir);
+        let (query, _first) = read_query("a");
+        cluster.handle_client_query(query); // round 2, whose answers are all lost
+        let (query, mut waiting) = read_query("b");
+        cluster.handle_client_query(query);
+        if by_a_write {
+            cluster.handle_client_command(put_command("k", "v"));
+        } else {
+            cluster.heartbeat_tick();
+        }
+        assert_eq!(cluster.heartbeat_seq, 3);
+        cluster.handle_rpc(2, append_ack(1, 3, true, 1));
+        cluster.drive_reads();
+        assert!(answered(&mut waiting), "by a write: {by_a_write}");
+        assert_eq!(cluster.heartbeat_seq, 3);
+    }
 }
 
 #[test]

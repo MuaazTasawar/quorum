@@ -22,9 +22,7 @@ fn follower(dir: &TestDir) -> (Cluster, Outputs) {
 /// What the event loop does after every event.
 fn pass(cluster: &mut Cluster) {
     cluster.apply_committed_entries();
-    cluster.complete_ready_reads();
-    cluster.answer_proven_read_indexes();
-    cluster.drive_follower_reads();
+    cluster.drive_reads();
 }
 
 fn ask(cluster: &mut Cluster, key: &str) -> oneshot::Receiver<QueryResult> {
@@ -266,6 +264,7 @@ fn a_leader_answers_only_after_a_majority_confirms_a_round_that_began_after_the_
     let dir = TestDir::new();
     let (mut cluster, mut outputs) = leader(&dir, true);
     question(&mut cluster, 3, 70);
+    assert_eq!(cluster.heartbeat_seq, 2, "the question begins a round");
     cluster.handle_rpc(2, append_ack(1, 1, true, 1));
     pass(&mut cluster);
     assert!(answers(&mut outputs, 3).is_empty(), "that round is older");

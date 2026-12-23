@@ -603,6 +603,15 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Measured: nodes capped at half a core, reads only 5.5k/4.7k -> 7.1k/7.1k per second; 90% reads mix 15% slower; on one shared
   laptop CPU slower throughout. The leader still pays one heartbeat round per question; sharing rounds is the next gain.
 
+## Phase 51 (done): reads share heartbeat rounds (848 tests, 851 on Unix)
+- requests.rs start_read_round: a read (own or a follower's question) is tagged required_seq = heartbeat_seq + 1, "any round
+  that begins from now on"; a round is begun only if one is needed and the newest is proven (has_quorum_acked), so the
+  waiting ones share the next. Any broadcast (write, heartbeat tick) serves them too, which also covers a lost round.
+  drive_reads = start_read_round, complete_ready_reads, answer_proven_read_indexes, drive_follower_reads; run by the event
+  loop after every event and by the unit tests.
+- Measured: reads only faster in 8 of 8 pairs (4-63%, noisy machine); 90/10 mix: reads -2%, read p50 +5%, write p50 -20%.
+  Mutation checks: 7 caught.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -619,6 +628,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 48 snapshots sent and received through files, resumed after a restart (done)
 49 a slow member holds back neither the log nor the writes (done)
 50 linearizable reads answered by followers (done)
+51 reads share heartbeat rounds (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

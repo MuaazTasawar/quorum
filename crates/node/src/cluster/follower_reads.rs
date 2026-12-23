@@ -70,7 +70,7 @@ fn redirect(reads: impl IntoIterator<Item = WaitingRead>, leader_hint: Option<No
 pub(super) struct RemoteRead {
     id: u64,
     read_index: u64,
-    required_seq: u64,
+    pub(super) required_seq: u64,
 }
 
 impl Cluster {
@@ -199,23 +199,23 @@ impl Cluster {
     }
 
     /// A follower asks for this node's commit index. The same proof as for a read of its own:
-    /// a majority must answer a heartbeat round that begins now, after the question arrived.
+    /// a majority must answer a heartbeat round that begins after the question arrived.
     pub(super) fn handle_read_index_request(&mut self, from: NodeId, req: ReadIndexRequest) {
         if self.volatile.role != Role::Leader {
             self.answer_read_index(from, req.id, None);
             return;
         }
         let read_index = self.read_index();
-        self.broadcast_append_entries();
         // A follower has one question open at a time, so a newer one replaces the older.
         self.remote_reads.insert(
             from,
             RemoteRead {
                 id: req.id,
                 read_index,
-                required_seq: self.heartbeat_seq,
+                required_seq: self.heartbeat_seq + 1,
             },
         );
+        self.start_read_round();
     }
 
     /// Leader only: answers the followers' questions for which leadership is now proven. That

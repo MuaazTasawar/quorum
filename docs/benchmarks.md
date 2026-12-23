@@ -136,6 +136,31 @@ Before, every write sent the stopped follower all it was missing once more, and 
 leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
 the message never arrived.
 
+## Results: reads that share heartbeat rounds
+
+Phase 50, where every batch of reads began a heartbeat round of its own, against Phase 51, where reads that arrive during a
+round share the next. 64 clients, 128-byte values, SSD, two runs of each, taken in turn. "Limited" means each node is held
+to half a CPU core.
+
+| Reads only | Phase 50 | Phase 51 |
+|---|---:|---:|
+| Limited, leader answers | 5,779 /s, 5,421 /s | **6,547 /s, 6,997 /s** |
+| Limited, all nodes answer | 8,152 /s, 6,970 /s | **9,372 /s, 9,978 /s** |
+| No limit, leader answers | 18,984 /s, 10,615 /s | **21,091 /s, 12,345 /s** |
+| No limit, all nodes answer | 13,194 /s, 7,647 /s | **13,720 /s, 12,479 /s** |
+
+90% reads and 10% writes, no limit, leader answers, median of six runs of each:
+
+| | Phase 50 | Phase 51 |
+|---|---:|---:|
+| Reads | 4,482 /s | 4,408 /s |
+| Read p50 | 11.7 ms | 12.3 ms |
+| Write p50 | 12.3 ms | **9.9 ms** |
+
+- The spread between runs of the same build is wide (other programs were running), but Phase 51 was ahead in all eight
+  read-only pairs. With writes in the mix reads are about even, and writes are faster.
+- One client alone sees no difference: it never has two reads to share a round.
+
 ## Results: reads spread over all nodes
 
 `QUORUM_FOLLOWER_READS=true` on the nodes and `--read-from-any-node` on the bench tool, against the default, where the
@@ -162,6 +187,7 @@ leader answers every read. 64 clients, 128-byte values, SSD, two runs of each, t
   question from a follower costs the leader a heartbeat round to all nodes.
 - **With writes in the mix it costs.** A follower read makes a trip to the leader first, and then waits behind the log entries
   its own node is still flushing to disk.
+- Measured with Phase 50; the section above has the newer read-only numbers.
 - Not measured on separate machines.
 
 ## Results: a member on a slow link
