@@ -132,6 +132,24 @@ pub struct TimeoutNowRequest {
     pub leader_id: NodeId,
 }
 
+/// Sent by a follower that has reads to answer (Raft dissertation §6.4): "what is your commit
+/// index?". `id` is echoed, so that the answer to one question is not taken for another's.
+///
+/// Carries no term: a leader answers only once a majority has confirmed it after the question
+/// arrived, and the index is then right whatever term the follower is in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadIndexRequest {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadIndexResponse {
+    pub id: u64,
+    /// Everything committed before the question arrived is at or below this index. `None` if
+    /// the node asked does not lead, or stopped leading before it could prove that it did.
+    pub read_index: Option<u64>,
+}
+
 /// Top-level envelope for everything sent over the wire between nodes.
 /// The `transport` crate frames and deserializes into this; raft-core only
 /// ever sees `RpcMessage` variants, never raw bytes.
@@ -153,6 +171,9 @@ pub enum RpcMessage {
     /// Builds older than this one cannot read it: they close the connection, the handover
     /// does not happen, and the cluster elects a leader the usual way.
     TimeoutNow(TimeoutNowRequest),
+    /// Nor these two. They are only sent by nodes with `QUORUM_FOLLOWER_READS` on.
+    ReadIndex(ReadIndexRequest),
+    ReadIndexResponse(ReadIndexResponse),
 }
 
 impl RpcMessage {
@@ -172,6 +193,8 @@ impl RpcMessage {
             RpcMessage::RequestVoteResponse(_)
             | RpcMessage::AppendEntriesResponse(_)
             | RpcMessage::PreVoteResponse(_)
+            | RpcMessage::ReadIndex(_)
+            | RpcMessage::ReadIndexResponse(_)
             | RpcMessage::InstallSnapshotResponse(_) => None,
         }
     }

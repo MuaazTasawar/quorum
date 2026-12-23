@@ -263,6 +263,7 @@ impl Cluster {
         self.peer_outboxes.remove(&id);
         self.snapshot_sends.remove(&id);
         self.outrun_total.remove(&id);
+        self.remote_reads.remove(&id);
         self.leader_state.next_index.remove(&id);
         self.leader_state.match_index.remove(&id);
         self.leader_state.flow.remove(&id);
@@ -275,6 +276,7 @@ impl Cluster {
             self.peer_outboxes.remove(&id);
             self.snapshot_sends.remove(&id);
             self.outrun_total.remove(&id);
+            self.remote_reads.remove(&id);
             self.leader_state.next_index.remove(&id);
             self.leader_state.match_index.remove(&id);
             self.leader_state.flow.remove(&id);

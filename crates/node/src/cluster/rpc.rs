@@ -61,6 +61,7 @@ impl Cluster {
             info!("lost leadership - failing the membership change that was in progress");
             let _ = pending.respond_to.send(AdminResult::LeadershipLost);
         }
+        self.refuse_read_indexes();
         self.drop_learners();
         // Snapshot transfers are this leader's alone; the next leader starts its own.
         self.snapshot_sends.clear();
@@ -94,6 +95,9 @@ impl Cluster {
             RpcMessage::Hello(_) => {} // handshake only matters at connect time
 
             RpcMessage::TimeoutNow(req) => self.take_over(req),
+
+            RpcMessage::ReadIndex(req) => self.handle_read_index_request(from, req),
+            RpcMessage::ReadIndexResponse(resp) => self.handle_read_index_response(resp),
 
             RpcMessage::RequestVote(req) if !self.membership.contains(req.candidate_id) => {
                 // A node that is not a voting member (a removed server that never

@@ -211,6 +211,7 @@ fn fast() -> ClientConfig {
         initial_backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(5),
         retry_unknown_writes: false,
+        read_from_any_node: false,
     }
 }
 
@@ -795,4 +796,42 @@ async fn running_out_of_retries_after_an_unknown_outcome_is_still_unknown() {
         "{error}"
     );
     assert_eq!(first.count(), 4, "every attempt was used");
+}
+
+fn not_leader() -> Reply {
+    json(
+        421,
+        r#"{"error":"not the leader","is_leader":false,"leader_hint":1}"#,
+    )
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_answer_reads_is_not_asked_every_time() {
+    let leader = node(vec![Reply::Bytes(b"v".to_vec())]).await;
+    let follower = node(vec![not_leader()]).await;
+    let config = ClientConfig {
+        read_from_any_node: true,
+        ..fast()
+    };
+    let client = cluster(&[&leader, &follower], config);
+    for _ in 0..10 {
+        assert_eq!(client.get("k").await.unwrap(), Some("v".to_string()));
+    }
+    assert_eq!((leader.count(), follower.count()), (10, 1));
+}
+
+/// A follower's answer says that it is one; writes must not start going to it.
+#[tokio::test]
+async fn a_follower_that_answers_a_read_is_not_taken_for_the_leader() {
+    let leader = node(vec![busy(), ok()]).await;
+    let follower = node(vec![Reply::Json {
+        status: 200,
+        headers: vec![("Quorum-Answered-By", "follower")],
+        body: "v",
+    }])
+    .await;
+    let client = cluster(&[&leader, &follower], fast());
+    assert_eq!(client.get("k").await.unwrap(), Some("v".to_string()));
+    client.put("k", "w").await.unwrap();
+    assert_eq!((leader.count(), follower.count()), (2, 1));
 }

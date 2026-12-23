@@ -303,6 +303,11 @@ pub fn render(
         snapshot.client_sessions_expired,
     );
     e.counter(
+        "quorum_follower_reads_total",
+        "Reads this process has answered while it was not the leader (QUORUM_FOLLOWER_READS).",
+        snapshot.follower_reads,
+    );
+    e.counter(
         "quorum_snapshots_taken_total",
         "Snapshots this process has taken.",
         snapshot.snapshots_taken,

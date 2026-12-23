@@ -19,18 +19,21 @@
 //! is then only reported when every retry has run out.
 
 pub mod leader_tracking;
+mod read_spreading;
 
 use leader_tracking::LeaderTracker;
 use raft_core::NodeId;
+use read_spreading::ReadSpreader;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::Url;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RAW: &str = "application/octet-stream";
 const CLIENT_ID_HEADER: &str = "quorum-client-id";
+const ANSWERED_BY_HEADER: &str = "quorum-answered-by";
 const SEQ_HEADER: &str = "quorum-seq";
 const FIRST_UNANSWERED_HEADER: &str = "quorum-first-unanswered";
 
@@ -61,6 +64,12 @@ pub struct ClientConfig {
     /// that cannot matter, for example when every write to a key carries the full value
     /// and nothing else writes it.
     pub retry_unknown_writes: bool,
+    /// Whether to spread reads over all the nodes instead of sending them to the leader.
+    ///
+    /// Reads stay just as current. It takes nodes started with `QUORUM_FOLLOWER_READS=true`; a
+    /// read that another node does not answer goes to the leader as usual, so without that
+    /// setting this only costs a wasted request now and then. Off by default.
+    pub read_from_any_node: bool,
 }
 
 impl Default for ClientConfig {
@@ -71,6 +80,7 @@ impl Default for ClientConfig {
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_secs(2),
             retry_unknown_writes: false,
+            read_from_any_node: false,
         }
     }
 }
@@ -182,6 +192,8 @@ enum Output {
 #[derive(Debug)]
 struct Raw {
     status: u16,
+    /// The answer to a read came from a node that is not the leader.
+    from_follower: bool,
     retry_after: Option<Duration>,
     body: Vec<u8>,
 }
@@ -350,6 +362,7 @@ struct SendError {
 pub struct QuorumClient {
     http: reqwest::Client,
     tracker: LeaderTracker,
+    spreader: ReadSpreader,
     config: ClientConfig,
     token: Option<Secret>,
     /// `http`, or `https` after [`QuorumClient::with_tls`].
@@ -441,6 +454,7 @@ impl QuorumClient {
             .expect("reqwest client builds with a static config");
         Self {
             http,
+            spreader: ReadSpreader::new(&nodes),
             tracker: LeaderTracker::new(nodes),
             config,
             token: None,
@@ -511,7 +525,13 @@ impl QuorumClient {
     /// does not exist.
     pub async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, ClientError> {
         check_key(key)?;
-        match self.execute(Op::Get(key.to_string()), None).await? {
+        let op = Op::Get(key.to_string());
+        if self.config.read_from_any_node {
+            if let Some(value) = self.read_from_next_node(&op).await {
+                return Ok(value);
+            }
+        }
+        match self.execute(op, None).await? {
             Output::Value(value) => Ok(value),
             _ => unreachable!("a read answers with a value"),
         }
@@ -661,6 +681,20 @@ impl QuorumClient {
         Err(ClientError::NoLeaderReachable { detail })
     }
 
+    /// Sends a read to the node whose turn it is. `None` if that gave no answer, whatever the
+    /// reason: the ordinary way, to the leader and with retries, then finds the answer or the
+    /// error to report.
+    async fn read_from_next_node(&self, op: &Op) -> Option<Option<Vec<u8>>> {
+        let (id, addr) = self.spreader.pick(Instant::now())?;
+        if let Ok(raw) = self.send(op, &addr, None).await {
+            if let Verdict::Done(Output::Value(value)) = classify(op, &raw) {
+                return Some(value);
+            }
+        }
+        self.spreader.rest(id, Instant::now());
+        None
+    }
+
     /// Runs one operation against the cluster, following redirects and retrying what is
     /// safe to retry, until it is done or it is clear that it cannot be.
     ///
@@ -704,7 +738,9 @@ impl QuorumClient {
 
                 match classify(&op, &raw) {
                     Verdict::Done(output) => {
-                        self.tracker.record_confirmed_leader(node_id);
+                        if !raw.from_follower {
+                            self.tracker.record_confirmed_leader(node_id);
+                        }
                         return Ok(output);
                     }
                     Verdict::NotLeader { hint } => {
@@ -829,6 +865,10 @@ impl QuorumClient {
                 message: e.to_string(),
             })?;
         let status = response.status().as_u16();
+        let from_follower = response
+            .headers()
+            .get(ANSWERED_BY_HEADER)
+            .is_some_and(|v| v == "follower");
         let retry_after = response
             .headers()
             .get(RETRY_AFTER)
@@ -841,6 +881,7 @@ impl QuorumClient {
         })?;
         Ok(Raw {
             status,
+            from_follower,
             retry_after,
             body: body.to_vec(),
         })
@@ -871,6 +912,7 @@ mod tests {
     fn raw(status: u16, body: &str) -> Raw {
         Raw {
             status,
+            from_follower: false,
             retry_after: None,
             body: body.as_bytes().to_vec(),
         }
@@ -922,6 +964,7 @@ mod tests {
             &get(),
             &Raw {
                 status: 200,
+                from_follower: false,
                 retry_after: None,
                 body: vec![0, 255, 7],
             },

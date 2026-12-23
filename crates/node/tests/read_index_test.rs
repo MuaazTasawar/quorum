@@ -185,3 +185,93 @@ async fn local_read_mode_still_answers_from_a_cut_off_leader() {
     // take a few hundred milliseconds.)
     assert!(body.contains("\"is_leader\":true"), "{body}");
 }
+
+/// A cluster whose followers answer reads too, its leader and one follower.
+async fn with_follower_reads() -> (TestCluster, u32, u32) {
+    let cluster = TestCluster::start_with_read_mode(&[1, 2, 3], ReadMode::AnyNode);
+    let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
+    let follower = [1, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    assert!(applied(&cluster.put(leader, "warmup", "1").await));
+    cluster
+        .wait_until(ELECTION_WAIT, "the follower to know its leader", |c| {
+            c.snapshot(follower).leader_hint == Some(leader)
+        })
+        .await;
+    (cluster, leader, follower)
+}
+
+/// Every read starts after the write before it was acknowledged, so it must see it, even
+/// though the follower asked may not have heard that it is committed.
+#[tokio::test]
+async fn a_follower_that_answers_reads_always_returns_the_latest_write() {
+    let (cluster, leader, follower) = with_follower_reads().await;
+    for i in 0..50 {
+        let written = i.to_string();
+        assert!(applied(&cluster.put(leader, "k", &written).await));
+        match cluster.get(follower, "k").await {
+            QueryResult::FollowerValue(value) => assert_eq!(value, Some(written.into_bytes())),
+            other => panic!("the follower should answer, got {other:?}"),
+        }
+    }
+    assert_eq!(cluster.snapshot(follower).follower_reads, 50);
+}
+
+#[tokio::test]
+async fn a_followers_answer_over_http_says_where_it_comes_from() {
+    let (cluster, leader, follower) = with_follower_reads().await;
+    assert!(applied(&cluster.put(leader, "k", "v").await));
+    let addr = cluster.serve_http(follower, Duration::from_secs(5)).await;
+
+    let answer = get(addr, "k", "application/json").await;
+    assert!(answer.contains("quorum-answered-by: follower"), "{answer}");
+    for part in [
+        "\"answered\":true",
+        "\"is_leader\":false",
+        "\"value\":\"v\"",
+    ] {
+        assert!(answer.contains(part), "{answer}");
+    }
+
+    let answer = get(addr, "k", "application/octet-stream").await;
+    assert!(answer.contains("quorum-answered-by: follower"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\nv"), "{answer}");
+    let missing = get(addr, "missing", "application/octet-stream").await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    assert!(
+        missing.contains("quorum-answered-by: follower"),
+        "{missing}"
+    );
+
+    // The leader's own answers do not carry the header.
+    let addr = cluster.serve_http(leader, Duration::from_secs(5)).await;
+    let answer = get(addr, "k", "application/json").await;
+    assert!(answer.contains("\"is_leader\":true"), "{answer}");
+    assert!(!answer.contains("quorum-answered-by"), "{answer}");
+}
+
+/// The whole answer to a read, head and body.
+async fn get(addr: SocketAddr, key: &str, accept: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /kv/{key} HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
+#[tokio::test]
+async fn a_cut_off_follower_redirects_reads_instead_of_answering_from_stale_state() {
+    let (cluster, leader, follower) = with_follower_reads().await;
+    assert!(applied(&cluster.put(leader, "k", "old").await));
+    cluster.isolate(follower);
+    assert!(applied(&cluster.put(leader, "k", "new").await));
+    let answer = tokio::time::timeout(ELECTION_WAIT, cluster.get(follower, "k"))
+        .await
+        .expect("the read must be answered, not left hanging");
+    assert!(
+        matches!(answer, QueryResult::NotLeader { .. }),
+        "{answer:?}"
+    );
+}

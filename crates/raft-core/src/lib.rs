@@ -16,8 +16,8 @@ pub use flow::{ReplicationFlow, MAX_APPENDS_IN_FLIGHT};
 pub use log::{BeyondLog, Log, LogEntry, SnapshotInstall};
 pub use membership::{ConfigChange, ConfigHistory, Membership};
 pub use messages::{
-    AppendEntriesRequest, AppendEntriesResponse, PreVoteRequest, PreVoteResponse,
-    RequestVoteRequest, RequestVoteResponse, RpcMessage, TimeoutNowRequest,
+    AppendEntriesRequest, AppendEntriesResponse, PreVoteRequest, PreVoteResponse, ReadIndexRequest,
+    ReadIndexResponse, RequestVoteRequest, RequestVoteResponse, RpcMessage, TimeoutNowRequest,
 };
 pub use messages::{InstallSnapshotRequest, InstallSnapshotResponse};
 pub use replication::{

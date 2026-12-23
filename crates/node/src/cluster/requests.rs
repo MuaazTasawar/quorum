@@ -83,8 +83,15 @@ impl Cluster {
         self.handle_client_queries(vec![query]);
     }
 
-    /// Handles a batch of reads. Only the (believed) leader answers; followers
-    /// redirect, same as writes.
+    /// The index a read arriving now must see. Never below this leader's own no-op: until that
+    /// entry commits, our commit index may lag what earlier leaders committed, and only the
+    /// no-op committing settles that.
+    pub(super) fn read_index(&self) -> u64 {
+        self.volatile.commit_index.max(self.noop_index)
+    }
+
+    /// Handles a batch of reads. Followers redirect, same as writes, unless they are to answer
+    /// reads too (`ReadMode::AnyNode`, see `follower_reads`).
     ///
     /// In `Linearizable` mode the reads are parked until `complete_ready_reads` can
     /// prove two things: that a majority still recognised this node as leader
@@ -94,6 +101,10 @@ impl Cluster {
     /// `Local` mode each is answered at once from local state.
     pub(super) fn handle_client_queries(&mut self, queries: Vec<ClientQuery>) {
         if self.volatile.role != Role::Leader {
+            if self.config.read_mode == ReadMode::AnyNode && self.known_leader.is_some() {
+                self.queue_follower_reads(queries);
+                return;
+            }
             for query in queries {
                 let _ = query.respond_to.send(QueryResult::NotLeader {
                     leader_hint: self.known_leader,
@@ -110,10 +121,7 @@ impl Cluster {
             return;
         }
 
-        // The index these reads must see. Never below this leader's own no-op:
-        // until that entry commits, our commit index may lag what earlier leaders
-        // committed, and only the no-op committing settles that.
-        let read_index = self.volatile.commit_index.max(self.noop_index);
+        let read_index = self.read_index();
 
         let mut accepted = Vec::new();
         for query in queries {

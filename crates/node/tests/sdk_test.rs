@@ -35,6 +35,7 @@ fn patient() -> ClientConfig {
         initial_backoff: Duration::from_millis(30),
         max_backoff: Duration::from_millis(300),
         retry_unknown_writes: false,
+        read_from_any_node: false,
     }
 }
 
@@ -273,4 +274,56 @@ async fn membership_can_be_managed_through_the_sdk() {
         Err(ClientError::Rejected { status: 409, .. })
     ));
     assert_eq!(client.get("k").await.unwrap(), Some("v".to_string()));
+}
+
+#[tokio::test]
+async fn reads_can_be_spread_over_all_nodes_and_survive_one_going_away() {
+    let mut cluster =
+        TestCluster::start_with_read_mode(&[1, 2, 3], node::config::ReadMode::AnyNode);
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    let nodes = serve(&cluster, &[1, 2, 3], Duration::from_secs(3), 1000).await;
+    let client = QuorumClient::with_config(
+        nodes,
+        ClientConfig {
+            read_from_any_node: true,
+            ..patient()
+        },
+    );
+    for i in 0..30 {
+        let value = i.to_string();
+        client.put("k", &value).await.unwrap();
+        assert_eq!(client.get("k").await.unwrap(), Some(value));
+        assert_eq!(client.get("missing").await.unwrap(), None);
+    }
+    let followers: Vec<NodeId> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+    for &id in &followers {
+        let answered = cluster.snapshot(id).follower_reads;
+        assert!(answered >= 15, "node {id} answered only {answered}");
+    }
+
+    cluster.crash(followers[0]).await;
+    for i in 0..10 {
+        let value = format!("later-{i}");
+        client.put("k", &value).await.unwrap();
+        assert_eq!(client.get("k").await.unwrap(), Some(value));
+    }
+}
+
+/// Against nodes that do not have the setting on, the option costs nothing but time.
+#[tokio::test]
+async fn spreading_reads_falls_back_to_the_leader_when_followers_do_not_answer() {
+    let cluster = TestCluster::start(&[1, 2, 3]);
+    cluster.wait_for_leader(SETTLE).await;
+    let nodes = serve(&cluster, &[1, 2, 3], Duration::from_secs(3), 1000).await;
+    let client = QuorumClient::with_config(
+        nodes,
+        ClientConfig {
+            read_from_any_node: true,
+            ..patient()
+        },
+    );
+    client.put("k", "v").await.unwrap();
+    for _ in 0..10 {
+        assert_eq!(client.get("k").await.unwrap(), Some("v".to_string()));
+    }
 }

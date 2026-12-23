@@ -66,6 +66,10 @@ pub const DEFAULT_SNAPSHOT_RETAIN: u64 = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadMode {
     Linearizable,
+    /// As current as `Linearizable`, and followers answer too, after asking the leader for its
+    /// commit index. Opt in with `QUORUM_FOLLOWER_READS=true`, once every node runs a build
+    /// that knows the question (an older one closes the connection when it gets it).
+    AnyNode,
     Local,
 }
 
@@ -207,7 +211,10 @@ impl NodeConfig {
             }
         }
 
-        let read_mode = parse_read_mode(std::env::var("QUORUM_LOCAL_READS").ok().as_deref())?;
+        let read_mode = parse_read_mode(
+            std::env::var("QUORUM_LOCAL_READS").ok().as_deref(),
+            std::env::var("QUORUM_FOLLOWER_READS").ok().as_deref(),
+        )?;
 
         let limits = limits_from_env()?;
         let join = parse_join(std::env::var("QUORUM_JOIN").ok().as_deref())?;
@@ -311,21 +318,32 @@ pub fn parse_limit(name: &str, raw: Option<&str>, default: usize) -> anyhow::Res
     Ok(value)
 }
 
-/// Parses `QUORUM_LOCAL_READS`. Unset means linearizable reads; `true`/`1` opts in
-/// to local (possibly stale) reads; `false`/`0` explicitly asks for the default.
+/// Parses `QUORUM_LOCAL_READS` and `QUORUM_FOLLOWER_READS`. Neither set means linearizable
+/// reads from the leader; `true`/`1` opts in to local (possibly stale) reads, or to followers
+/// answering linearizable reads; `false`/`0` explicitly asks for the default. Not both: one
+/// gives up consistency for speed, the other is there to keep it.
 /// Anything else is an error rather than a guess, because silently picking the
 /// weaker consistency level on a typo would be the wrong way to fail.
-pub fn parse_read_mode(raw: Option<&str>) -> anyhow::Result<ReadMode> {
-    match raw.map(|s| s.trim().to_ascii_lowercase()) {
-        None => Ok(ReadMode::Linearizable),
-        Some(value) => match value.as_str() {
-            "true" | "1" => Ok(ReadMode::Local),
-            "false" | "0" => Ok(ReadMode::Linearizable),
-            _ => anyhow::bail!(
-                "QUORUM_LOCAL_READS must be true, false, 1 or 0, got {:?}",
-                raw.unwrap_or("")
-            ),
-        },
+pub fn parse_read_mode(local: Option<&str>, follower: Option<&str>) -> anyhow::Result<ReadMode> {
+    let switch = |name: &str, raw: Option<&str>| {
+        let Some(raw) = raw else { return Ok(false) };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => anyhow::bail!("{name} must be true, false, 1 or 0, got {raw:?}"),
+        }
+    };
+    match (
+        switch("QUORUM_LOCAL_READS", local)?,
+        switch("QUORUM_FOLLOWER_READS", follower)?,
+    ) {
+        (false, false) => Ok(ReadMode::Linearizable),
+        (false, true) => Ok(ReadMode::AnyNode),
+        (true, false) => Ok(ReadMode::Local),
+        (true, true) => anyhow::bail!(
+            "QUORUM_LOCAL_READS and QUORUM_FOLLOWER_READS cannot both be on: the first allows \
+             stale reads, the second is for reads that are not"
+        ),
     }
 }
 
@@ -886,26 +904,47 @@ mod tests {
 
     #[test]
     fn reads_are_linearizable_unless_local_reads_are_requested() {
-        assert_eq!(parse_read_mode(None).unwrap(), ReadMode::Linearizable);
+        assert_eq!(parse_read_mode(None, None).unwrap(), ReadMode::Linearizable);
         assert_eq!(
-            parse_read_mode(Some("false")).unwrap(),
+            parse_read_mode(Some("false"), None).unwrap(),
             ReadMode::Linearizable
         );
-        assert_eq!(parse_read_mode(Some("0")).unwrap(), ReadMode::Linearizable);
+        assert_eq!(
+            parse_read_mode(Some("0"), None).unwrap(),
+            ReadMode::Linearizable
+        );
     }
 
     #[test]
     fn local_reads_must_be_asked_for_explicitly() {
-        assert_eq!(parse_read_mode(Some("true")).unwrap(), ReadMode::Local);
-        assert_eq!(parse_read_mode(Some(" TRUE ")).unwrap(), ReadMode::Local);
-        assert_eq!(parse_read_mode(Some("1")).unwrap(), ReadMode::Local);
+        assert_eq!(
+            parse_read_mode(Some("true"), None).unwrap(),
+            ReadMode::Local
+        );
+        assert_eq!(
+            parse_read_mode(Some(" TRUE "), None).unwrap(),
+            ReadMode::Local
+        );
+        assert_eq!(parse_read_mode(Some("1"), None).unwrap(), ReadMode::Local);
+    }
+
+    #[test]
+    fn followers_answer_reads_only_when_asked_to_and_never_stale_ones() {
+        let mode = |local, follower| parse_read_mode(local, follower);
+        assert_eq!(mode(None, Some("true")).unwrap(), ReadMode::AnyNode);
+        assert_eq!(mode(Some("0"), Some("1")).unwrap(), ReadMode::AnyNode);
+        assert_eq!(mode(None, Some("false")).unwrap(), ReadMode::Linearizable);
+        assert_eq!(mode(Some("1"), Some("0")).unwrap(), ReadMode::Local);
+        assert!(mode(Some("1"), Some("1")).is_err());
+        let error = mode(None, Some("yes")).unwrap_err().to_string();
+        assert!(error.contains("QUORUM_FOLLOWER_READS"), "{error}");
     }
 
     #[test]
     fn a_typo_in_the_read_mode_is_an_error_not_a_silent_downgrade() {
-        assert!(parse_read_mode(Some("ture")).is_err());
-        assert!(parse_read_mode(Some("")).is_err());
-        assert!(parse_read_mode(Some("yes")).is_err());
+        assert!(parse_read_mode(Some("ture"), None).is_err());
+        assert!(parse_read_mode(Some(""), None).is_err());
+        assert!(parse_read_mode(Some("yes"), None).is_err());
     }
 
     #[test]

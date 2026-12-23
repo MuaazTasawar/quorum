@@ -268,7 +268,11 @@ fn media_type(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// `is_leader` is the field clients must check first - `value: None` alone is
+/// `answered` says whether `found` and the value are an answer. A follower that answers reads
+/// (`QUORUM_FOLLOWER_READS`) gives one with `is_leader: false`; every other follower only names
+/// the leader.
+///
+/// Before that, `is_leader` was the field clients had to check first - `value: None` alone is
 /// ambiguous (could mean "key doesn't exist" on a real leader, or "you hit a
 /// follower with no idea who the leader is"). `is_leader` disambiguates that
 /// before the client ever looks at `value`.
@@ -279,10 +283,34 @@ fn media_type(value: &str) -> String {
 #[derive(Serialize)]
 struct GetResponse {
     is_leader: bool,
+    answered: bool,
     found: bool,
     value: Option<String>,
     value_b64: Option<String>,
     leader_hint: Option<u32>,
+}
+
+/// Set to `follower` on an answer to a read that did not come from the leader.
+const ANSWERED_BY: &str = "quorum-answered-by";
+
+fn read_answer(
+    value: Option<Vec<u8>>,
+    wants_raw: bool,
+    is_leader: bool,
+) -> Result<Response, AppError> {
+    match value {
+        Some(bytes) if wants_raw => Ok(([(header::CONTENT_TYPE, RAW)], bytes).into_response()),
+        None if wants_raw => Err(AppError::KeyNotFound),
+        value => Ok(Json(GetResponse {
+            is_leader,
+            answered: true,
+            found: value.is_some(),
+            value_b64: value.as_deref().map(base64::encode),
+            value: value.and_then(|bytes| String::from_utf8(bytes).ok()),
+            leader_hint: None,
+        })
+        .into_response()),
+    }
 }
 
 async fn get_key(
@@ -300,23 +328,20 @@ async fn get_key(
     enqueue(&state.query_tx, ClientQuery { key, respond_to })?;
 
     match await_reply(receiver, state.request_timeout, false).await? {
-        QueryResult::Value(value) if wants_raw => match value {
-            Some(bytes) => Ok(([(header::CONTENT_TYPE, RAW)], bytes).into_response()),
-            None => Err(AppError::KeyNotFound),
-        },
-        QueryResult::Value(value) => Ok(Json(GetResponse {
-            is_leader: true,
-            found: value.is_some(),
-            value_b64: value.as_deref().map(base64::encode),
-            value: value.and_then(|bytes| String::from_utf8(bytes).ok()),
-            leader_hint: None,
-        })
-        .into_response()),
+        QueryResult::Value(value) => read_answer(value, wants_raw, true),
+        QueryResult::FollowerValue(value) => {
+            let mut response = read_answer(value, wants_raw, false).into_response();
+            response
+                .headers_mut()
+                .insert(ANSWERED_BY, HeaderValue::from_static("follower"));
+            Ok(response)
+        }
         QueryResult::NotLeader { leader_hint } if wants_raw => {
             Err(AppError::NotLeader { leader_hint })
         }
         QueryResult::NotLeader { leader_hint } => Ok(Json(GetResponse {
             is_leader: false,
+            answered: false,
             found: false,
             value: None,
             value_b64: None,

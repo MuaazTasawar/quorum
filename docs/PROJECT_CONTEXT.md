@@ -585,6 +585,24 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Harness: TestCluster::slow_down(id, bytes_per_second). Mutation checks: 14 caught. Flaky test fixed: extending a file to
   1 GB can take seconds, long enough for a test leader nobody answers to step down.
 
+## Phase 50 (done): linearizable reads answered by followers (847 tests, 850 on Unix)
+- ReadMode::AnyNode = QUORUM_FOLLOWER_READS (default off; an error together with QUORUM_LOCAL_READS). RpcMessage::ReadIndex {id}
+  (wire number 10) / ReadIndexResponse {id, read_index: Option} (11), no term: the leader's quorum round after the question is
+  the proof. Older builds close the connection on them, so turn it on only after upgrading every node.
+- cluster/follower_reads.rs. Follower: queued -> asked (one question open, covers all reads queued then) -> confirmed (until
+  last_applied >= read_index) -> QueryResult::FollowerValue. Later reads must not join the open question. Ids start at a random
+  number, so an answer from before a restart cannot match. Redirected to the leader: refused, leader changed, send failed,
+  waited election_timeout.min, node stopping. drive_follower_reads runs every event-loop pass. Leader: remote_reads (one per
+  follower), read_index() = max(commit, no-op), own round, answered when a quorum acked it; None when not or no longer leading.
+- HTTP: GET JSON has `answered`; a follower's answer has is_leader:false and header Quorum-Answered-By: follower (raw too).
+  SDK: ClientConfig.read_from_any_node (new public field: struct literals without ..Default need it), read_spreading.rs takes
+  turns, rests a node 5 s after no answer, falls back to the usual path. bench --read-from-any-node.
+  Metric quorum_follower_reads_total.
+- Simulation with reads at random nodes: 63 seeds linearizable; with the apply check removed it fails by seed 4. Mutation
+  checks: 19 caught.
+- Measured: nodes capped at half a core, reads only 5.5k/4.7k -> 7.1k/7.1k per second; 90% reads mix 15% slower; on one shared
+  laptop CPU slower throughout. The leader still pays one heartbeat round per question; sharing rounds is the next gain.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -600,6 +618,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 46 phases 41-45 on Docker Compose, clean stop on SIGTERM (done) | 47 leadership handover on stop (done)
 48 snapshots sent and received through files, resumed after a restart (done)
 49 a slow member holds back neither the log nor the writes (done)
+50 linearizable reads answered by followers (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

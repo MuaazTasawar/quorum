@@ -136,6 +136,34 @@ Before, every write sent the stopped follower all it was missing once more, and 
 leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
 the message never arrived.
 
+## Results: reads spread over all nodes
+
+`QUORUM_FOLLOWER_READS=true` on the nodes and `--read-from-any-node` on the bench tool, against the default, where the
+leader answers every read. 64 clients, 128-byte values, SSD, two runs of each, taken in turn.
+
+**Each node limited to half a CPU core** (a Windows job object), standing in for three small servers:
+
+| Workload | Leader only | All nodes |
+|---|---:|---:|
+| Reads only | 5,478 /s, 4,670 /s | **7,068 /s, 7,139 /s** |
+| Reads only, p99 | 371 ms, 397 ms | **126 ms, 233 ms** |
+| 90% reads: reads | **3,411 /s, 3,505 /s** | 2,908 /s, 2,916 /s |
+| 90% reads: read p50 | **13.0 ms, 12.2 ms** | 18.6 ms, 17.7 ms |
+
+**No limit**, so three nodes and the load generator compete for the same four hardware threads:
+
+| Workload | Leader only | All nodes |
+|---|---:|---:|
+| Reads only | **14,538 /s, 13,728 /s** | 11,573 /s, 12,767 /s |
+| Reads only, leader's CPU time | 27.1 s, 24.4 s | **17.2 s, 17.3 s** |
+| 90% reads: reads | **4,657 /s, 4,323 /s** | 2,696 /s, 2,447 /s |
+
+- **It pays when the leader is the bottleneck and there are few writes.** The gain stays well below three times, because every
+  question from a follower costs the leader a heartbeat round to all nodes.
+- **With writes in the mix it costs.** A follower read makes a trip to the leader first, and then waits behind the log entries
+  its own node is still flushing to disk.
+- Not measured on separate machines.
+
 ## Results: a member on a slow link
 
 Three nodes, one of them reached through a proxy that lets 0.5 MB/s through. 5000 values of 64 KiB (312 MB) over 100 keys

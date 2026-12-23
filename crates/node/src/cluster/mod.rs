@@ -21,8 +21,8 @@ use raft_core::{
     handle_request_vote, start_election, ChunkOutcome, ConfigChange, ConfigHistory,
     ElectionTimeoutConfig, InstallSnapshotRequest, InstallSnapshotResponse, LeaderState, Log,
     LogEntry, Membership, NodeId, PersistentState, PreVoteRequest, PreVoteResponse,
-    RequestVoteResponse, Role, RpcMessage, SnapshotAssembler, SnapshotSender, Term,
-    TimeoutNowRequest, VolatileState, VoteTally,
+    ReadIndexRequest, ReadIndexResponse, RequestVoteResponse, Role, RpcMessage, SnapshotAssembler,
+    SnapshotSender, Term, TimeoutNowRequest, VolatileState, VoteTally,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -35,6 +35,7 @@ use crate::config::{NodeConfig, ReadMode};
 use crate::metrics::Histogram;
 
 mod election;
+mod follower_reads;
 mod jobs;
 mod membership;
 mod replication;
@@ -217,6 +218,10 @@ pub struct Cluster {
     dropped_messages: u64,
     pending_commands: HashMap<u64, oneshot::Sender<ClientCommandResult>>,
     pending_reads: Vec<PendingRead>,
+    /// Reads waiting on this node while it is not the leader.
+    follower_reads: follower_reads::FollowerReads,
+    /// Leader only: followers waiting to be told the commit index, for reads of theirs.
+    remote_reads: HashMap<NodeId, follower_reads::RemoteRead>,
     /// Numbers every AppendEntries broadcast this node sends. Never reset, so a
     /// round number is never reused across leaderships of the same node.
     heartbeat_seq: u64,
@@ -347,6 +352,8 @@ impl Cluster {
             dropped_messages: 0,
             pending_commands: HashMap::new(),
             pending_reads: Vec::new(),
+            follower_reads: follower_reads::FollowerReads::new(),
+            remote_reads: HashMap::new(),
             heartbeat_seq: 0,
             noop_index: 0,
             snapshot_tx,
@@ -401,6 +408,7 @@ impl Cluster {
                 .respond_to
                 .send(ClientCommandResult::NotLeader { leader_hint });
         }
+        self.follower_reads.redirect_all(leader_hint);
         while let Ok(query) = self.query_rx.try_recv() {
             let _ = query
                 .respond_to
@@ -459,6 +467,8 @@ impl Cluster {
             self.maybe_snapshot();
             self.drive_admin();
             self.complete_ready_reads();
+            self.answer_proven_read_indexes();
+            self.drive_follower_reads();
             self.publish_snapshot();
             if self.drive_handover() {
                 return;

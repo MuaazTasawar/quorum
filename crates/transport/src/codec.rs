@@ -85,6 +85,13 @@ mod tests {
             leader_id: 3,
         });
         assert_eq!(number(&timeout_now), 9, "after InstallSnapshotResponse (8)");
+        let question = raft_core::ReadIndexRequest { id: 1 };
+        assert_eq!(number(&RpcMessage::ReadIndex(question)), 10);
+        let answer = raft_core::ReadIndexResponse {
+            id: 1,
+            read_index: None,
+        };
+        assert_eq!(number(&RpcMessage::ReadIndexResponse(answer)), 11);
     }
 
     #[tokio::test]

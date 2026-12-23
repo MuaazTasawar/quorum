@@ -56,6 +56,8 @@ pub struct ClientQuery {
 #[derive(Debug, Clone)]
 pub enum QueryResult {
     Value(Option<Vec<u8>>),
+    /// The same answer, just as current, from a node that is not the leader.
+    FollowerValue(Option<Vec<u8>>),
     NotLeader {
         leader_hint: Option<NodeId>,
     },
@@ -189,6 +191,8 @@ pub struct ClusterSnapshot {
     pub client_sessions: u64,
     /// Client sessions this node's state machine closed for being idle since it started.
     pub client_sessions_expired: u64,
+    /// Reads this node has answered while it was not the leader, since it started.
+    pub follower_reads: u64,
 }
 
 /// How far one other node has got, from the leader's point of view.

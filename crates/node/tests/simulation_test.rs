@@ -25,6 +25,7 @@ use node::config::ReadMode;
 use raft_core::NodeId;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::Command;
@@ -64,6 +65,8 @@ impl Default for Plan {
 struct Run {
     history: History,
     faults: Vec<String>,
+    /// Reads answered by a node that was not the leader.
+    follower_reads: usize,
 }
 
 type Shared = Arc<tokio::sync::Mutex<TestCluster>>;
@@ -91,6 +94,7 @@ async fn run_simulation(seed: u64, plan: Plan) -> Run {
     )));
     let history = Arc::new(Mutex::new(History::new()));
     let end = Instant::now() + plan.duration;
+    let follower_reads = Arc::new(AtomicUsize::new(0));
 
     let mut clients = Vec::new();
     for client in 0..plan.clients {
@@ -98,6 +102,7 @@ async fn run_simulation(seed: u64, plan: Plan) -> Run {
         // The last client writes inside a session and resends writes whose outcome is
         // unknown, so the exactly-once guarantee is checked too.
         let with_session = client == plan.clients - 1;
+        let follower_reads = follower_reads.clone();
         clients.push(tokio::spawn(async move {
             client_loop(ClientCtx {
                 id: client,
@@ -108,6 +113,7 @@ async fn run_simulation(seed: u64, plan: Plan) -> Run {
                 plan,
                 end,
                 with_session,
+                follower_reads,
             })
             .await
         }));
@@ -122,7 +128,11 @@ async fn run_simulation(seed: u64, plan: Plan) -> Run {
         client.await.unwrap();
     }
     let history = std::mem::take(&mut *history.lock().unwrap());
-    Run { history, faults }
+    Run {
+        history,
+        faults,
+        follower_reads: follower_reads.load(Ordering::Relaxed),
+    }
 }
 
 struct ClientCtx {
@@ -134,6 +144,7 @@ struct ClientCtx {
     plan: Plan,
     end: Instant,
     with_session: bool,
+    follower_reads: Arc<AtomicUsize>,
 }
 
 /// How one attempt at one node went.
@@ -169,7 +180,13 @@ async fn client_loop(ctx: ClientCtx) {
         let key = format!("k{}", rng.gen_range(0..ctx.plan.keys));
         let roll = rng.gen_range(0..100);
         if roll < 50 {
-            read(&ctx, &mut leader, &key).await;
+            if ctx.plan.read_mode == ReadMode::AnyNode {
+                // Any node will do, and it says nothing about who leads.
+                let mut node = ctx.ids[rng.gen_range(0..ctx.ids.len())];
+                read(&ctx, &mut node, &key).await;
+            } else {
+                read(&ctx, &mut leader, &key).await;
+            }
             continue;
         }
         let action = if roll < 88 {
@@ -284,6 +301,10 @@ async fn read(ctx: &ClientCtx, leader: &mut NodeId, key: &str) {
             None => Attempt::Elsewhere { hint: None },
             Some(rx) => match tokio::time::timeout(ctx.plan.request_timeout, rx).await {
                 Ok(Ok(QueryResult::Value(v))) => {
+                    Attempt::Done(v.map(|b| String::from_utf8(b).unwrap()))
+                }
+                Ok(Ok(QueryResult::FollowerValue(v))) => {
+                    ctx.follower_reads.fetch_add(1, Ordering::Relaxed);
                     Attempt::Done(v.map(|b| String::from_utf8(b).unwrap()))
                 }
                 Ok(Ok(QueryResult::NotLeader { leader_hint })) => {
@@ -453,12 +474,27 @@ fn run_seeds(default: &[u64], plan: Plan) {
             reads >= 20 && writes >= 20,
             "seed {seed}: too little got through to check anything ({reads} reads, {writes} writes)"
         );
+        assert!(
+            plan.read_mode != ReadMode::AnyNode || run.follower_reads >= 20,
+            "seed {seed}: only {} reads were answered by followers",
+            run.follower_reads
+        );
     }
 }
 
 #[test]
 fn seeded_runs_with_partitions_and_crashes_are_linearizable() {
     run_seeds(&[1, 2, 3], Plan::default());
+}
+
+/// The same, with every read sent to a random node and answered there if it can be.
+#[test]
+fn seeded_runs_with_followers_answering_reads_are_linearizable() {
+    let plan = Plan {
+        read_mode: ReadMode::AnyNode,
+        ..Plan::default()
+    };
+    run_seeds(&[1, 2, 3], plan);
 }
 
 #[test]

@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-824_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-847_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -61,7 +61,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 ### Highlights
 
 - **Raft from scratch**: leader election with **pre-vote** and **check-quorum**, log replication with conflict-index backtracking, conflict-only truncation, the current-term-only commit rule, and a leader no-op on election.
-- **Linearizable reads** via the ReadIndex protocol (§6.4 of the dissertation): a leader proves it is still the leader with a heartbeat round before answering. Fast, possibly-stale local reads are an explicit opt-in.
+- **Linearizable reads** via the ReadIndex protocol (§6.4 of the dissertation): a leader proves it is still the leader with a heartbeat round before answering. Followers can answer linearizable reads too, after asking the leader for its commit index. Fast, possibly-stale local reads are an explicit opt-in.
 - **Membership changes** through the log: single-server add/remove, with new nodes catching up as non-voting **learners** before they count toward a majority.
 - **Log compaction**: automatic snapshots, log trimming, and streamed **InstallSnapshot** transfer to followers that fall behind the compacted prefix, all of it done off the event loop so the node keeps answering.
 - **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), a checksum on every record, torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **824 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **847 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -88,6 +88,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Persisted `current_term` / `voted_for` | ✅ | `fsync`ed before any vote or acknowledgement |
 | Write-ahead log, group commit | ✅ | One `fsync` per batch (`QUORUM_MAX_BATCH`), CRC-32 on every record, torn-tail recovery |
 | Linearizable reads (ReadIndex) | ✅ | Default; `QUORUM_LOCAL_READS=true` opts into fast, possibly stale reads |
+| Linearizable reads from followers | ✅ | `QUORUM_FOLLOWER_READS=true`; SDK option `read_from_any_node` |
 | Request deadlines + `outcome_unknown` | ✅ | Pending writes fail fast when leadership is lost |
 | Backpressure | ✅ | Bounded queues, `503` + `Retry-After` |
 | Membership changes | ✅ | Single-server add/remove through the log, learner catch-up, self-removal |
@@ -201,6 +202,7 @@ quorum/
 │   │   │   │   ├── election.rs #     pre-vote, elections, check-quorum, step-down
 │   │   │   │   ├── replication.rs  # AppendEntries, WAL, commit and apply
 │   │   │   │   ├── requests.rs #     group-committed writes, ReadIndex reads
+│   │   │   │   ├── follower_reads.rs # linearizable reads answered by followers
 │   │   │   │   ├── snapshot.rs #     snapshots, compaction, InstallSnapshot
 │   │   │   │   ├── jobs.rs     #     slow snapshot work, run on a blocking thread
 │   │   │   │   ├── membership.rs   # membership changes, learners, peer links
@@ -408,6 +410,12 @@ flowchart TD
 
 A new leader serves no linearizable reads until its own no-op has committed, because only then does it know the true commit index.
 
+**Reads from followers.** With `QUORUM_FOLLOWER_READS=true` a follower answers reads as well, and they are just as current. It asks the leader for its commit index; the leader answers once a heartbeat round that began after the question proves that it still leads; the follower answers its clients once it has applied that far. One question covers every read waiting at that moment, and reads that arrive while it is open wait for the next one. A read the follower cannot answer within an election timeout (no answer from the leader, or the follower is too far behind) is redirected to the leader.
+
+- **When it helps:** many reads, few writes, each node on its own server, and a leader that is short of CPU or bandwidth. With each node limited to half a core, read-only throughput rose by 29% and 53% in two runs.
+- **When it does not:** each such read costs an extra trip to the leader and waits behind the follower's own disk writes. With 10% writes, throughput fell by about 15%, and with all three nodes competing for one laptop's CPU everything got slower. That is why it is off by default: see [docs/benchmarks.md](docs/benchmarks.md#results-reads-spread-over-all-nodes).
+- **Turn it on only when every node runs this version or newer.** An older node closes the connection when it is asked.
+
 ---
 
 ## Raft Implementation
@@ -544,6 +552,7 @@ All inter-node traffic is a single enum, `RpcMessage`. Variants are only ever **
 |---|---|---|
 | `Hello(NodeId)` | dialer → acceptor, first frame only | Identity (raw TCP carries none) |
 | `RequestVote` / `RequestVoteResponse` | candidate ↔ voters | §5.2 elections |
+| `ReadIndex` / `ReadIndexResponse` | follower ↔ leader | Asks for the commit index, for reads the follower answers |
 | `AppendEntries` / `AppendEntriesResponse` | leader ↔ followers | Replication, heartbeats, ReadIndex rounds (`seq`) |
 | `PreVote` / `PreVoteResponse` | pre-candidate ↔ voters | Elections that do not raise the term |
 | `InstallSnapshot` / `InstallSnapshotResponse` | leader ↔ lagging follower | Chunked snapshot transfer |
@@ -652,7 +661,7 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
 - **Values** are binary-safe, at most `QUORUM_MAX_VALUE_BYTES` (1 MiB default, 16 MiB max; larger is `413`, nothing logged).
   - `PUT` with `Content-Type: application/octet-stream`: the body is the value.
   - `PUT` with `Content-Type: application/json`: `{"value": "text"}` or `{"value_b64": "..."}` (exactly one).
-  - `GET` returns JSON `{is_leader, found, value, value_b64, leader_hint}`; `value` is `null` when the bytes are not UTF-8, `value_b64` is always exact. Send `Accept: application/octet-stream` to get the raw bytes.
+  - `GET` returns JSON `{is_leader, answered, found, value, value_b64, leader_hint}`; `answered` is `true` whenever there is an answer, from the leader or (with `QUORUM_FOLLOWER_READS`) a follower, whose answers also carry the header `Quorum-Answered-By: follower`; `value` is `null` when the bytes are not UTF-8, `value_b64` is always exact. Send `Accept: application/octet-stream` to get the raw bytes.
 
 ### Client sessions (exactly-once writes)
 
@@ -688,9 +697,9 @@ for longer than the limit from that jumped time; the limit is the margin.
 
 ```json
 // GET /kv/demo on the leader
-{ "is_leader": true,  "found": true,  "value": "quorum-works", "value_b64": "cXVvcnVtLXdvcmtz", "leader_hint": null }
+{ "is_leader": true,  "answered": true,  "found": true,  "value": "quorum-works", "value_b64": "cXVvcnVtLXdvcmtz", "leader_hint": null }
 // GET /kv/demo on a follower
-{ "is_leader": false, "found": false, "value": null, "value_b64": null, "leader_hint": 5 }
+{ "is_leader": false, "answered": false, "found": false, "value": null, "value_b64": null, "leader_hint": 5 }
 // PUT / DELETE
 { "is_leader": true,  "applied": true,  "leader_hint": null }
 { "is_leader": true,  "applied": true,  "leader_hint": null, "duplicate": true }   // a retried session write
@@ -699,7 +708,7 @@ for longer than the limit from that jumped time; the limit is the margin.
 { "is_leader": false, "applied": false, "leader_hint": 5 }
 ```
 
-Always check `is_leader` first: a follower answers `200` with a redirect hint, not an error.
+Always check `is_leader` first (for a read, `answered`): a follower answers `200` with a redirect hint, not an error.
 
 `GET /health` (abridged):
 
@@ -782,6 +791,7 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_HEARTBEAT_MS` | *(timeout / 4)* | How often a leader contacts its followers: 10 up to half the election timeout, so a follower hears from its leader at least twice before it gives up on it |
 | `QUORUM_REQUEST_TIMEOUT_MS` | `3000` | Deadline for a client request (admin requests get 10×) |
 | `QUORUM_LOCAL_READS` | `false` | `true` = fast but possibly stale reads, skipping ReadIndex |
+| `QUORUM_FOLLOWER_READS` | `false` | `true` = this node answers linearizable reads while it is a follower. Not together with `QUORUM_LOCAL_READS`; only once every node runs a version that has it |
 | `QUORUM_CHANNEL_CAPACITY` | `1024` | Size of every internal queue |
 | `QUORUM_MAX_BATCH` | `128` | Most requests per WAL `fsync` |
 | `QUORUM_MAX_APPEND_BYTES` | `1048576` | About how many bytes of entries one `AppendEntries` carries (max 32 MiB) |
@@ -823,7 +833,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **824 tests** (3 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **847 tests** (3 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -933,6 +943,7 @@ A runnable tour lives in [`crates/client/examples/smoke.rs`](crates/client/examp
 | Retries | `503` busy is retried with exponential backoff and jitter (`initial_backoff` 50 ms, `max_backoff` 2 s, `Retry-After` honoured), up to `max_attempts` (5) |
 | Sessions | `open_session()` numbers every later `put` / `delete`; a write whose outcome is unknown is then resent and applied once. `ClientError::SessionExpired` if the cluster evicted the session |
 | Unknown outcomes | Without a session, a write whose outcome is unknown is **not** replayed (it could overwrite a newer write) and returns `ClientError::OutcomeUnknown`; `retry_unknown_writes: true` opts in. Running out of retries after a possibly applied copy is still `OutcomeUnknown`, never "nothing applied" |
+| Reads | Go to the leader. `read_from_any_node: true` spreads them over all nodes (started with `QUORUM_FOLLOWER_READS=true`); a node that does not answer one is left out for 5 s and the read goes to the leader |
 | Keys | Validated with the server's own rules and percent-encoded |
 | Values | Bytes end to end; `get()` on non-UTF-8 data returns `ClientError::NotUtf8`, never a lossy string |
 | Auth / TLS | `with_token` (redacted in `Debug`), `with_tls` (HTTPS only, optional private CA) |
@@ -1101,7 +1112,7 @@ Beyond the tests themselves, every phase was checked with:
 | `cluster_integration_test` | One leader per term; zero data loss after a hard leader crash |
 | `election_stability_test` | Pre-vote and check-quorum: isolated nodes cannot disrupt, cut-off leaders step down |
 | `request_lifecycle_test` | Deadlines, `503`/`504`, `outcome_unknown`, pending writes failed on leadership loss |
-| `read_index_test` | Reads are linearizable; a deposed leader cannot serve stale data |
+| `read_index_test` | Reads are linearizable; a deposed leader or a cut-off follower cannot serve stale data |
 | `simulation_test` | Seeded runs on virtual time with random faults; every history passes the linearizability checker (`common/linearizability.rs`) |
 | `backpressure_test` | Bounded queues, `Retry-After`, group commit, torn-WAL recovery |
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
@@ -1252,6 +1263,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] A clean stop on SIGTERM, and a rolling upgrade tried on Docker
 - [x] A stopping leader hands leadership over
 - [x] Snapshots sent and received through files, a transfer resumed after a restart
+- [x] Linearizable reads answered by followers
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
 ---
@@ -1279,7 +1291,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **824** |
+| Tests | **847** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

@@ -16,6 +16,7 @@ mod basics;
 mod batching;
 mod elections;
 mod flow;
+mod follower_reads;
 mod handover;
 mod install_snapshot;
 mod membership;

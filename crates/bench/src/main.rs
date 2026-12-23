@@ -65,6 +65,9 @@ struct Cli {
     /// Write inside a client session, so writes with an unknown outcome are resent safely.
     #[arg(long)]
     session: bool,
+    /// Spread reads over all the nodes (they need QUORUM_FOLLOWER_READS=true).
+    #[arg(long)]
+    read_from_any_node: bool,
     /// An API token with the write role.
     #[arg(long, env = "QUORUM_TOKEN", hide_env_values = true)]
     token: Option<String>,
@@ -136,7 +139,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .as_ref()
         .map(|p| std::fs::read(p).with_context(|| format!("cannot read {p}")))
         .transpose()?;
-    let mut client = QuorumClient::with_config(nodes.clone(), ClientConfig::default());
+    let mut client = QuorumClient::with_config(
+        nodes.clone(),
+        ClientConfig {
+            read_from_any_node: cli.read_from_any_node,
+            ..ClientConfig::default()
+        },
+    );
     if let Some(pem) = &ca_pem {
         client = client.with_tls(Some(pem)).context("the CA certificate")?;
     }
@@ -387,6 +396,7 @@ fn report(
             "value_bytes": cli.value_size,
             "keys": cli.keys,
             "session": cli.session,
+            "read_from_any_node": cli.read_from_any_node,
             "seconds": elapsed.as_secs_f64(),
             "writes": summary_json(&writes),
             "reads": summary_json(&reads),
