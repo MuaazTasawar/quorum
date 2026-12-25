@@ -3,6 +3,7 @@ pub mod hard_state;
 pub mod keys;
 pub mod kv_store;
 pub mod lock;
+pub mod log_rewrite;
 pub mod persistence;
 pub mod snapshot;
 pub mod snapshot_file;
@@ -15,6 +16,7 @@ pub use kv_store::{
     MAX_UNACKNOWLEDGED_PER_SESSION,
 };
 pub use lock::{DirLock, LockError, LOCK_FILE};
+pub use log_rewrite::{LogRewrite, RewrittenLog};
 pub use persistence::{
     Persistence, PersistenceError, Recovered, RecoveredSnapshot, HARD_STATE_FILE, WAL_FILE,
 };

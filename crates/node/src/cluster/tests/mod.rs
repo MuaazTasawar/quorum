@@ -19,6 +19,7 @@ mod flow;
 mod follower_reads;
 mod handover;
 mod install_snapshot;
+mod log_trimming;
 mod membership;
 mod reads;
 mod snapshots;

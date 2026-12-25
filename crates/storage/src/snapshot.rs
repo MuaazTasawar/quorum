@@ -264,7 +264,7 @@ pub(crate) struct SteadyWriter<'a> {
 pub(crate) const SYNC_EVERY: usize = 4 << 20;
 
 impl<'a> SteadyWriter<'a> {
-    fn new(file: &'a mut File) -> Self {
+    pub(crate) fn new(file: &'a mut File) -> Self {
         Self { file, unsynced: 0 }
     }
 }

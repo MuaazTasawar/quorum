@@ -15,6 +15,15 @@ const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 /// A peer that has not answered for this many (maximum) election timeouts counts as silent.
 const SILENT_AFTER_TIMEOUTS: u32 = 5;
 
+/// The most log appended while a shorter log file was being written that is added to it by the
+/// event loop, which does nothing else meanwhile. More than that is added by another job...
+const MAX_CATCH_UP_BYTES: u64 = 1024 * 1024;
+/// ... but not more often than this, should the log grow as fast as it can be written.
+const MAX_CATCH_UP_JOBS: u32 = 8;
+
+/// How long after a failure to write a shorter log file to try again.
+const TRIM_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A snapshot being received from the leader: where the transfer is, and the file it is stored
 /// in as it arrives.
 pub(super) struct Incoming {
@@ -108,6 +117,11 @@ impl Cluster {
             } => self.snapshot_written(index, result, took),
             JobResult::Loaded(result) => self.snapshot_loaded(result),
             JobResult::Received(result) => self.snapshot_received(result),
+            JobResult::LogRewritten {
+                upto,
+                extended,
+                result,
+            } => self.log_rewritten(upto, extended, result),
             JobResult::Freed => {}
         }
         self.jobs.finished();
@@ -151,13 +165,16 @@ impl Cluster {
     /// instead (see `give_up_on_silent_peers` and `find_outrun_peers`): one dead or slow node
     /// must not make the log grow for ever.
     ///
+    /// Only starts it: a job writes the shorter file while the node carries on, and
+    /// `log_rewritten` puts it in place.
+    ///
     /// Trimming rewrites the log file, all of what is kept. So while a peer holds the log back,
     /// each of its answers making a few more entries unneeded, it waits until at least half as
     /// many entries can go as stay: otherwise a slow peer would have the file rewritten with
     /// every answer, and slow down every write.
     pub(super) fn compact_log(&mut self) {
         let snapshot_index = self.persistence.snapshot_base();
-        if snapshot_index <= self.log.base_index() {
+        if snapshot_index <= self.log.base_index() || self.trimming_log {
             return;
         }
         let wanted = snapshot_index.saturating_sub(self.config.snapshot_retain);
@@ -172,19 +189,76 @@ impl Cluster {
         if upto < wanted && dropped < stay.div_ceil(2) {
             return;
         }
+        if self
+            .trim_retry_at
+            .is_some_and(|at| raft_core::clock::now() < at)
+        {
+            return;
+        }
+        let rewrite = self
+            .persistence
+            .begin_log_rewrite(upto)
+            .expect("only what the snapshot covers is trimmed");
         let kept = self.log.entries_after(upto);
-        match self.persistence.compact_log_through(upto, &kept) {
+        self.trimming_log = true;
+        self.jobs.submit(Box::new(move || JobResult::LogRewritten {
+            upto,
+            extended: 0,
+            result: guarded(move || rewrite.write(&kept)),
+        }));
+    }
+
+    /// A shorter log file has been written: puts it in place, with what was appended meanwhile.
+    fn log_rewritten(
+        &mut self,
+        upto: u64,
+        extended: u32,
+        result: Result<storage::RewrittenLog, String>,
+    ) {
+        self.trimming_log = false;
+        let mut rewritten = match result {
+            Ok(rewritten) => rewritten,
+            Err(error) => return self.trim_failed(upto, &error),
+        };
+        if !self.persistence.is_current(&rewritten) {
+            // Entries were replaced, or a snapshot from the leader took the place of the log.
+            debug!(upto, "the log has changed: its shorter file is of no use");
+            return;
+        }
+        let since = self.log.entries_after(rewritten.through());
+        if extended < MAX_CATCH_UP_JOBS
+            && self
+                .log
+                .holds_more_than(rewritten.through(), u64::MAX, MAX_CATCH_UP_BYTES)
+        {
+            self.trimming_log = true;
+            self.jobs
+                .submit_next(Box::new(move || JobResult::LogRewritten {
+                    upto,
+                    extended: extended + 1,
+                    result: guarded(move || rewritten.extend(&since).map(|()| rewritten)),
+                }));
+            return;
+        }
+        match self.persistence.adopt_rewritten_log(rewritten, &since) {
             Ok(()) => {
                 self.log
                     .compact_through(upto)
                     .expect("only entries that exist are compacted");
                 self.history.compact_through(upto);
+                self.trim_retry_at = None;
                 debug!(upto, "log compacted");
             }
-            Err(e) => {
-                error!(error = %e, upto, "could not trim the log - it will be retried");
-            }
+            Err(e) if e.leaves_log_in_doubt() => persist_must(Err(e), "log replacement"),
+            Err(e) => self.trim_failed(upto, &e.to_string()),
         }
+    }
+
+    /// The log is as it was, only longer than need be. Not fatal, and not tried again at once: a
+    /// full disk would have it fail with every event.
+    fn trim_failed(&mut self, upto: u64, error: &str) {
+        error!(%error, upto, "could not trim the log - it will be retried");
+        self.trim_retry_at = Some(raft_core::clock::now() + TRIM_RETRY_AFTER);
     }
 
     /// Whether this peer has not answered this leader for a long time. A peer that still
@@ -713,7 +787,7 @@ impl Cluster {
                         // Dropped on failure, which deletes it: the next transfer starts afresh.
                         let prepared = file.complete()?;
                         let (metadata, state) = storage::decode_snapshot_file(prepared.path())?;
-                        Ok(ReceivedSnapshot {
+                        Ok::<_, storage::SnapshotError>(ReceivedSnapshot {
                             prepared,
                             metadata,
                             state,

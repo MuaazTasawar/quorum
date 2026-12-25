@@ -626,6 +626,18 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Dashboard viewed in a browser for the first time: right under load and when a leader is killed. Fixed: on a phone-sized
   screen the node list pushed the button off the edge.
 
+## Phase 53 (done): the log is trimmed without stopping the node (860 tests, 864 on Unix)
+- storage/log_rewrite.rs: Persistence::begin_log_rewrite(upto) -> LogRewrite::write(kept) on any thread -> RewrittenLog
+  (extend, through) -> adopt_rewritten_log(new, since) on the event loop. Wal.generation counts replacements of the file; one
+  begun before the last replacement is refused (StaleLogRewrite). Not adopted = deleted; wal.*.trim.tmp removed at startup.
+- node: compact_log only submits the job (trimming_log); log_rewritten adopts it. More than 1 MiB appended meanwhile is added
+  by another job first (submit_next, at most 8). Failure: retried after 10 s (trim_retry_at), before it was with every event.
+- Two older gaps closed in Wal::swap_in: the handle of the new file is kept (reopening could fail after the rename, and
+  appends would have gone to the deleted file), and the directory is synced after the rename (ReplacementNotDurable is fatal).
+- The simulation had never run with snapshots. New plan snapshot_every; jobs take 40 ms of virtual time
+  (Cluster::simulate_job_time): without that nothing arrives during a job and a lost tail went unnoticed; with it, caught.
+- Measured (64 KB values): longest freeze 3.0-3.1 s -> 0.6-1.0 s, unknown outcomes 95 -> 0. Mutation checks: 17 caught.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -644,6 +656,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 50 linearizable reads answered by followers (done)
 51 reads share heartbeat rounds (done)
 52 cleanup, and checks on Linux, Docker and in a browser (done)
+53 the log is trimmed without stopping the node (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -706,4 +719,4 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 The state must fit in memory (snapshots up to 1 GiB);
 a leader that is killed (not stopped) still leaves the others to wait out an election timeout.
 The storage directory is locked since Phase 37.
-Trimming the log rewrites the file, all of what is kept, on the event loop: up to about 1 s on a busy disk (see Phase 52).
+Replacing entries that conflict with a new leader's (Wal::truncate_from) still reads and rewrites the log file on the event loop.

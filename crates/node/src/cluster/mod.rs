@@ -209,6 +209,10 @@ pub struct Cluster {
     installing: Option<snapshot::Installing>,
     /// A snapshot of this node's own state is being written; `kv_store` is frozen meanwhile.
     taking_snapshot: bool,
+    /// A shorter log file is being written; the log is still appended to as usual.
+    trimming_log: bool,
+    /// After a failure to write one, do not try again before this.
+    trim_retry_at: Option<std::time::Instant>,
     /// Work in proportion to the size of the state, done away from the event loop.
     jobs: jobs::Jobs,
     /// After a failed snapshot, do not try again until this many entries are applied,
@@ -347,6 +351,8 @@ impl Cluster {
             incoming_snapshot: None,
             installing: None,
             taking_snapshot: false,
+            trimming_log: false,
+            trim_retry_at: None,
             jobs: jobs::Jobs::new(jobs::Runner::BlockingThreads),
             snapshot_retry_after: 0,
             dropped_messages: 0,
@@ -381,6 +387,12 @@ impl Cluster {
     /// a healthy leader is alive. A quarter of the minimum is a conservative margin.
     fn heartbeat_interval(&self) -> Duration {
         self.election_timeout.heartbeat_interval()
+    }
+
+    /// For simulations on virtual time, which does not pass while work is done away from the
+    /// event loop: how long each piece of it takes, so that things happen meanwhile.
+    pub fn simulate_job_time(&mut self, time: std::time::Duration) {
+        self.jobs.simulated_time = Some(time);
     }
 
     pub async fn run(self) {

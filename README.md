@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-847_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-860_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **847 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **860 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -181,6 +181,7 @@ quorum/
 │   │       ├── wal.rs          #   write-ahead log: group commit, recovery, compaction
 │   │       ├── hard_state.rs   #   current_term / voted_for, atomically replaced
 │   │       ├── snapshot.rs     #   versioned, CRC-32-checked snapshot files
+│   │       ├── log_rewrite.rs  #   writes a trimmed log file while the node goes on
 │   │       ├── persistence.rs  #   facade: open / recover / snapshot / compact
 │   │       ├── kv_store.rs     #   Command {Put, Delete, NoOp, AddNode, RemoveNode} + KvStore
 │   │       └── keys.rs         #   key validation shared by server and SDK
@@ -204,7 +205,7 @@ quorum/
 │   │   │   │   ├── requests.rs #     group-committed writes, ReadIndex reads
 │   │   │   │   ├── follower_reads.rs # linearizable reads answered by followers
 │   │   │   │   ├── snapshot.rs #     snapshots, compaction, InstallSnapshot
-│   │   │   │   ├── jobs.rs     #     slow snapshot work, run on a blocking thread
+│   │   │   │   ├── jobs.rs     #     slow snapshot and log work, run on a blocking thread
 │   │   │   │   ├── membership.rs   # membership changes, learners, peer links
 │   │   │   │   ├── status.rs   #     the published ClusterSnapshot
 │   │   │   │   └── tests/      #     unit tests, one file per topic
@@ -524,6 +525,7 @@ After `QUORUM_SNAPSHOT_THRESHOLD` applied entries a node snapshots its state mac
 Everything that takes time in proportion to the size of the state runs on a separate thread, so the node keeps sending heartbeats and answering clients meanwhile:
 
 - **Taking a snapshot** freezes the state machine instead of copying it: the writer thread shares the map as it is, new writes are kept aside, and they are folded back in when the file is ready. The finished file waits under a temporary name; the event loop renames it into place and only then trims the log. The file is flushed to disk every 4 MiB, so that the log's own `fsync` never waits behind all of it.
+- **Trimming the log** writes what is kept to a new file on the separate thread, while the node goes on appending to the old one. Then the event loop adds the entries that arrived meanwhile and renames the new file into place. If entries of the log were replaced in between, the new file is thrown away and written again.
 - **Sending** starts once the file has been checked, read through once with a running checksum. It is then kept open and read a chunk at a time, so the leader never holds the snapshot in memory, and a newer snapshot renamed over it meanwhile does not change what is half sent. The window opens by one chunk with every answer that shows progress, up to 16 chunks or 4 MiB, and falls back to one chunk when nothing has been confirmed for four heartbeats. The follower takes chunks strictly in order and always answers with its position, so a lost chunk is simply sent again from there.
 - **Receiving** stores each chunk in `snapshot.<index>-<term>-<size>.part` as it arrives, so the follower does not hold the snapshot in memory either. The file outlives a restart: a node that is stopped or crashes part way through carries on from what it has, and a new transfer of the same snapshot (after the leader restarts, or from a new leader) carries on from it too, if its first chunk matches the stored header, which holds the payload's checksum. Anything else starts over. Every case is safe, because the whole file is checked against its checksum before it is used.
 - **Installing** checks the file all the way through, then decodes it from disk, on the separate thread; the checked file is renamed into place. Loading the snapshot at startup reads the file the same way. The follower answers "all of it is here, not installed yet" until the event loop has put it in place, then tells the leader at once. If the log overtook the snapshot meanwhile, or the node was elected leader, the snapshot is dropped.
@@ -603,7 +605,7 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 - **Torn tail:** the end of the last write, cut short by a crash, is dropped on recovery (it was never acknowledged): a record that runs past the end of the file, or one that fails its checksum where the rest of the file, from a 512-byte sector boundary on, was never written (reads as zeros).
 - **Corruption stops the node:** any other checksum mismatch, or an entry that does not decode, refuses startup with the byte offset and the last good index, and leaves the file untouched for inspection. Replace the node (remove it, add a new one) or restore its data directory.
 - **Version 1 files** (no header, `[length][entry]` records, from older builds) are still read, and rewritten in version 2 the first time the node opens them. A version 2 file is not readable by older builds.
-- **Truncation and compaction** rewrite through a temp file + `fsync` + atomic rename, so a crash leaves either the old or the new file, never a hybrid.
+- **Truncation and compaction** rewrite through a temp file + `fsync` + atomic rename + `fsync` of the directory (Unix), so a crash leaves either the old or the new file, never a hybrid, and nothing acknowledged after the rename can be lost with it.
 - **Gaps are errors:** recovery refuses a log that does not start right after the snapshot or has holes.
 
 ### Snapshot file format
@@ -836,7 +838,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **847 tests** (4 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **860 tests** (4 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1268,6 +1270,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Snapshots sent and received through files, a transfer resumed after a restart
 - [x] Linearizable reads answered by followers
 - [x] Reads share heartbeat rounds
+- [x] The log trimmed without stopping the node
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
 ---
@@ -1295,7 +1298,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **847** |
+| Tests | **860** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

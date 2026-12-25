@@ -1,4 +1,5 @@
 use crate::checksum::crc32;
+use crate::hard_state::sync_parent_dir;
 use raft_core::LogEntry;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -15,7 +16,7 @@ pub const WAL_FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 4] = b"QWAL";
 const HEADER_LEN: usize = 8;
 
-fn header() -> [u8; HEADER_LEN] {
+pub(crate) fn header() -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
     header[..4].copy_from_slice(MAGIC);
     header[4..].copy_from_slice(&WAL_FORMAT_VERSION.to_le_bytes());
@@ -47,6 +48,10 @@ pub enum WalError {
          to {WAL_FORMAT_VERSION}); run the build that wrote it or a newer one"
     )]
     UnsupportedVersion(u32),
+    /// The new file is in place, but a power cut could still bring the old one back, without
+    /// anything appended from now on. Nothing may be acknowledged after this.
+    #[error("the replaced log file may not survive a power cut: {0}")]
+    ReplacementNotDurable(std::io::Error),
 }
 
 fn describe_previous(after_index: Option<u64>) -> String {
@@ -94,6 +99,9 @@ pub struct Wal {
     /// The file is empty: the header goes out with the first batch, in the same write
     /// and the same fsync.
     needs_header: bool,
+    /// How many times the whole file has been replaced. A new file written elsewhere in the
+    /// meantime is only good for the log it was written from.
+    generation: u64,
 }
 
 /// Bytes in front of every version-2 record: the length and the two checksums.
@@ -109,7 +117,7 @@ const FRAME_LEN: usize = 12;
 /// the end of the file, it would look like a record whose write was cut short, and
 /// recovery would cut off every record after it, acknowledged ones included. With its own
 /// check, a length that runs past the end really is the last, unfinished write.
-fn encode_record(entry: &LogEntry, out: &mut Vec<u8>) -> Result<(), WalError> {
+pub(crate) fn encode_record(entry: &LogEntry, out: &mut Vec<u8>) -> Result<(), WalError> {
     let encoded = bincode::serialize(entry)?;
     let len = (encoded.len() as u32).to_le_bytes();
     out.extend_from_slice(&len);
@@ -264,22 +272,19 @@ fn parse_legacy(bytes: &[u8]) -> Result<Parsed, WalError> {
     })
 }
 
-/// Writes a complete file in the current format next to `path`, then renames it over
-/// `path`. The rename is atomic on the same file system, so a crash leaves either the
-/// old file or the new one, never a half-written WAL.
-fn replace_file(path: &Path, entries: &[LogEntry]) -> Result<(), WalError> {
+/// Writes a complete file in the current format next to `path`, durably, to be renamed over
+/// it. The rename is atomic on the same file system, so a crash leaves either the old file or
+/// the new one, never a half-written WAL.
+fn write_replacement(path: &Path, entries: &[LogEntry]) -> Result<(File, PathBuf), WalError> {
     let tmp_path = path.with_extension("wal.tmp");
-    {
-        let mut tmp_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        tmp_file.write_all(&encode_file(entries)?)?;
-        tmp_file.sync_all()?;
+    match std::fs::remove_file(&tmp_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
     }
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
+    let mut file = open_for_append(&tmp_path)?;
+    file.write_all(&encode_file(entries)?)?;
+    file.sync_all()?;
+    Ok((file, tmp_path))
 }
 
 fn open_for_append(path: &Path) -> std::io::Result<File> {
@@ -300,20 +305,14 @@ impl Wal {
         let path = path.as_ref().to_path_buf();
         let mut file = open_for_append(&path)?;
         let len = file.metadata()?.len();
+        let mut legacy = None;
 
         if len > 0 {
             let mut start = [0u8; HEADER_LEN];
             let read = file.read(&mut start)?;
             let looks_current = read >= 4 && &start[..4] == MAGIC;
             if !looks_current {
-                let entries = Self::replay(&path)?;
-                replace_file(&path, &entries)?;
-                tracing::info!(
-                    path = %path.display(),
-                    entries = entries.len(),
-                    "rewrote the WAL in format version {WAL_FORMAT_VERSION} (checksummed records)"
-                );
-                file = open_for_append(&path)?;
+                legacy = Some(Self::replay(&path)?);
             } else if read == HEADER_LEN {
                 let version = read_u32(&start[4..]);
                 if version != WAL_FORMAT_VERSION {
@@ -324,12 +323,23 @@ impl Wal {
             }
         }
         let needs_header = file.metadata()?.len() == 0;
-        Ok(Self {
+        let mut wal = Self {
             file,
             path,
             sync_count: 0,
             needs_header,
-        })
+            generation: 0,
+        };
+        if let Some(entries) = legacy {
+            wal.replace_with(&entries)?;
+            wal.sync_count = 0; // it counts what the node writes
+            tracing::info!(
+                path = %wal.path.display(),
+                entries = entries.len(),
+                "rewrote the WAL in format version {WAL_FORMAT_VERSION} (checksummed records)"
+            );
+        }
+        Ok(wal)
     }
 
     /// Appends one entry and fsyncs before returning. The fsync is the whole
@@ -460,11 +470,30 @@ impl Wal {
     /// Atomically replaces everything in the log by `entries`. Costs in proportion to those, not
     /// to what the file holds now, which is never read.
     pub fn replace_with(&mut self, entries: &[LogEntry]) -> Result<(), WalError> {
-        replace_file(&self.path, entries)?;
+        let (file, tmp_path) = write_replacement(&self.path, entries)?;
+        self.swap_in(file, &tmp_path)
+    }
+
+    /// Makes `file`, a complete and durable log at `tmp_path` opened for appending, the log.
+    /// An error other than [`WalError::ReplacementNotDurable`] means nothing has changed.
+    pub(crate) fn swap_in(&mut self, file: File, tmp_path: &Path) -> Result<(), WalError> {
+        std::fs::rename(tmp_path, &self.path)?;
+        // From here on this is the log, whatever happens next: anything still appended to the
+        // old file would be gone with the next restart. So the handle at hand is used, not a new
+        // one that might fail to open.
+        self.file = file;
         self.sync_count += 1;
-        self.file = open_for_append(&self.path)?;
         self.needs_header = false;
-        Ok(())
+        self.generation += 1;
+        sync_parent_dir(&self.path).map_err(WalError::ReplacementNotDurable)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -1144,6 +1173,7 @@ mod tests {
             path: dir.wal(),
             sync_count: 0,
             needs_header: false,
+            generation: 0,
         };
         wal.compact_through(2).unwrap();
         wal.append(&entry(1, 7, "cmd-7")).unwrap();

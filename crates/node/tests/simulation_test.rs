@@ -45,6 +45,8 @@ struct Plan {
     read_mode: ReadMode,
     /// Whether the fault injector runs.
     faults: bool,
+    /// Every node takes a snapshot, and trims its log, after this many entries (0: never).
+    snapshot_every: u64,
 }
 
 impl Default for Plan {
@@ -57,6 +59,7 @@ impl Default for Plan {
             request_timeout: Duration::from_millis(500),
             read_mode: ReadMode::Linearizable,
             faults: true,
+            snapshot_every: 0,
         }
     }
 }
@@ -67,6 +70,8 @@ struct Run {
     faults: Vec<String>,
     /// Reads answered by a node that was not the leader.
     follower_reads: usize,
+    /// How far the logs of the nodes running at the end have been trimmed.
+    trimmed_through: Vec<u64>,
 }
 
 type Shared = Arc<tokio::sync::Mutex<TestCluster>>;
@@ -91,6 +96,7 @@ async fn run_simulation(seed: u64, plan: Plan) -> Run {
     let cluster: Shared = Arc::new(tokio::sync::Mutex::new(TestCluster::start_simulated(
         &ids,
         plan.read_mode,
+        plan.snapshot_every,
     )));
     let history = Arc::new(Mutex::new(History::new()));
     let end = Instant::now() + plan.duration;
@@ -128,10 +134,14 @@ async fn run_simulation(seed: u64, plan: Plan) -> Run {
         client.await.unwrap();
     }
     let history = std::mem::take(&mut *history.lock().unwrap());
+    let cluster = cluster.lock().await;
+    let running = ids.iter().filter(|&&id| cluster.is_running(id));
+    let trimmed_through = running.map(|&id| cluster.snapshot(id).log_base).collect();
     Run {
         history,
         faults,
         follower_reads: follower_reads.load(Ordering::Relaxed),
+        trimmed_through,
     }
 }
 
@@ -479,6 +489,12 @@ fn run_seeds(default: &[u64], plan: Plan) {
             "seed {seed}: only {} reads were answered by followers",
             run.follower_reads
         );
+        assert!(
+            plan.snapshot_every == 0
+                || run.trimmed_through.iter().any(|&t| t > plan.snapshot_every),
+            "seed {seed}: no log was trimmed more than once: {:?}",
+            run.trimmed_through
+        );
     }
 }
 
@@ -492,6 +508,18 @@ fn seeded_runs_with_partitions_and_crashes_are_linearizable() {
 fn seeded_runs_with_followers_answering_reads_are_linearizable() {
     let plan = Plan {
         read_mode: ReadMode::AnyNode,
+        ..Plan::default()
+    };
+    run_seeds(&[1, 2, 3], plan);
+}
+
+/// The same, with every node trimming its log every few entries, so that crashes, elections and
+/// replaced entries meet a log file that is just being rewritten, and nodes that were away are
+/// sent snapshots.
+#[test]
+fn seeded_runs_with_logs_being_trimmed_are_linearizable() {
+    let plan = Plan {
+        snapshot_every: 20,
         ..Plan::default()
     };
     run_seeds(&[1, 2, 3], plan);
@@ -541,7 +569,7 @@ fn simulate_stale_read() -> History {
     raft_core::clock::set_thread_clock(|| tokio::time::Instant::now().into_std());
     raft_core::clock::seed_thread_rng(1);
     let history = runtime.block_on(async {
-        let cluster = TestCluster::start_simulated(&[1, 2, 3], ReadMode::Local);
+        let cluster = TestCluster::start_simulated(&[1, 2, 3], ReadMode::Local, 0);
         let old = cluster.wait_for_leader(Duration::from_secs(10)).await;
         let mut history = History::new();
 

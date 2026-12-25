@@ -57,7 +57,7 @@ pub fn save_hard_state(path: &Path, state: &PersistentState) -> Result<(), HardS
 /// fsynced. Windows has no equivalent (and does not allow opening a directory
 /// this way), so there it is a no-op.
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -66,7 +66,7 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

@@ -495,6 +495,9 @@ fn leader_with_a_lagging_peer(dir: &TestDir, max_lag_bytes: u64) -> (Cluster, Ou
 fn tick(cluster: &mut Cluster) {
     cluster.heartbeat_tick();
     cluster.maybe_snapshot();
+    while cluster.trimming_log {
+        assert!(run_job(cluster));
+    }
 }
 
 #[test]
@@ -966,6 +969,6 @@ fn the_node_carries_on_while_its_snapshot_is_written() {
 
 #[test]
 fn a_panic_in_snapshot_work_is_an_error_like_any_other() {
-    let failed: Result<(), String> = jobs::guarded(|| panic!("boom"));
+    let failed: Result<(), String> = jobs::guarded(|| -> Result<(), String> { panic!("boom") });
     assert!(failed.unwrap_err().contains("panicked"));
 }

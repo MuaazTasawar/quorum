@@ -1,4 +1,4 @@
-//! Snapshot work that takes time in proportion to the size of the state (encoding, writing,
+//! Work that takes time in proportion to the size of the state or of the log (encoding, writing,
 //! reading, checking, decoding), done away from the event loop.
 //!
 //! While the loop is busy the node answers nobody: a leader sends no heartbeats and is replaced,
@@ -29,6 +29,13 @@ pub(super) enum JobResult {
     Loaded(Result<(SnapshotMetadata, storage::SnapshotFile), String>),
     /// A snapshot from the leader was checked, decoded and written under a temporary name.
     Received(Result<ReceivedSnapshot, String>),
+    /// A log file without the entries through `upto` is on disk, under a temporary name.
+    LogRewritten {
+        upto: u64,
+        /// How many times it has been extended by what was appended meanwhile.
+        extended: u32,
+        result: Result<storage::RewrittenLog, String>,
+    },
     /// State that was replaced has been freed.
     Freed,
 }
@@ -44,6 +51,8 @@ pub(super) struct Jobs {
     runner: Runner,
     queue: VecDeque<Job>,
     running: bool,
+    /// For simulations: how long a job takes on their clock, which stands still while it runs.
+    pub(super) simulated_time: Option<std::time::Duration>,
     done_tx: mpsc::UnboundedSender<JobResult>,
     done_rx: mpsc::UnboundedReceiver<JobResult>,
 }
@@ -65,6 +74,7 @@ impl Jobs {
             runner,
             queue: VecDeque::new(),
             running: false,
+            simulated_time: None,
             done_tx,
             done_rx,
         }
@@ -72,6 +82,12 @@ impl Jobs {
 
     pub(super) fn submit(&mut self, job: Job) {
         self.queue.push_back(job);
+        self.start_next();
+    }
+
+    /// Before any that are waiting: for work that is the continuation of the last job.
+    pub(super) fn submit_next(&mut self, job: Job) {
+        self.queue.push_front(job);
         self.start_next();
     }
 
@@ -100,9 +116,18 @@ impl Jobs {
                 };
                 self.running = true;
                 let done = self.done_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    // Fails only if the node has stopped meanwhile.
-                    let _ = done.send(job());
+                // Sending fails only if the node has stopped meanwhile.
+                let Some(time) = self.simulated_time else {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = done.send(job());
+                    });
+                    return;
+                };
+                tokio::spawn(async move {
+                    if let Ok(result) = tokio::task::spawn_blocking(job).await {
+                        tokio::time::sleep(time).await;
+                        let _ = done.send(result);
+                    }
                 });
             }
             #[cfg(test)]
@@ -119,11 +144,11 @@ impl Jobs {
 
 /// Runs a job's work and turns a panic into an error, so that the loop always hears back: a job
 /// that vanished would block every later one for as long as the node runs.
-pub(super) fn guarded<T>(
-    work: impl FnOnce() -> Result<T, storage::SnapshotError>,
+pub(super) fn guarded<T, E: std::fmt::Display>(
+    work: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         Ok(result) => result.map_err(|e| e.to_string()),
-        Err(_) => Err("the snapshot work panicked".to_string()),
+        Err(_) => Err("the work panicked".to_string()),
     }
 }

@@ -43,7 +43,7 @@ fn install_answer(
 
 /// The bytes of a snapshot file at `index` (term `snap_term`) whose state holds
 /// `keys` and whose membership is `members`.
-fn snapshot_bytes(
+pub(super) fn snapshot_bytes(
     index: u64,
     snap_term: Term,
     members: &[(NodeId, &str)],
@@ -92,7 +92,7 @@ fn chunk_from_leader(
 
 /// Sends `bytes` to the cluster from leader 2 in pieces of `chunk` bytes, following
 /// the follower's answers like a real leader would, and returns every answer.
-fn send_snapshot(
+pub(super) fn send_snapshot(
     cluster: &mut Cluster,
     outputs: &mut Outputs,
     bytes: &[u8],

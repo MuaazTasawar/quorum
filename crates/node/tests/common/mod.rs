@@ -142,6 +142,8 @@ pub struct TestCluster {
     /// entries behind it. Applies to nodes launched afterwards.
     snapshot_threshold: u64,
     snapshot_retain: u64,
+    /// See `Cluster::simulate_job_time`.
+    job_time: Option<Duration>,
     /// Size of each piece a snapshot is sent in.
     snapshot_chunk_bytes: usize,
     network: Arc<Network>,
@@ -168,13 +170,16 @@ impl TestCluster {
     /// time does not advance while a node blocks on its disk, so the spurious elections
     /// that rule it out on the real clock cannot happen, and short timeouts mean many more
     /// elections, and so more chances to catch a bug, per simulated second.
-    pub fn start_simulated(ids: &[NodeId], read_mode: ReadMode) -> Self {
+    ///
+    /// Every node snapshots after `snapshot_threshold` applied entries (0: never).
+    pub fn start_simulated(ids: &[NodeId], read_mode: ReadMode, snapshot_threshold: u64) -> Self {
         Self::build(
             ids,
             read_mode,
             Limits::default(),
-            (0, 0, DEFAULT_SNAPSHOT_CHUNK_BYTES as usize),
+            (snapshot_threshold, 0, DEFAULT_SNAPSHOT_CHUNK_BYTES as usize),
             raft_core::ElectionTimeoutConfig::default(),
+            Some(Duration::from_millis(40)),
         )
     }
 
@@ -270,6 +275,7 @@ impl TestCluster {
             limits,
             (snapshot_threshold, snapshot_retain, snapshot_chunk_bytes),
             real_time_elections(),
+            None,
         )
     }
 
@@ -279,6 +285,7 @@ impl TestCluster {
         limits: Limits,
         (snapshot_threshold, snapshot_retain, snapshot_chunk_bytes): (u64, u64, usize),
         election_timeout: raft_core::ElectionTimeoutConfig,
+        job_time: Option<Duration>,
     ) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -294,6 +301,7 @@ impl TestCluster {
             catch_up_timeout: DEFAULT_CATCH_UP_TIMEOUT,
             snapshot_threshold,
             snapshot_retain,
+            job_time,
             snapshot_chunk_bytes,
             network: Arc::new(Network::default()),
             nodes: BTreeMap::new(),
@@ -370,7 +378,11 @@ impl TestCluster {
         };
 
         let recovered = Persistence::open(self.node_dir(id)).expect("storage should open");
-        let (cluster, handle) = Cluster::new(config, recovered, peer_outboxes, inbox_rx, connector);
+        let (mut cluster, handle) =
+            Cluster::new(config, recovered, peer_outboxes, inbox_rx, connector);
+        if let Some(time) = self.job_time {
+            cluster.simulate_job_time(time);
+        }
         let (stop, stop_rx) = oneshot::channel::<()>();
         let join = tokio::spawn(cluster.run_until(async move {
             let _ = stop_rx.await;

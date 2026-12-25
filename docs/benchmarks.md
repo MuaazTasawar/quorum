@@ -136,6 +136,27 @@ Before, every write sent the stopped follower all it was missing once more, and 
 leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
 the message never arrived.
 
+## Results: trimming the log
+
+A node that trims its log rewrites the file: everything that is kept, 1000 entries by default. Before, it did so on the
+event loop and did nothing else meanwhile. After, another thread writes the new file. 16 clients writing 64 KB values, a
+snapshot every 1500 entries, SSD, four runs of 40 s each, taken in turn, with one more client reading from the leader all
+the time.
+
+| | Before | After |
+|---|---:|---:|
+| Longest read | 3.0 to 3.1 s | **0.6 to 1.0 s** |
+| Longest write | 2.7 to 3.0 s | **0.5 to 1.0 s** |
+| Read p99 | 1.8 to 2.5 s | **0.4 to 0.7 s** |
+| Writes with an unknown outcome, all runs | 95 | **0** |
+| Writes | 164 to 234 /s | 184 to 245 /s |
+
+- A freeze of 3 s is longer than the default election timeout of 1 to 2 s, so a leader could lose its leadership over it.
+  These runs used 3 to 6 s to keep the leader in place.
+- What remains is probably the ordinary log writes waiting for a disk on which three nodes write snapshots and logs at
+  once; this was not measured separately.
+- "Before" is a build from shortly before Phase 51 was finished; the trimming code did not change between that and Phase 52.
+
 ## Results: reads that share heartbeat rounds
 
 Phase 50, where every batch of reads began a heartbeat round of its own, against Phase 51, where reads that arrive during a

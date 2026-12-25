@@ -1,6 +1,7 @@
 use crate::hard_state::{load_hard_state, save_hard_state, HardStateError};
 use crate::kv_store::KvStore;
 use crate::lock::{DirLock, LockError};
+use crate::log_rewrite::{LogRewrite, RewrittenLog};
 use crate::snapshot::{
     load_snapshot, remove_leftovers, save_snapshot, PreparedSnapshot, SnapshotError,
     SnapshotMetadata, SNAPSHOT_FILE,
@@ -38,10 +39,23 @@ pub enum PersistenceError {
     /// exist nowhere afterwards.
     #[error("cannot discard the log through {requested}: the snapshot only reaches {snapshot}")]
     CompactBeyondSnapshot { requested: u64, snapshot: u64 },
+    /// The log was truncated or replaced while a shorter file was being written from it.
+    #[error("the log has changed since the new log file was begun")]
+    StaleLogRewrite,
+}
+
+impl PersistenceError {
+    /// Whether the node must stop: the log is no longer certain to survive a crash.
+    pub fn leaves_log_in_doubt(&self) -> bool {
+        matches!(self, Self::Wal(WalError::ReplacementNotDurable(_)))
+    }
 }
 
 /// Refuses a log that does not continue right after `index`: it would not be readable again.
-fn check_continues_after(index: u64, entries: &[LogEntry]) -> Result<(), PersistenceError> {
+pub(crate) fn check_continues_after(
+    index: u64,
+    entries: &[LogEntry],
+) -> Result<(), PersistenceError> {
     for (expected, entry) in (index + 1..).zip(entries) {
         if entry.index != expected {
             return Err(PersistenceError::LogGap {
@@ -107,6 +121,7 @@ impl Persistence {
         // Before reading anything: another node writing here would make it all meaningless.
         let lock = DirLock::acquire(&dir)?;
         remove_leftovers(&dir);
+        crate::log_rewrite::remove_leftovers(&dir);
 
         let wal_path = dir.join(WAL_FILE);
         let hard_state_path = dir.join(HARD_STATE_FILE);
@@ -225,18 +240,58 @@ impl Persistence {
     ///
     /// `kept` is every entry after `index`, which the caller has in memory: reading them back
     /// would mean going through the whole file, most of which is about to be thrown away.
+    ///
+    /// Takes as long as writing `kept` takes. A running node does it in steps, the long one on
+    /// another thread: [`begin_log_rewrite`](Self::begin_log_rewrite), [`LogRewrite::write`],
+    /// [`adopt_rewritten_log`](Self::adopt_rewritten_log).
     pub fn compact_log_through(
         &mut self,
         index: u64,
         kept: &[LogEntry],
     ) -> Result<(), PersistenceError> {
+        let rewritten = self.begin_log_rewrite(index)?.write(kept)?;
+        self.adopt_rewritten_log(rewritten, &[])
+    }
+
+    /// The first step of discarding the entries through `index`, which the snapshot on disk
+    /// must cover. Changes nothing.
+    pub fn begin_log_rewrite(&self, index: u64) -> Result<LogRewrite, PersistenceError> {
         if index > self.snapshot_base {
             return Err(PersistenceError::CompactBeyondSnapshot {
                 requested: index,
                 snapshot: self.snapshot_base,
             });
         }
-        self.keep_only(index, kept)
+        Ok(LogRewrite::new(
+            self.wal.path(),
+            index,
+            self.wal.generation(),
+        ))
+    }
+
+    /// Whether the log has only been appended to since `rewritten` was begun.
+    pub fn is_current(&self, rewritten: &RewrittenLog) -> bool {
+        rewritten.generation() == self.wal.generation()
+    }
+
+    /// The last step: makes a file written elsewhere the log. `since` must be every entry after
+    /// [`RewrittenLog::through`], that is all that was appended meanwhile. Costs a write of those
+    /// and a rename. Refused if the log was truncated or replaced meanwhile: the file may hold
+    /// entries that are no longer in it.
+    ///
+    /// After an error the log is as it was, unless
+    /// [`leaves_log_in_doubt`](PersistenceError::leaves_log_in_doubt) says otherwise.
+    pub fn adopt_rewritten_log(
+        &mut self,
+        mut rewritten: RewrittenLog,
+        since: &[LogEntry],
+    ) -> Result<(), PersistenceError> {
+        if !self.is_current(&rewritten) {
+            return Err(PersistenceError::StaleLogRewrite);
+        }
+        rewritten.extend(since)?;
+        rewritten.hand_over(|file, tmp_path| self.wal.swap_in(file, tmp_path))?;
+        Ok(())
     }
 
     /// Rewrites the log as `kept`, which must continue right after `index`.
