@@ -157,6 +157,24 @@ the time.
   once; this was not measured separately.
 - "Before" is a build from shortly before Phase 51 was finished; the trimming code did not change between that and Phase 52.
 
+The same on Linux, with five nodes on one GitHub-hosted machine, the default election timeout of 1 to 2 s, and one small
+read after another to every node, answered from memory by its event loop. Four runs of 40 s of each version, in turn:
+
+| | Before | After |
+|---|---:|---:|
+| Longest read | 2.1 to 2.3 s | **0.5 to 0.6 s** |
+| Longest write | 2.1 to 2.4 s | **0.3 to 0.4 s** |
+| Reads over 1 s, all runs | 163 of 23 244 | **0** of 24 430 |
+| Reads over 300 ms | 221 | **74** |
+| Reads over 100 ms | **617** | 1864 |
+| Read p99 | 227 to 314 ms | 207 to 224 ms |
+| Elections during the load | 3 | **0** |
+| Writes with an unknown outcome | 20 | **0** |
+| Writes | 292 /s | 294 /s |
+
+- Short waits, of 100 to 300 ms, became more common: probably because the new file is now written while the node goes on
+  using the same disk, instead of while it stands still. This was not examined further.
+
 To compare any two versions on five nodes, run [`scripts/measure_freezes.py`](../scripts/measure_freezes.py) or start the
 workflow **Measure freezes** on GitHub (Actions > Measure freezes > Run workflow). It writes a table to the run's summary.
 
