@@ -638,6 +638,13 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   (Cluster::simulate_job_time): without that nothing arrives during a job and a lost tail went unnoticed; with it, caught.
 - Measured (64 KB values): longest freeze 3.0-3.1 s -> 0.6-1.0 s, unknown outcomes 95 -> 0. Mutation checks: 17 caught.
 
+## Phase 54 (in progress): the freeze measured on five nodes, on GitHub
+- scripts/measure_freezes.py: any number of builds in turn, 64 KB writes, one local read after another to every node (answered
+  by the event loop without quorum or disk). Fails if a node dies, never trims, or the nodes do not end up equal.
+- .github/workflows/freezes.yml: started by hand, builds a baseline (default 8b176de, before Phase 53) and this version on one
+  machine. Not part of CI: timings there vary, so they are reported and not checked.
+- CI on Linux for Phase 53: 864 tests passed.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)

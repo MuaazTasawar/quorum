@@ -1,0 +1,55 @@
+# How long nodes stop answering while they trim their logs, compared with an older version.
+# Started by hand: Actions > Measure freezes > Run workflow. The table is in the run's summary.
+name: Measure freezes
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Commit to compare with (full SHA or tag)
+        # The last version that trimmed the log on the event loop.
+        default: 8b176de0148eea27fcd5a3ecfb29c5ac2b090910
+      rounds:
+        description: Runs of each version
+        default: "4"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    name: Five nodes, before and after
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: current
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.baseline }}
+          path: baseline
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the baseline
+        working-directory: baseline
+        run: cargo build --release --locked -p node
+
+      - name: Build this version and the bench tool
+        working-directory: current
+        run: cargo build --release --locked -p node -p bench
+
+      - name: Measure
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          nproc; df -h "$RUNNER_TEMP"
+          python3 current/scripts/measure_freezes.py \
+            --bench current/target/release/bench --rounds "$ROUNDS" \
+            --directory "$RUNNER_TEMP" --summary "$GITHUB_STEP_SUMMARY" \
+            before=baseline/target/release/node after=current/target/release/node

@@ -161,7 +161,9 @@ quorum/
 ├── docker-compose.yml          # 5-node cluster, one named data volume per node
 ├── docker-compose.tls.yml      # overlay: peer mutual TLS with certgen's certificates
 ├── .cargo/config.toml          # Test-runner settings (two test threads by default)
-├── .github/workflows/ci.yml    # Build, test, fmt, clippy, Docker image
+├── .github/workflows/
+│   ├── ci.yml                  # Build, test, fmt, clippy, Docker image
+│   └── freezes.yml             # Started by hand: how long nodes stop answering, against an older version
 ├── LICENSE
 │
 ├── crates/
@@ -238,7 +240,8 @@ quorum/
 │   └── security.md             # tokens, TLS, what is not protected yet
 │
 └── scripts/
-    └── demo.ps1                # the leader-crash demo, end to end
+    ├── demo.ps1                # the leader-crash demo, end to end
+    └── measure_freezes.py      # how long nodes stop answering under write load, for any builds
 ```
 
 ### Crate dependency graph

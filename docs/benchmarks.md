@@ -157,6 +157,9 @@ the time.
   once; this was not measured separately.
 - "Before" is a build from shortly before Phase 51 was finished; the trimming code did not change between that and Phase 52.
 
+To compare any two versions on five nodes, run [`scripts/measure_freezes.py`](../scripts/measure_freezes.py) or start the
+workflow **Measure freezes** on GitHub (Actions > Measure freezes > Run workflow). It writes a table to the run's summary.
+
 ## Results: reads that share heartbeat rounds
 
 Phase 50, where every batch of reads began a heartbeat round of its own, against Phase 51, where reads that arrive during a
