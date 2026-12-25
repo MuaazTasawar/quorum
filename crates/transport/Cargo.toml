@@ -6,10 +6,8 @@ edition = "2021"
 [dependencies]
 raft-core = { path = "../raft-core" }
 tokio = { workspace = true }
-serde = { workspace = true }
 bincode = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 # Mutual TLS for the peer port. Same versions and backend as the node's HTTPS: `ring`, because
 # the default (aws-lc-rs) needs CMake and NASM on Windows.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

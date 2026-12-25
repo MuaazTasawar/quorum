@@ -23,9 +23,9 @@
   .healthy { color: var(--ok); } .degraded { color: var(--warn); }
   .no-leader, .no-quorum, .unreachable, .error { color: var(--bad); }
   #notes { color: var(--warn); }
-  form { display: flex; gap: 6px; }
+  form { display: flex; gap: 6px; max-width: 100%; }
   input { background: var(--panel); color: var(--text); border: 1px solid var(--line);
-          border-radius: 6px; padding: 6px 10px; width: 340px; max-width: 80vw; }
+          border-radius: 6px; padding: 6px 10px; width: 340px; min-width: 0; }
   button { background: var(--info); color: #06121f; border: 0; border-radius: 6px;
            padding: 6px 14px; font-weight: 600; cursor: pointer; }
   main { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));

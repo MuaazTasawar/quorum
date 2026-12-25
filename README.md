@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-848_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-847_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **848 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **847 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -827,6 +827,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 
 - **Rust 1.85 or newer** (stable)
 - On Windows, the MSVC build tools (the `ring` crate used by TLS needs a C compiler)
+- On Linux, `pkg-config` and the OpenSSL headers (`sudo apt install pkg-config libssl-dev`), for the HTTP client the SDK and the tools use. The node itself does not need them
 - **Docker + Docker Compose**, only for the 5-node demo
 
 ### Run the test suite
@@ -835,7 +836,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **848 tests** (3 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **847 tests** (4 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1118,7 +1119,7 @@ Beyond the tests themselves, every phase was checked with:
 | `simulation_test` | Seeded runs on virtual time with random faults; every history passes the linearizability checker (`common/linearizability.rs`) |
 | `backpressure_test` | Bounded queues, `Retry-After`, group commit, torn-WAL recovery |
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
-| `snapshot_test` / `install_snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes, a dead or slow node not holding back the log |
+| `snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes, a dead or slow node not holding back the log |
 | `api_test` / `sdk_test` | Status codes, binary values, key rules, SDK retries and leader tracking against a real cluster |
 | `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; idle sessions close alike on every node through snapshots and restarts |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
@@ -1294,7 +1295,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **848** |
+| Tests | **847** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

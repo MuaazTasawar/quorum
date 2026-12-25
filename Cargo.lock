@@ -323,7 +323,6 @@ dependencies = [
  "storage",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1026,7 +1025,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "bincode",
  "client",
  "raft-core",
  "rand 0.8.8",
@@ -1271,8 +1269,6 @@ version = "0.1.0"
 dependencies = [
  "rand 0.8.8",
  "serde",
- "thiserror 1.0.69",
- "tracing",
 ]
 
 [[package]]
@@ -2064,11 +2060,9 @@ dependencies = [
  "raft-core",
  "rcgen",
  "rustls",
- "serde",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
- "tracing",
  "x509-parser",
 ]
 

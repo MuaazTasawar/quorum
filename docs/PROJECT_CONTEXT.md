@@ -567,7 +567,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   re-add it instead, as the README says. Found while measuring; not a bug.
 - Measured (release, 229 MB snapshot): leader +231 MB -> +3 MB during the transfer, returning node peak 490 -> 350 MB; killed
   with 94 and 120 MB stored, it carried on from them after a restart. Mutation checks: 17 caught (one redundant bounds
-  check removed). crates/node/tests/install_snapshot_test.rs is an empty placeholder since Phase 12 (tests are elsewhere).
+  check removed).
 
 ## Phase 49 (done): a slow member holds back neither the log nor the writes (824 tests, 827 on Unix)
 - cluster/snapshot.rs find_outrun_peers, every heartbeat tick: a peer that answers, match_index > 0 (0 = a new leader does not
@@ -612,6 +612,20 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Measured: reads only faster in 8 of 8 pairs (4-63%, noisy machine); 90/10 mix: reads -2%, read p50 +5%, write p50 -20%.
   Mutation checks: 7 caught.
 
+## Phase 52 (done): cleanup, and checks on Linux, Docker and in a browser (847 tests, 851 on Unix)
+- Removed: empty install_snapshot_test.rs, dependencies nothing used (uuid; tracing in client, raft-core, transport; bincode in
+  node; thiserror in raft-core; serde in transport). Unix runs 4 more tests than Windows, not 3 as written until now.
+- Whole suite in a rust:1-slim-bookworm container (needs pkg-config, libssl-dev): one failure, a unit test's leader stepped down
+  because a slow disk outlasted its 300 ms election timeout. Unit-test clusters now use 5-10 s (tests/mod.rs patient()); time
+  passes only by hand (age_all_acks, silence: 60 s).
+- Docker, 5 nodes, 64 KB values: 300 writes each read back at another node, none stale; a snapshot transfer killed with 10 of
+  86 MiB stored carried on from there; one member on a 4 Mbit/s link: writes as fast as with all links open.
+- FOUND, NOT FIXED: compact_log -> Wal::replace_with writes and fsyncs all kept entries on the event loop. Measured up to
+  977 ms, on every node at nearly the same moment. In one earlier run, on a slower disk, a leader was silent for over 2 s while
+  all nodes wrote snapshots and lost its leadership (9 unknown outcomes); trimming is the likely cause, not proven.
+- Dashboard viewed in a browser for the first time: right under load and when a leader is killed. Fixed: on a phone-sized
+  screen the node list pushed the button off the edge.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -629,6 +643,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 49 a slow member holds back neither the log nor the writes (done)
 50 linearizable reads answered by followers (done)
 51 reads share heartbeat rounds (done)
+52 cleanup, and checks on Linux, Docker and in a browser (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -690,4 +705,5 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 ## Known limitations (roadmap)
 The state must fit in memory (snapshots up to 1 GiB);
 a leader that is killed (not stopped) still leaves the others to wait out an election timeout.
-The storage directory is locked since Phase 37. The dashboard's rendering has never been viewed in a browser.
+The storage directory is locked since Phase 37.
+Trimming the log rewrites the file, all of what is kept, on the event loop: up to about 1 s on a busy disk (see Phase 52).

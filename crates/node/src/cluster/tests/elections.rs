@@ -28,14 +28,6 @@ fn the_configured_election_timeout_is_the_one_the_cluster_runs_on() {
 }
 
 #[test]
-fn the_default_cluster_still_uses_the_fast_range_the_tests_rely_on() {
-    let dir = TestDir::new();
-    let cluster = build_cluster(&dir, &[2, 3]);
-    assert_eq!(cluster.election_timeout.min, Duration::from_millis(150));
-    assert_eq!(cluster.election_timeout.max, Duration::from_millis(300));
-}
-
-#[test]
 fn an_election_timeout_starts_a_pre_vote_and_changes_no_state() {
     let dir = TestDir::new();
     {

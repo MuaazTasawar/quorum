@@ -85,6 +85,13 @@ fn make_cluster_full(
     (cluster, outputs)
 }
 
+/// Unit tests make things time out by hand (`age_all_acks`), so the real clock must not do it
+/// for them: with the 150-300 ms default, a slow disk made test leaders step down. A minute of
+/// silence must still count as more than five of these timeouts.
+fn patient() -> ElectionTimeoutConfig {
+    ElectionTimeoutConfig::from_min(Duration::from_secs(5))
+}
+
 fn make_cluster_core(
     dir: &Path,
     peer_ids: &[NodeId],
@@ -92,14 +99,7 @@ fn make_cluster_core(
     limits: Limits,
     connector: PeerConnector,
 ) -> (Cluster, Outputs) {
-    make_cluster_timed(
-        dir,
-        peer_ids,
-        read_mode,
-        limits,
-        connector,
-        ElectionTimeoutConfig::default(),
-    )
+    make_cluster_timed(dir, peer_ids, read_mode, limits, connector, patient())
 }
 
 fn make_cluster_timed(
@@ -326,7 +326,7 @@ fn pre_vote_response(term: Term, vote_granted: bool, request_term: Term) -> RpcM
 /// Makes the node behave as if it last heard from a leader long ago.
 fn forget_leader_contact(cluster: &mut Cluster) {
     let long_ago = std::time::Instant::now()
-        .checked_sub(Duration::from_secs(5))
+        .checked_sub(Duration::from_secs(60))
         .unwrap_or_else(std::time::Instant::now);
     cluster.volatile.last_heartbeat = long_ago;
 }
@@ -334,7 +334,7 @@ fn forget_leader_contact(cluster: &mut Cluster) {
 /// Makes every follower's last acknowledgement of this leader ancient.
 fn age_all_acks(cluster: &mut Cluster) {
     let long_ago = std::time::Instant::now()
-        .checked_sub(Duration::from_secs(5))
+        .checked_sub(Duration::from_secs(60))
         .unwrap_or_else(std::time::Instant::now);
     for acked_at in cluster.leader_state.last_ack.values_mut() {
         *acked_at = long_ago;
