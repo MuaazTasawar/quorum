@@ -3,8 +3,8 @@
 
 Starts a cluster on this machine for each build given, writes large values so that every node
 keeps taking snapshots and trimming its log, and meanwhile sends every node one small read after
-another. With QUORUM_LOCAL_READS the event loop answers those from memory, without a quorum round
-or a disk access, so a read that takes long has waited for a busy event loop (or for the CPU).
+another. With QUORUM_LOCAL_READS the event loop answers those at once (the leader from memory, a
+follower by naming the leader), without a quorum round or a disk access, so a read that takes long has waited for a busy event loop (or for the CPU).
 
 The builds take turns, and every other round runs in the opposite order, so that a machine that
 gets slower or faster over time does not favour one of them.
@@ -31,27 +31,33 @@ RAFT_PORT = 19200
 
 
 class Cluster:
-    def __init__(self, binary, nodes, directory, options):
+    def __init__(self, binary, nodes, directory, options, reads="QUORUM_LOCAL_READS"):
+        self.binary = binary
+        self.directory = directory
+        self.options = options
+        self.reads = reads
         self.ids = range(1, nodes + 1)
         self.processes = {}
-        self.logs = {}
+        self.logs = {i: os.path.join(directory, f"node{i}.log") for i in self.ids}
         for i in self.ids:
-            peers = ",".join(f"{p}=127.0.0.1:{RAFT_PORT + p}" for p in self.ids if p != i)
-            env = dict(
-                os.environ,
-                QUORUM_NODE_ID=str(i),
-                QUORUM_LISTEN_ADDR=f"127.0.0.1:{RAFT_PORT + i}",
-                QUORUM_METRICS_ADDR=f"127.0.0.1:{HTTP_PORT + i}",
-                QUORUM_PEERS=peers,
-                QUORUM_STORAGE_DIR=os.path.join(directory, f"node{i}"),
-                QUORUM_LOCAL_READS="true",
-                QUORUM_SNAPSHOT_THRESHOLD=str(options.snapshot_threshold),
-                QUORUM_ELECTION_TIMEOUT_MS=str(options.election_timeout_ms),
-                RUST_LOG="warn",
-            )
-            self.logs[i] = os.path.join(directory, f"node{i}.log")
-            with open(self.logs[i], "wb") as log:
-                self.processes[i] = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
+            self.start(i)
+
+    def start(self, i):
+        peers = ",".join(f"{p}=127.0.0.1:{RAFT_PORT + p}" for p in self.ids if p != i)
+        env = dict(
+            os.environ,
+            QUORUM_NODE_ID=str(i),
+            QUORUM_LISTEN_ADDR=f"127.0.0.1:{RAFT_PORT + i}",
+            QUORUM_METRICS_ADDR=f"127.0.0.1:{HTTP_PORT + i}",
+            QUORUM_PEERS=peers,
+            QUORUM_STORAGE_DIR=os.path.join(self.directory, f"node{i}"),
+            QUORUM_SNAPSHOT_THRESHOLD=str(self.options.snapshot_threshold),
+            QUORUM_ELECTION_TIMEOUT_MS=str(self.options.election_timeout_ms),
+            RUST_LOG="warn",
+        )
+        env[self.reads] = "true"
+        with open(self.logs[i], "ab") as log:
+            self.processes[i] = subprocess.Popen([self.binary], env=env, stdout=log, stderr=log)
 
     def health(self, i):
         connection = http.client.HTTPConnection("127.0.0.1", HTTP_PORT + i, timeout=5)

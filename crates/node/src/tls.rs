@@ -68,7 +68,7 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> anyhow::Result<A
         anyhow::anyhow!("cannot read a private key from {}: {e}", key_path.display())
     })?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = transport::tls::crypto_provider();
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow::anyhow!("TLS protocol versions: {e}"))?

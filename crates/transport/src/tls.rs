@@ -51,6 +51,14 @@ pub const NODE_ID_URI_PREFIX: &str = "urn:quorum:node:";
 /// name, `quorum-node<id>`. They are still accepted, so a cluster need not be re-keyed.
 const LEGACY_COMMON_NAME_PREFIX: &str = "quorum-node";
 
+/// The cryptography behind every TLS connection of a node: *ring*, which needs no more to build
+/// than a C compiler. rustls marks it as deprecated because it has no post-quantum key exchange,
+/// not because of a flaw; its other provider brings a second, larger C library with it.
+#[allow(deprecated)]
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// The node id a certificate (DER) is for: its `urn:quorum:node:<id>` name or, failing that, a
 /// `quorum-node<id>` common name. The error says, in an operator's words, why there is none.
 pub fn node_id_of_certificate(der: &[u8]) -> Result<NodeId, String> {
@@ -232,7 +240,7 @@ impl PeerTls {
             PeerTlsError(format!("cannot read a private key from the key file: {e}"))
         })?;
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crypto_provider();
 
         let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
             .build()
@@ -708,7 +716,7 @@ mod tests {
         roots
             .add(CertificateDer::from_pem_slice(ca.cert.pem().as_bytes()).unwrap())
             .unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crypto_provider();
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

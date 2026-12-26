@@ -1,3 +1,4 @@
+use crate::checksum::crc32;
 use raft_core::PersistentState;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -9,7 +10,16 @@ pub enum HardStateError {
     Io(#[from] std::io::Error),
     #[error("hard-state file is unreadable or corrupt: {0}")]
     Codec(#[from] bincode::Error),
+    #[error(
+        "the hard-state file is damaged: the node cannot know its term or whom it voted for. \
+         Replace this node (remove it from the cluster and add a new one)"
+    )]
+    Damaged,
 }
+
+/// Follows the state in the file, and is followed by the CRC-32 of the state. At the end, since
+/// builds from before the checksum read the state from the start and ignore what comes after it.
+const CHECKED: &[u8; 4] = b"QHS2";
 
 fn temp_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -24,11 +34,33 @@ fn temp_path(path: &Path) -> PathBuf {
 /// a silent reset to defaults: a node that quietly forgets its vote could grant a
 /// second vote in a term it already voted in, which is exactly the failure this
 /// file exists to prevent. Better to refuse to start and let an operator look.
+///
+/// A file without a checksum is from an older build. It gets one with the next save.
 pub fn load_hard_state(path: &Path) -> Result<PersistentState, HardStateError> {
     match fs::read(path) {
-        Ok(bytes) => Ok(bincode::deserialize(&bytes)?),
+        Ok(bytes) => decode(&bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistentState::default()),
         Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn encode(state: &PersistentState) -> Result<Vec<u8>, HardStateError> {
+    let mut bytes = bincode::serialize(state)?;
+    let crc = crc32(&bytes);
+    bytes.extend_from_slice(CHECKED);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    Ok(bytes)
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<PersistentState, HardStateError> {
+    let state: PersistentState = bincode::deserialize(bytes)?;
+    let (encoded, rest) = bytes.split_at(bincode::serialized_size(&state)? as usize);
+    let mut checked = CHECKED.to_vec();
+    checked.extend_from_slice(&crc32(encoded).to_le_bytes());
+    if rest.is_empty() || rest == checked {
+        Ok(state)
+    } else {
+        Err(HardStateError::Damaged)
     }
 }
 
@@ -37,7 +69,7 @@ pub fn load_hard_state(path: &Path) -> Result<PersistentState, HardStateError> {
 /// power loss. The rename is atomic, so a crash at any point leaves either the
 /// complete old state or the complete new state, never a torn mixture.
 pub fn save_hard_state(path: &Path, state: &PersistentState) -> Result<(), HardStateError> {
-    let encoded = bincode::serialize(state)?;
+    let encoded = encode(state)?;
     let tmp = temp_path(path);
     {
         let mut file = OpenOptions::new()
@@ -141,6 +173,23 @@ mod tests {
         let dir = TestDir::new();
         fs::write(dir.file(), b"\x01\x02").unwrap();
         assert!(load_hard_state(&dir.file()).is_err());
+    }
+
+    #[test]
+    fn a_file_from_before_the_checksum_is_read_and_older_builds_read_the_new_one() {
+        let dir = TestDir::new();
+        for state in [state(7, Some(3)), state(9, None)] {
+            fs::write(dir.file(), bincode::serialize(&state).unwrap()).unwrap();
+            let loaded = load_hard_state(&dir.file()).unwrap();
+            assert_eq!(loaded.current_term, state.current_term);
+            assert_eq!(loaded.voted_for, state.voted_for);
+
+            save_hard_state(&dir.file(), &state).unwrap();
+            let bytes = fs::read(dir.file()).unwrap();
+            let as_before: PersistentState = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(as_before.current_term, state.current_term);
+            assert_eq!(as_before.voted_for, state.voted_for);
+        }
     }
 
     #[test]

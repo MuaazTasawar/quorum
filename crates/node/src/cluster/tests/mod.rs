@@ -188,11 +188,17 @@ fn build_cluster(dir: &TestDir, peer_ids: &[NodeId]) -> Cluster {
     make_cluster_in(dir.path(), peer_ids).0
 }
 
+/// An entry that sets the key `command`, so that entries with different names differ.
 fn entry(term: Term, index: u64, command: &str) -> LogEntry {
     LogEntry {
         term,
         index,
-        command: command.as_bytes().to_vec(),
+        command: Command::Put {
+            key: command.to_string(),
+            value: Vec::new(),
+        }
+        .encode()
+        .unwrap(),
     }
 }
 

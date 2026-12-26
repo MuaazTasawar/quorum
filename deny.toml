@@ -1,0 +1,8 @@
+# Checked by .github/workflows/dependencies.yml, and by hand with `cargo deny check advisories`.
+[advisories]
+yanked = "deny"
+ignore = [
+    # A finished format rather than a vulnerability. Moving off it means a new format for the log,
+    # the snapshots and the messages between nodes; the damage tests cover what it is fed.
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1 is unmaintained, with no known vulnerability" },
+]

@@ -134,8 +134,16 @@ impl Cluster {
                     outcome
                 }
                 Err(e) => {
-                    warn!(error = %e, "failed to decode committed command");
-                    ApplyOutcome::Applied(None)
+                    // Skipping it would leave this node with other data than the rest of the
+                    // cluster, answering reads as if nothing were wrong. The entry stays in the
+                    // log, so a build that knows the command carries on from here.
+                    error!(
+                        error = %e,
+                        index = next_index,
+                        "cannot read a committed command - halting node. It was probably written \
+                         by a newer version: start this node with that version"
+                    );
+                    panic!("fatal: cannot read the committed command at index {next_index}: {e}");
                 }
             };
             self.volatile.last_applied = next_index;

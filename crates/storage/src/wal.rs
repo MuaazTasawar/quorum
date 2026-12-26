@@ -48,6 +48,13 @@ pub enum WalError {
          to {WAL_FORMAT_VERSION}); run the build that wrote it or a newer one"
     )]
     UnsupportedVersion(u32),
+    /// No header, and not a file from before there was one either.
+    #[error(
+        "corrupt WAL: what is at byte {0} is neither a header nor a record; the file has been left \
+         as it is. Replace this node (remove it from the cluster and add a new one) or restore its \
+         data directory from a backup"
+    )]
+    Unrecognised(u64),
     /// The new file is in place, but a power cut could still bring the old one back, without
     /// anything appended from now on. Nothing may be acknowledged after this.
     #[error("the replaced log file may not survive a power cut: {0}")]
@@ -249,6 +256,12 @@ fn parse_checksummed(bytes: &[u8]) -> Result<Parsed, WalError> {
     })
 }
 
+/// No record of the legacy format was longer: entries had to fit in one message between nodes.
+const MAX_LEGACY_RECORD: usize = 64 * 1024 * 1024;
+
+/// A length beyond `MAX_LEGACY_RECORD` is damage, not a write cut short. That matters most at
+/// the start of the file: a current file with one flipped bit in its magic number ends up here,
+/// and taking the magic number for the length of an unfinished record would discard the whole log.
 fn parse_legacy(bytes: &[u8]) -> Result<Parsed, WalError> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
@@ -259,6 +272,9 @@ fn parse_legacy(bytes: &[u8]) -> Result<Parsed, WalError> {
             break; // not even a whole length prefix
         }
         let len = read_u32(remaining) as usize;
+        if len > MAX_LEGACY_RECORD {
+            return Err(WalError::Unrecognised(offset as u64));
+        }
         if remaining.len() - 4 < len {
             break; // the payload runs past the end of the file
         }

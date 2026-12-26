@@ -648,6 +648,25 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   file being written; not examined.
 - CI on Linux for Phase 53: 864 tests passed.
 
+## Phase 55 (done): damaged files, a full disk, vulnerable dependencies (869 tests, 873 on Unix)
+- damage_tests.rs flips every bit of the log, a snapshot and the vote file, and cuts them short. It found:
+  - WAL: one flipped bit in the 4-byte magic made recovery take the file for the legacy format with one huge unfinished record,
+    and cut the WHOLE log to zero bytes. Legacy records over 64 MiB are now an error (WalError::Unrecognised), file untouched.
+  - Snapshot: the version number is outside the checksum; 3 -> 2 or 1 decoded without an error and lost sessions or the clock.
+    Bytes left over after decoding are now an error (TrailingBytes). SnapshotFile::open_checked reads only the metadata and
+    does not notice; the receiver does.
+  - hard.state had no checksum. Now a trailer "QHS2" + CRC-32 behind the state: older builds still read it, and files without
+    it are still accepted.
+  - Absurd lengths behind a valid checksum are errors before memory is reserved (bincode limit = payload length).
+- A committed command that cannot be decoded HALTS the node (was: a warning, then skipped, so nodes silently diverged). Test
+  entries must therefore hold real commands (the `entry` helper).
+- scripts/full_disk.py (CI, Linux, sudo): 3 nodes, one on a small tmpfs. It stops with an error, two go on, and with more room it
+  comes back with every acknowledged write. Reads need QUORUM_FOLLOWER_READS, else only the leader's copy is checked.
+- cargo audit reported 10 vulnerabilities in the locked dependencies: updated. dependencies.yml + deny.toml check them on lock
+  changes and weekly. Ignored: RUSTSEC-2025-0141 (bincode 1 unmaintained), to go with the new storage format.
+- rustls marks its *ring* provider deprecated (no post-quantum key exchange): one allowed use, transport::tls::crypto_provider.
+- Minimum Rust is 1.88 (the `time` crate); the README said 1.85.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -668,6 +687,10 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 52 cleanup, and checks on Linux, Docker and in a browser (done)
 53 the log is trimmed without stopping the node (done)
 54 the freeze measured on five nodes, on GitHub (done)
+55 damaged files, a full disk, vulnerable dependencies (done)
+56 five real machines in separate data centres | 57 backup and restore | 58 compare-and-set, multi-key writes
+59 list by prefix, key expiry | 60 data larger than memory (and off bincode) | 61 safe upgrades, version policy
+62 48-hour endurance test | 63 v1.0 release
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
@@ -680,7 +703,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 ## Gotchas learned
 - CODE STYLE IS A CI GATE: run `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` before every commit
   (both were made blocking after a one-off cleanup of ~660 rustfmt diffs and 10 clippy findings; behaviour unchanged, 451 tests).
-  Clippy suggests newer std APIs (is_none_or needs Rust 1.82, is_multiple_of needs 1.90): the project needs 1.85+, so prefer the
+  Clippy suggests newer std APIs (is_none_or needs Rust 1.82, is_multiple_of needs 1.90): the project needs 1.88+, so prefer the
   portable form when a suggestion needs newer than that.
 - Files extracted from a zip keep the SANDBOX's modification times; Cargo decides what changed by mtime, so a crate can be silently
   left un-rebuilt (symptom: "cannot find function" for something that is in the source; no `Compiling <crate>` line). After

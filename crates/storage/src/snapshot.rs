@@ -112,6 +112,8 @@ pub enum SnapshotError {
     Truncated { expected: u64, found: u64 },
     #[error("snapshot file is corrupt: checksum mismatch")]
     ChecksumMismatch,
+    #[error("snapshot file is corrupt: it holds more than format version {version} describes")]
+    TrailingBytes { version: u32 },
 }
 
 /// Encodes a snapshot into the bytes of a snapshot file: a magic number, a format
@@ -373,22 +375,52 @@ fn verified_payload(bytes: &[u8]) -> Result<(u32, &[u8]), SnapshotError> {
 /// unsupported version.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
     let (version, payload) = verified_payload(bytes)?;
-    decode_payload(version, payload)
+    decode_payload(version, payload, payload.len() as u64)
+}
+
+/// Reads one value from a payload of `len` bytes. Like `bincode::deserialize_from`, except that a
+/// length inside the payload that goes beyond its end is an error before any memory is reserved
+/// for it: the checksum proves that the sender wrote those bytes, not that they make sense.
+pub(crate) fn read_value<T: serde::de::DeserializeOwned>(
+    reader: impl std::io::Read,
+    len: u64,
+) -> Result<T, bincode::Error> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(len)
+        .deserialize_from(reader)
 }
 
 /// Decodes a payload of the given format version from `reader`, which must already have been
 /// checked against the header's checksum: nothing else stands between damage and the decoder.
 pub(crate) fn decode_payload(
     version: u32,
+    mut reader: impl std::io::Read,
+    len: u64,
+) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
+    let decoded = decode_state(version, &mut reader, len)?;
+    // The checksum does not cover the header. A damaged version number that names another
+    // readable format shows here: each format has fields that the one before it lacks.
+    if reader.read(&mut [0u8; 1])? != 0 {
+        return Err(SnapshotError::TrailingBytes { version });
+    }
+    Ok(decoded)
+}
+
+fn decode_state(
+    version: u32,
     reader: impl std::io::Read,
+    len: u64,
 ) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
     match version {
         1 => {
-            let decoded: SnapshotPayloadV1 = bincode::deserialize_from(reader)?;
+            let decoded: SnapshotPayloadV1 = read_value(reader, len)?;
             Ok((decoded.metadata, KvStore::from_data(decoded.state.data)))
         }
         2 => {
-            let decoded: SnapshotPayloadV2 = bincode::deserialize_from(reader)?;
+            let decoded: SnapshotPayloadV2 = read_value(reader, len)?;
             let sessions = decoded
                 .state
                 .sessions
@@ -409,7 +441,7 @@ pub(crate) fn decode_payload(
             ))
         }
         _ => {
-            let decoded: SnapshotPayload = bincode::deserialize_from(reader)?;
+            let decoded: SnapshotPayload = read_value(reader, len)?;
             Ok((decoded.metadata, decoded.state))
         }
     }

@@ -1,0 +1,26 @@
+# Fails when a dependency has a known vulnerability. Weekly too: those are found long after the
+# code that uses them was written.
+name: Dependencies
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, deny.toml, .github/workflows/dependencies.yml]
+  pull_request:
+    paths: [Cargo.lock, deny.toml, .github/workflows/dependencies.yml]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

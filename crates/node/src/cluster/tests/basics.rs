@@ -111,9 +111,8 @@ fn follower_wal_mirrors_truncation_after_conflicting_append() {
     // What a restart would recover must equal the in-memory log.
     let on_disk = Wal::replay(dir.wal_path()).unwrap();
     assert_eq!(on_disk.len(), 2);
-    assert_eq!(on_disk[0].command, b"a".to_vec());
-    assert_eq!(on_disk[1].term, 2);
-    assert_eq!(on_disk[1].command, b"c".to_vec());
+    assert_eq!(on_disk[0], entry(1, 1, "a"));
+    assert_eq!(on_disk[1], entry(2, 2, "c"));
 }
 
 #[test]
@@ -411,4 +410,32 @@ fn abandoned_requests_are_pruned_but_live_ones_are_kept() {
     assert_eq!(cluster.pending_commands.len(), 1);
     // The entry itself is still in the log: only the reply slot was released.
     assert_eq!(cluster.log.last_index(), 3);
+}
+
+/// Skipping it would leave this node with other data than the rest of the cluster.
+#[test]
+fn a_committed_command_this_build_cannot_read_halts_the_node_with_the_entry_kept() {
+    let dir = TestDir::new();
+    let unknown = LogEntry {
+        term: 1,
+        index: 2,
+        command: vec![0xFF; 8],
+    };
+    let halted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut cluster = build_cluster(&dir, &[2, 3]);
+        let entries = vec![entry(1, 1, "a"), unknown.clone(), entry(1, 3, "c")];
+        cluster.handle_rpc(2, append_request_committing(1, 2, 0, 0, entries, 1));
+        cluster.apply_committed_entries();
+        assert_eq!(cluster.volatile.last_applied, 1);
+        // Not yet committed, so it may still be replaced: no reason to stop.
+        cluster.handle_rpc(2, append_request_committing(1, 2, 3, 1, Vec::new(), 3));
+        cluster.apply_committed_entries();
+    }));
+    let reason = halted.unwrap_err();
+    let reason = reason.downcast_ref::<String>().unwrap();
+    assert!(reason.contains("committed command at index 2"), "{reason}");
+
+    let recovered = Persistence::open(dir.path()).unwrap();
+    assert_eq!(recovered.entries.len(), 3);
+    assert_eq!(recovered.entries[1], unknown);
 }

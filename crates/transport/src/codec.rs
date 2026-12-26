@@ -63,6 +63,37 @@ mod tests {
     use raft_core::{RequestVoteRequest, RpcMessage};
     use std::io::Cursor;
 
+    /// Whatever arrives, the answer is a message or an error, never a crash.
+    #[tokio::test]
+    async fn damaged_frames_are_errors_or_messages_but_never_a_crash() {
+        let entries = (1..=5)
+            .map(|index| raft_core::LogEntry {
+                term: 3,
+                index,
+                command: vec![index as u8; 40],
+            })
+            .collect();
+        let message = RpcMessage::AppendEntries(raft_core::AppendEntriesRequest {
+            term: 3,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries,
+            leader_commit: 2,
+            seq: 9,
+        });
+        let mut sound = Vec::new();
+        write_frame(&mut sound, &message).await.unwrap();
+        for at in 0..sound.len() {
+            for value in [0x00, 0x7F, 0xFF, sound[at] ^ 1, sound[at] ^ 0x80] {
+                let mut damaged = sound.clone();
+                damaged[at] = value;
+                let _ = read_frame(&mut Cursor::new(damaged)).await;
+            }
+            let _ = read_frame(&mut Cursor::new(&sound[..at])).await;
+        }
+    }
+
     /// The position of a variant is its number on the wire. Nodes of the previous build must
     /// still read every message they know, so new variants only ever go at the end.
     #[test]

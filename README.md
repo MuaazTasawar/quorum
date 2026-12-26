@@ -4,9 +4,9 @@
 
 **An embeddable, strongly-consistent key-value store built on a from-scratch implementation of the Raft consensus algorithm, written in Rust.**
 
-![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
+![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-860_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-869_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **860 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **869 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -160,9 +160,11 @@ quorum/
 ├── Dockerfile                  # Multi-stage build -> minimal debian runtime image
 ├── docker-compose.yml          # 5-node cluster, one named data volume per node
 ├── docker-compose.tls.yml      # overlay: peer mutual TLS with certgen's certificates
+├── deny.toml                   # Settings for the dependency check
 ├── .cargo/config.toml          # Test-runner settings (two test threads by default)
 ├── .github/workflows/
-│   ├── ci.yml                  # Build, test, fmt, clippy, Docker image
+│   ├── ci.yml                  # Build, test, fmt, clippy, full disk, Docker image
+│   ├── dependencies.yml        # Known vulnerabilities in the dependencies, also weekly
 │   └── freezes.yml             # Started by hand: how long nodes stop answering, against an older version
 ├── LICENSE
 │
@@ -181,12 +183,13 @@ quorum/
 │   ├── storage/                # Durability + the state machine
 │   │   └── src/
 │   │       ├── wal.rs          #   write-ahead log: group commit, recovery, compaction
-│   │       ├── hard_state.rs   #   current_term / voted_for, atomically replaced
+│   │       ├── hard_state.rs   #   current_term / voted_for with a CRC-32, atomically replaced
 │   │       ├── snapshot.rs     #   versioned, CRC-32-checked snapshot files
 │   │       ├── log_rewrite.rs  #   writes a trimmed log file while the node goes on
 │   │       ├── persistence.rs  #   facade: open / recover / snapshot / compact
 │   │       ├── kv_store.rs     #   Command {Put, Delete, NoOp, AddNode, RemoveNode} + KvStore
-│   │       └── keys.rs         #   key validation shared by server and SDK
+│   │       ├── keys.rs         #   key validation shared by server and SDK
+│   │       └── damage_tests.rs #   every reader against flipped bits, cuts and absurd lengths
 │   │
 │   ├── transport/              # Moves bytes. Knows nothing about Raft logic.
 │   │   └── src/
@@ -241,6 +244,7 @@ quorum/
 │
 └── scripts/
     ├── demo.ps1                # the leader-crash demo, end to end
+    ├── full_disk.py            # one node runs out of disk: nothing acknowledged is lost (Linux)
     └── measure_freezes.py      # how long nodes stop answering under write load, for any builds
 ```
 
@@ -607,6 +611,7 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 - **Checksums:** every record carries a CRC-32 of its entry, and its length has a CRC-32 of its own. A damaged length could otherwise pass for a crash: pointing past the end of the file, it would look like an unfinished write, and recovery would cut off every record after it.
 - **Torn tail:** the end of the last write, cut short by a crash, is dropped on recovery (it was never acknowledged): a record that runs past the end of the file, or one that fails its checksum where the rest of the file, from a 512-byte sector boundary on, was never written (reads as zeros).
 - **Corruption stops the node:** any other checksum mismatch, or an entry that does not decode, refuses startup with the byte offset and the last good index, and leaves the file untouched for inspection. Replace the node (remove it, add a new one) or restore its data directory.
+- **A damaged header stops the node** too: a file that is neither a version 2 log nor a plausible version 1 file is left as it is.
 - **Version 1 files** (no header, `[length][entry]` records, from older builds) are still read, and rewritten in version 2 the first time the node opens them. A version 2 file is not readable by older builds.
 - **Truncation and compaction** rewrite through a temp file + `fsync` + atomic rename + `fsync` of the directory (Unix), so a crash leaves either the old or the new file, never a hybrid, and nothing acknowledged after the rename can be lost with it.
 - **Gaps are errors:** recovery refuses a log that does not start right after the snapshot or has holes.
@@ -614,13 +619,13 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 ### Snapshot file format
 
 ```text
- "QSNP" magic │ format version (2) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
+ "QSNP" magic │ format version (3) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
                                                                          last_included_term, membership }, state }
 ```
 
 `state` is the key-value data, since version 2 the client session table, and since version 3 the state machine's clock and
 each session's time of last use. Version 1 files still load (as no sessions), and version 2 files as sessions with no time yet.
-An unknown version, bad magic, truncation or a checksum mismatch is an error, never "no snapshot". The snapshot is saved durably **first**, and only then is the WAL trimmed; an interrupted compaction is finished on the next start.
+An unknown version, bad magic, truncation, a checksum mismatch or bytes left over after the state (a damaged version number) is an error, never "no snapshot". The snapshot is saved durably **first**, and only then is the WAL trimmed; an interrupted compaction is finished on the next start.
 
 ---
 
@@ -830,7 +835,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 
 ### Prerequisites
 
-- **Rust 1.85 or newer** (stable)
+- **Rust 1.88 or newer** (stable)
 - On Windows, the MSVC build tools (the `ring` crate used by TLS needs a C compiler)
 - On Linux, `pkg-config` and the OpenSSL headers (`sudo apt install pkg-config libssl-dev`), for the HTTP client the SDK and the tools use. The node itself does not need them
 - **Docker + Docker Compose**, only for the 5-node demo
@@ -841,7 +846,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **860 tests** (4 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **869 tests** (4 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1168,7 +1173,7 @@ cargo test -p node --test cluster_integration_test        # the crash-survival t
 node crates/node/tests/dashboard_logic.js                 # dashboard checks
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locked`, runs every test binary, the dashboard checks, `cargo fmt --check` and `cargo clippy -D warnings`, and builds the Docker image.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locked`, runs every test binary, the dashboard checks, `cargo fmt --check` and `cargo clippy -D warnings`, fills one node's disk while the cluster is written to ([`scripts/full_disk.py`](scripts/full_disk.py)), and builds the Docker image. [`dependencies.yml`](.github/workflows/dependencies.yml) checks the dependencies for known vulnerabilities, every week and whenever they change.
 
 ---
 
@@ -1274,6 +1279,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Linearizable reads answered by followers
 - [x] Reads share heartbeat rounds
 - [x] The log trimmed without stopping the node
+- [x] Every file tested against damage, a full disk tried in CI, dependencies checked for known vulnerabilities
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
 ---
@@ -1291,6 +1297,9 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 | Many test failures right after a rebuild | Machine busy (antivirus scanning new binaries) | Rerun; exclude `target/` and `%TEMP%` from real-time scanning |
 | `LNK1207` on Windows | Stale PDB | `Stop-Process -Name mspdbsrv`, then `cargo clean -p node` |
 | Node exits with "corrupt WAL: the record at byte N fails its checksum" | The log file was damaged on disk (bad sector, failing drive) | Check the disk; replace the node (remove it from the cluster, add a new one) or restore its data directory. Do not delete the WAL and restart under the same id: the node could forget votes and entries it acknowledged |
+| Node exits with "cannot read a committed command" | An older version was started on the data of a newer one, or runs beside it | Start the node with the newer version; its data is intact |
+| Node exits with "the hard-state file is damaged" | The file with its term and vote was damaged on disk | Check the disk; replace the node (remove it from the cluster, add a new one). Do not delete the file: the node could vote twice in one term |
+| Node exits with "No space left on device" | The disk is full | Make room and start it again: every write it acknowledged is there, and it catches up on the rest |
 | `chaos partition` has no effect | Not elevated, wrong backend, or Windows loopback (never filtered) | Run as root / Administrator; use `--cluster compose` for nodes in Docker or on one Windows machine |
 
 ---
@@ -1301,7 +1310,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **860** |
+| Tests | **869** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

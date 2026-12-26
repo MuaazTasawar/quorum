@@ -10,8 +10,8 @@
 use crate::checksum::Crc32;
 use crate::kv_store::KvStore;
 use crate::snapshot::{
-    decode_payload, parse_header, PreparedSnapshot, SnapshotError, SnapshotMetadata, HEADER_LEN,
-    SYNC_EVERY,
+    decode_payload, parse_header, read_value, PreparedSnapshot, SnapshotError, SnapshotMetadata,
+    HEADER_LEN, SYNC_EVERY,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -73,7 +73,11 @@ fn payload_reader(file: &mut File, payload_len: u64) -> std::io::Result<impl Rea
 pub fn decode_snapshot_file(path: &Path) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
     let mut file = File::open(path)?;
     let (version, payload_len) = verify(&mut file)?;
-    let decoded = decode_payload(version, payload_reader(&mut file, payload_len)?);
+    let decoded = decode_payload(
+        version,
+        payload_reader(&mut file, payload_len)?,
+        payload_len,
+    );
     decoded
 }
 
@@ -93,7 +97,7 @@ impl SnapshotFile {
         let mut file = File::open(path)?;
         let (_, payload_len) = verify(&mut file)?;
         // Every version starts the payload with the metadata.
-        let metadata = bincode::deserialize_from(payload_reader(&mut file, payload_len)?)?;
+        let metadata = read_value(payload_reader(&mut file, payload_len)?, payload_len)?;
         let len = HEADER_LEN as u64 + payload_len;
         Ok((metadata, Self { file, len }))
     }

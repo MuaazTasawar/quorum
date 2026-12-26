@@ -1,4 +1,6 @@
 mod checksum;
+#[cfg(test)]
+mod damage_tests;
 pub mod hard_state;
 pub mod keys;
 pub mod kv_store;
