@@ -1,8 +1,9 @@
 use crate::auth::{Auth, Decision};
+use crate::backup_stream;
 use crate::base64;
 use crate::cluster::{
-    AdminResult, ClientAdmin, ClientCommand, ClientCommandResult, ClientQuery, ClusterHandle,
-    ClusterSnapshot, MembershipChange, QueryResult,
+    AdminResult, BackupReply, ClientAdmin, ClientBackup, ClientCommand, ClientCommandResult,
+    ClientQuery, ClusterHandle, ClusterSnapshot, MembershipChange, QueryResult,
 };
 use crate::errors::AppError;
 use crate::metrics::HttpMetrics;
@@ -30,6 +31,7 @@ pub struct AppState {
     pub command_tx: mpsc::Sender<ClientCommand>,
     pub query_tx: mpsc::Sender<ClientQuery>,
     pub admin_tx: mpsc::Sender<ClientAdmin>,
+    pub backup_tx: mpsc::Sender<ClientBackup>,
     pub snapshot_rx: watch::Receiver<ClusterSnapshot>,
     /// Upper bound on how long one request waits for the cluster to answer.
     pub request_timeout: Duration,
@@ -55,6 +57,7 @@ impl AppState {
             command_tx: handle.command_tx,
             query_tx: handle.query_tx,
             admin_tx: handle.admin_tx,
+            backup_tx: handle.backup_tx,
             snapshot_rx: handle.snapshot_rx,
             request_timeout,
             admin_timeout: request_timeout * ADMIN_TIMEOUT_FACTOR,
@@ -109,6 +112,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions", post(open_session))
         .route("/admin/members", post(add_member))
         .route("/admin/members/{id}", delete(remove_member))
+        .route("/admin/backup", get(backup))
         .route("/ws", get(ws_handler))
         // Innermost, so a refused request never reaches a handler or has its body read.
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
@@ -656,6 +660,47 @@ async fn remove_member(
     Path(id): Path<u32>,
 ) -> Result<Json<MembershipResponse>, AppError> {
     submit_membership_change(&state, MembershipChange::Remove { id }).await
+}
+
+/// The log index a backup reaches: everything up to it is in the backup.
+const BACKUP_INDEX: &str = "quorum-backup-index";
+
+/// Takes a backup and sends it as a file (see `crate::cluster::BackupFile`).
+///
+/// Waiting for the leader to prove itself has a limit, like everything else that depends on
+/// other nodes. Writing the file has none: it takes as long as there is data, and it always ends.
+async fn backup(State(state): State<AppState>) -> Result<Response, AppError> {
+    let (respond_to, receiver) = oneshot::channel();
+    enqueue(&state.backup_tx, ClientBackup { respond_to })?;
+    let written = match await_reply(receiver, state.admin_timeout, false).await? {
+        BackupReply::Writing(written) => written,
+        BackupReply::NotLeader { leader_hint } => return Err(AppError::NotLeader { leader_hint }),
+        BackupReply::Busy => return Err(AppError::BackupInProgress),
+    };
+    let backup = written
+        .await
+        .map_err(|_| AppError::ChannelClosed)?
+        .map_err(AppError::BackupFailed)?;
+    let index = backup.metadata.last_included_index;
+    let (length, body) = backup_stream::body(backup, backup_stream::STALLED_AFTER);
+    Ok((
+        [
+            (header::CONTENT_TYPE, RAW.to_string()),
+            // With this a client can tell a download that broke off from a complete one.
+            (header::CONTENT_LENGTH, length.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"quorum-backup-{index}.snap\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (
+                header::HeaderName::from_static(BACKUP_INDEX),
+                index.to_string(),
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {

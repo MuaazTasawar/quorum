@@ -34,6 +34,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::{NodeConfig, ReadMode};
 use crate::metrics::Histogram;
 
+mod backup;
 mod election;
 mod follower_reads;
 mod jobs;
@@ -48,6 +49,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use backup::{BackupFile, BackupReply, ClientBackup};
 pub use types::{
     AdminRejection, AdminResult, ClientAdmin, ClientCommand, ClientCommandResult, ClientQuery,
     ClusterHandle, ClusterSnapshot, MembershipChange, PeerConnector, PeerSnapshot, QueryResult,
@@ -167,6 +169,7 @@ pub struct Cluster {
     command_rx: mpsc::Receiver<ClientCommand>,
     query_rx: mpsc::Receiver<ClientQuery>,
     admin_rx: mpsc::Receiver<ClientAdmin>,
+    backup_rx: mpsc::Receiver<ClientBackup>,
     /// Every configuration entry in the log, on top of the bootstrap membership.
     /// The log is the source of truth for who is in the cluster.
     history: ConfigHistory,
@@ -209,6 +212,8 @@ pub struct Cluster {
     installing: Option<snapshot::Installing>,
     /// A snapshot of this node's own state is being written; `kv_store` is frozen meanwhile.
     taking_snapshot: bool,
+    /// The backup being taken for a client; `kv_store` is frozen while it is written.
+    backups: backup::Backups,
     /// A shorter log file is being written; the log is still appended to as usual.
     trimming_log: bool,
     /// After a failure to write one, do not try again before this.
@@ -290,6 +295,7 @@ impl Cluster {
         let (command_tx, command_rx) = mpsc::channel(capacity);
         let (query_tx, query_rx) = mpsc::channel(capacity);
         let (admin_tx, admin_rx) = mpsc::channel(capacity);
+        let (backup_tx, backup_rx) = mpsc::channel(capacity);
         let election_timeout = config.election_timeout;
         let election_deadline = Instant::now() + election_timeout.random_timeout();
 
@@ -330,6 +336,7 @@ impl Cluster {
             command_rx,
             query_rx,
             admin_rx,
+            backup_rx,
             history,
             membership,
             learners: BTreeMap::new(),
@@ -351,6 +358,7 @@ impl Cluster {
             incoming_snapshot: None,
             installing: None,
             taking_snapshot: false,
+            backups: backup::Backups::default(),
             trimming_log: false,
             trim_retry_at: None,
             jobs: jobs::Jobs::new(jobs::Runner::BlockingThreads),
@@ -377,6 +385,7 @@ impl Cluster {
                 command_tx,
                 query_tx,
                 admin_tx,
+                backup_tx,
                 snapshot_rx,
             },
         )
@@ -414,6 +423,7 @@ impl Cluster {
     fn answer_queued_requests(&mut self) {
         self.command_rx.close();
         self.query_rx.close();
+        self.backup_rx.close();
         let leader_hint = self.known_leader.filter(|&id| id != self.config.id);
         while let Ok(cmd) = self.command_rx.try_recv() {
             let _ = cmd
@@ -421,6 +431,11 @@ impl Cluster {
                 .send(ClientCommandResult::NotLeader { leader_hint });
         }
         self.follower_reads.redirect_all(leader_hint);
+        while let Ok(backup) = self.backup_rx.try_recv() {
+            let _ = backup
+                .respond_to
+                .send(BackupReply::NotLeader { leader_hint });
+        }
         while let Ok(query) = self.query_rx.try_recv() {
             let _ = query
                 .respond_to
@@ -464,6 +479,9 @@ impl Cluster {
                 Some(admin) = self.admin_rx.recv() => {
                     self.handle_client_admin(admin);
                 }
+                Some(backup) = self.backup_rx.recv() => {
+                    self.handle_client_backup(backup);
+                }
                 result = self.jobs.done() => {
                     self.handle_job_result(result);
                 }
@@ -479,6 +497,7 @@ impl Cluster {
             self.maybe_snapshot();
             self.drive_admin();
             self.drive_reads();
+            self.drive_backup();
             self.publish_snapshot();
             if self.drive_handover() {
                 return;

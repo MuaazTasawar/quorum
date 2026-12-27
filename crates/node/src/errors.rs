@@ -62,6 +62,13 @@ pub enum AppError {
     /// retry once the reason has gone.
     #[error("{0}")]
     MembershipRejected(AdminRejection),
+    /// Another backup is being taken from this node, or is still being downloaded.
+    #[error("another backup is being taken from this node or is still being sent; retry later")]
+    BackupInProgress,
+    /// The backup's file could not be written, most likely for lack of disk space. The node
+    /// carries on.
+    #[error("the backup could not be written: {0}")]
+    BackupFailed(String),
     /// The request carries no valid API token. Nothing was accepted. A missing token and a
     /// wrong one get the same answer, so the caller learns nothing from the difference.
     #[error("missing or invalid API token")]
@@ -114,6 +121,8 @@ impl AppError {
             AppError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             AppError::LeadershipLost => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Timeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+            AppError::BackupInProgress => StatusCode::CONFLICT,
+            AppError::BackupFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::Forbidden { .. } => StatusCode::FORBIDDEN,
             AppError::SessionUnknown => StatusCode::GONE,
@@ -147,6 +156,8 @@ impl AppError {
             | AppError::Forbidden { .. }
             | AppError::SessionUnknown
             | AppError::SessionFull
+            | AppError::BackupInProgress
+            | AppError::BackupFailed(_)
             | AppError::MembershipRejected(_) => false,
         }
     }

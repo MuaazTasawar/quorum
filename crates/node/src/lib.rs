@@ -1,6 +1,8 @@
 pub mod auth;
+pub mod backup_stream;
 pub mod base64;
 pub mod cluster;
+pub mod commands;
 pub mod config;
 pub mod errors;
 pub mod metrics;

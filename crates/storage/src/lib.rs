@@ -1,3 +1,4 @@
+pub mod backup;
 mod checksum;
 #[cfg(test)]
 mod damage_tests;
@@ -11,6 +12,7 @@ pub mod snapshot;
 pub mod snapshot_file;
 pub mod wal;
 
+pub use backup::{inspect_backup, restore_backup, BackupContents, RestoreError};
 pub use hard_state::{load_hard_state, save_hard_state, HardStateError};
 pub use keys::{validate_key, KeyError, MAX_KEY_BYTES};
 pub use kv_store::{

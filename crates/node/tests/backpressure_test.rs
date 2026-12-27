@@ -77,12 +77,14 @@ async fn stuck_api(
     let (command_tx, command_rx) = mpsc::channel(1);
     let (query_tx, query_rx) = mpsc::channel(1);
     let (admin_tx, _admin_rx) = mpsc::channel(1);
+    let (backup_tx, _backup_rx) = mpsc::channel(1);
     let (snapshot_tx, snapshot_rx) = watch::channel(idle_snapshot());
     std::mem::forget(snapshot_tx); // keep the snapshot channel open for the whole test
     let state = AppState {
         command_tx,
         query_tx,
         admin_tx,
+        backup_tx,
         snapshot_rx,
         request_timeout: timeout,
         admin_timeout: timeout * 10,

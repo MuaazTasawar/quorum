@@ -221,5 +221,6 @@ pub struct ClusterHandle {
     pub command_tx: mpsc::Sender<ClientCommand>,
     pub query_tx: mpsc::Sender<ClientQuery>,
     pub admin_tx: mpsc::Sender<ClientAdmin>,
+    pub backup_tx: mpsc::Sender<ClientBackup>,
     pub snapshot_rx: watch::Receiver<ClusterSnapshot>,
 }

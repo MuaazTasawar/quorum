@@ -42,7 +42,7 @@ class Cluster:
         for i in self.ids:
             self.start(i)
 
-    def start(self, i):
+    def environment(self, i):
         peers = ",".join(f"{p}=127.0.0.1:{RAFT_PORT + p}" for p in self.ids if p != i)
         env = dict(
             os.environ,
@@ -56,6 +56,10 @@ class Cluster:
             RUST_LOG="warn",
         )
         env[self.reads] = "true"
+        return env
+
+    def start(self, i):
+        env = self.environment(i)
         with open(self.logs[i], "ab") as log:
             self.processes[i] = subprocess.Popen([self.binary], env=env, stdout=log, stderr=log)
 

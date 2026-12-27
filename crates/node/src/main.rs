@@ -13,6 +13,10 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // `node` alone runs a node; anything after it is a command that does its work and ends.
+    if let Some(command) = node::commands::parse(std::env::args_os().skip(1))? {
+        return node::commands::run(command);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .json()

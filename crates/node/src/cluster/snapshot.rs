@@ -74,6 +74,7 @@ impl Cluster {
         if applied >= last_snapshot + threshold
             && applied >= self.snapshot_retry_after
             && !self.taking_snapshot
+            && !self.backups.is_writing()
             && self.installing.is_none()
         {
             self.start_snapshot(applied);
@@ -122,6 +123,7 @@ impl Cluster {
                 extended,
                 result,
             } => self.log_rewritten(upto, extended, result),
+            JobResult::BackupWritten(result) => self.backup_written(result),
             JobResult::Freed => {}
         }
         self.jobs.finished();
@@ -801,7 +803,7 @@ impl Cluster {
     }
 
     /// Where this node keeps its storage.
-    fn storage_dir(&self) -> &std::path::Path {
+    pub(super) fn storage_dir(&self) -> &std::path::Path {
         self.persistence
             .snapshot_path()
             .parent()

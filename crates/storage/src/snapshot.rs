@@ -242,12 +242,14 @@ impl Drop for PreparedSnapshot {
 const TMP_EXTENSION: &str = "snap.tmp";
 const WRITE_BUFFER: usize = 1 << 20;
 
-/// Deletes the temporary snapshot files a process left in `dir` when it died while writing one.
+/// Deletes the temporary snapshot and backup files a process left in `dir` when it died before
+/// it was done with them.
 pub(crate) fn remove_leftovers(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("snapshot.") && name.ends_with(TMP_EXTENSION) {
+        let ours = name.starts_with("snapshot.") || name.starts_with("backup.");
+        if ours && name.ends_with(TMP_EXTENSION) {
             let _ = std::fs::remove_file(entry.path());
         }
     }

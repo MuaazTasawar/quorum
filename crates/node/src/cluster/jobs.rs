@@ -36,6 +36,8 @@ pub(super) enum JobResult {
         extended: u32,
         result: Result<storage::RewrittenLog, String>,
     },
+    /// A backup for a client is on disk, under a temporary name.
+    BackupWritten(Result<BackupFile, String>),
     /// State that was replaced has been freed.
     Freed,
 }

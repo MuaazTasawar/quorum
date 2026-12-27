@@ -36,6 +36,9 @@ jobs:
           cargo build --release --locked -p node
           python3 scripts/full_disk.py target/release/node
 
+      - name: Backup and restore
+        run: python3 scripts/backup_drill.py target/release/node --megabytes 200
+
       - name: Dashboard logic tests
         run: node crates/node/tests/dashboard_logic.js
 

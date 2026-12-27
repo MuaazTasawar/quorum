@@ -178,7 +178,8 @@ impl Cluster {
             .pending_reads
             .last()
             .is_some_and(|r| r.required_seq > newest)
-            || self.remote_reads.values().any(|r| r.required_seq > newest);
+            || self.remote_reads.values().any(|r| r.required_seq > newest)
+            || self.backups.required_seq().is_some_and(|seq| seq > newest);
         if one_is_needed
             && self
                 .leader_state

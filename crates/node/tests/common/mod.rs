@@ -667,6 +667,7 @@ impl TestCluster {
             command_tx: handle.command_tx.clone(),
             query_tx: handle.query_tx.clone(),
             admin_tx: handle.admin_tx.clone(),
+            backup_tx: handle.backup_tx.clone(),
             snapshot_rx: handle.snapshot_rx.clone(),
             request_timeout,
             admin_timeout: request_timeout * 10,

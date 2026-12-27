@@ -3,7 +3,9 @@
 //! environment variable is actually read and reaches the node.
 
 mod pki;
+mod ports;
 
+use ports::free_port;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -313,15 +315,6 @@ fn without_a_token_file_the_node_warns_that_authentication_is_off() {
 }
 
 // ---- the running node enforces its token file -----------------------------------
-
-/// A port nothing is using right now: bind to port 0, note it, release it.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// One plain HTTP/1.1 request to `127.0.0.1:port`; returns the status code.
 fn http_status(port: u16, method: &str, path: &str, token: Option<&str>, body: &[u8]) -> u16 {

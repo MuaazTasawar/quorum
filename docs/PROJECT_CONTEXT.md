@@ -680,6 +680,22 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Machines delete themselves at a fixed date (systemd timer, survives resets). Fetch results while they run: they are gone after.
 - Three zones in Stockholm, so 2 + 2 + 1. The PC's address changes now and then: `allow` updates the firewall rule.
 
+## Phase 57 (done): backup and restore (899 tests, 904 on Linux)
+- GET /admin/backup (admin role, leader only, else 421): cluster/backup.rs waits like a linearizable read (required_seq =
+  heartbeat_seq + 1, last_applied >= read_index), freezes the state, a job writes backup.*.snap.tmp beside the node's own
+  snapshot and reads it back; backup_stream.rs sends it and deletes it. One at a time (an Arc shared with the file), a stalled
+  download is dropped after 60 s. Snapshots and backups take turns: the state can be frozen for one purpose only.
+- `node check-backup FILE`, `node restore FILE` (commands.rs, storage/src/backup.rs). Same file format as snapshots (QSNP v3).
+  Restore writes ONLY the snapshot file, by one rename: Persistence::open derives the term from it, so there is no half-restored
+  directory. Members come from the environment; refuses a directory with snapshot.snap, wal.log or hard.state.
+- INDEX_GAP 2^40: a session's id is a log index, so without the gap a session opened after the backup could share its id with a new
+  one, and its writes would be dropped as repeats. TERM_GAP 2^20: a forgotten node with the old data (longer log) cannot win.
+- scripts/backup_drill.py (also in CI, 200 MB). On one m7i-flex.large: 271 MB backup 8.9 s, 825 MB 23.8 s; slowest 64 KB write
+  147 ms before, 135 ms during; restore of 825 MB on three nodes 43.5 s, writable 22.9 s later; every value on every node.
+- CI of Phase 56 was red: peer_tls_test talked to the wrong node. free_port() let go of the port at once, so the same one could be
+  given twice. Now tests/ports: below the systems' own range, never twice in one program.
+- Guide: docs/backup.md. `aws_machines.py up --nodes 0` makes one machine with the build tools.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -702,7 +718,8 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 54 the freeze measured on five nodes, on GitHub (done)
 55 damaged files, a full disk, vulnerable dependencies (done)
 56 five real machines in three data centres (done)
-57 backup and restore | 58 compare-and-set, multi-key writes
+57 backup and restore (done)
+58 compare-and-set, multi-key writes
 59 list by prefix, key expiry | 60 data larger than memory (and off bincode) | 61 safe upgrades, version policy
 62 48-hour endurance test | 63 v1.0 release
 

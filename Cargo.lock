@@ -1017,6 +1017,7 @@ dependencies = [
  "anyhow",
  "axum",
  "client",
+ "futures-core",
  "raft-core",
  "rand 0.8.8",
  "rcgen",

@@ -12,7 +12,7 @@ of three roles, each allowed everything the one before it is:
 |---|---|
 | `read` | read keys (`GET /kv/{key}`) |
 | `write` | read, write and delete keys (`PUT`, `DELETE /kv/{key}`) |
-| `admin` | all of the above, and change the membership (`/admin/members...`) |
+| `admin` | all of the above, change the membership (`/admin/members...`), and download everything (`/admin/backup`) |
 
 A route this code does not know about needs `admin`, so a route added in the future is closed until someone decides
 otherwise.
@@ -276,6 +276,8 @@ an expired intermediate certificate is refused too.
 - **No certificate revocation.** A leaked node certificate stays valid until it expires; replacing the CA (and every node
   certificate) is the only way to shut it out. That needs no restart (see
   [above](#replacing-certificates-without-a-restart)), and connections made with the old CA's certificates are closed.
+- **Backups are not encrypted.** The file from `/admin/backup` holds every key and value in the clear, as the nodes' own files
+  do. Keep it as safe as the nodes (see [backup.md](backup.md)).
 - **No lockout, rate limit or token expiry.** A caller can try tokens as fast as the node answers; a 64-hex-character token
   makes guessing hopeless, which is why short ones are refused.
 - **No per-key permissions and no audit log.** Roles apply to the whole keyspace. Counts of refusals are in the metrics; who

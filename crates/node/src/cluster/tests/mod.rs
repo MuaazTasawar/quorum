@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storage::{Wal, WAL_FILE};
 
+mod backup;
 mod basics;
 mod batching;
 mod elections;

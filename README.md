@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-872_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-899_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -65,11 +65,12 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Membership changes** through the log: single-server add/remove, with new nodes catching up as non-voting **learners** before they count toward a majority.
 - **Log compaction**: automatic snapshots, log trimming, and streamed **InstallSnapshot** transfer to followers that fall behind the compacted prefix, all of it done off the event loop so the node keeps answering.
 - **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), a checksum on every record, torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
+- **Backup and restore**: one request downloads everything acknowledged so far while the cluster keeps running; one command per node starts a new cluster from it. Damaged files and directories with data in them are refused. See [docs/backup.md](docs/backup.md).
 - **Pure core**: `raft-core` performs zero I/O. No sockets, no timers, no disk. Its logic is deterministic functions over plain data, unit-tested in isolation.
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **872 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **899 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -94,6 +95,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Membership changes | ✅ | Single-server add/remove through the log, learner catch-up, self-removal |
 | Snapshots + log compaction | ✅ | Every 10 000 applied entries by default |
 | `InstallSnapshot` RPC | ✅ | Streamed in chunks (sliding window) from and to files, checksummed, resumed after a restart |
+| Backup and restore | ✅ | `GET /admin/backup`, `node check-backup`, `node restore`; [guide](docs/backup.md) |
 | Binary-safe values | ✅ | Raw `application/octet-stream` or JSON with `value_b64` |
 | API authentication | ✅ | Bearer tokens, read < write < admin, fails closed |
 | TLS for the HTTP API | ✅ | rustls, TLS 1.2 / 1.3 |
@@ -163,7 +165,7 @@ quorum/
 ├── deny.toml                   # Settings for the dependency check
 ├── .cargo/config.toml          # Test-runner settings (two test threads by default)
 ├── .github/workflows/
-│   ├── ci.yml                  # Build, test, fmt, clippy, full disk, Docker image
+│   ├── ci.yml                  # Build, test, fmt, clippy, full disk, restore drill, Docker image
 │   ├── dependencies.yml        # Known vulnerabilities in the dependencies, also weekly
 │   └── freezes.yml             # Started by hand: how long nodes stop answering, against an older version
 ├── LICENSE
@@ -185,6 +187,7 @@ quorum/
 │   │       ├── wal.rs          #   write-ahead log: group commit, recovery, compaction
 │   │       ├── hard_state.rs   #   current_term / voted_for with a CRC-32, atomically replaced
 │   │       ├── snapshot.rs     #   versioned, CRC-32-checked snapshot files
+│   │       ├── backup.rs       #   looks into a backup, restores one into an empty directory
 │   │       ├── log_rewrite.rs  #   writes a trimmed log file while the node goes on
 │   │       ├── persistence.rs  #   facade: open / recover / snapshot / compact
 │   │       ├── kv_store.rs     #   Command {Put, Delete, NoOp, AddNode, RemoveNode} + KvStore
@@ -210,10 +213,13 @@ quorum/
 │   │   │   │   ├── requests.rs #     group-committed writes, ReadIndex reads
 │   │   │   │   ├── follower_reads.rs # linearizable reads answered by followers
 │   │   │   │   ├── snapshot.rs #     snapshots, compaction, InstallSnapshot
+│   │   │   │   ├── backup.rs   #     backups: when one may be taken, writing it
 │   │   │   │   ├── jobs.rs     #     slow snapshot and log work, run on a blocking thread
 │   │   │   │   ├── membership.rs   # membership changes, learners, peer links
 │   │   │   │   ├── status.rs   #     the published ClusterSnapshot
 │   │   │   │   └── tests/      #     unit tests, one file per topic
+│   │   │   ├── commands.rs     #   `node check-backup` and `node restore`
+│   │   │   ├── backup_stream.rs #  a backup's file as a response body
 │   │   │   ├── network.rs      #   outbound reconnecting tasks + accept loop
 │   │   │   ├── metrics_api.rs  #   Axum HTTP + WebSocket API
 │   │   │   ├── metrics.rs      #   Prometheus text rendering, histograms
@@ -239,6 +245,7 @@ quorum/
 │       └── src/{main.rs, stats.rs, parse.rs}
 │
 ├── docs/
+│   ├── backup.md               # taking, checking and restoring backups
 │   ├── observability.md        # metric catalog, scrape config, alert rules
 │   └── security.md             # tokens, TLS, what is not protected yet
 │
@@ -246,6 +253,7 @@ quorum/
     ├── demo.ps1                # the leader-crash demo, end to end
     ├── aws_machines.py         # creates five nodes on real machines on AWS, and deletes them again
     ├── machines_trial.py       # measures such a cluster, breaks its machines, checks every write
+    ├── backup_drill.py         # backup under load, everything deleted, restore, every write checked
     ├── full_disk.py            # one node runs out of disk: nothing acknowledged is lost (Linux)
     └── measure_freezes.py      # how long nodes stop answering under write load, for any builds
 ```
@@ -662,6 +670,7 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
 | `POST` | `/sessions` | write | Open a client session for exactly-once writes: `{"client_id": 42, ...}` |
 | `POST` | `/admin/members` | admin | Add a node: `{"id": 4, "addr": "host:7000"}` |
 | `DELETE` | `/admin/members/{id}` | admin | Remove a node |
+| `GET` | `/admin/backup` | admin | Download a backup of everything (from the leader) |
 | `GET` | `/health` | open** | This node's state as JSON |
 | `GET` | `/metrics` | open** | Prometheus text format |
 | `GET` | `/ws` | open** | WebSocket: the `/health` document pushed on every change |
@@ -745,12 +754,13 @@ Always check `is_leader` first (for a read, `answered`): a follower answers `200
 | `200` | Success, including "not the leader" redirects | – |
 | `400` | Bad key, malformed body, or incomplete session headers | – |
 | `401` / `403` | Missing or wrong token / role too low | – |
-| `409` | Membership change refused (another in flight, unknown node, ...); nothing logged | – |
+| `409` | Membership change refused (another in flight, unknown node, ...), nothing logged; or a backup is already being taken | – |
 | `413` | Value larger than `QUORUM_MAX_VALUE_BYTES` | – |
 | `410` | Session write naming a session the cluster does not have (never opened, or closed for being idle or to make room); nothing applied | – |
 | `415` | `PUT` with an unsupported `Content-Type` | – |
-| `421` | Raw (`application/octet-stream`) read sent to a follower | – |
+| `421` | Raw (`application/octet-stream`) read, or a backup, asked of a follower | – |
 | `429` | The session holds 4,096 unacknowledged writes; nothing applied | – |
+| `500` | A backup could not be written, for example because the disk is full; the node carries on | – |
 | `503` | Overloaded (`Retry-After` set) or new leader not ready | `false` |
 | `503` | Leadership lost, or the node stopped, while the write was pending | `true` |
 | `504` | Deadline passed | `true` for writes, `false` for reads |
@@ -848,7 +858,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **872 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **899 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1133,6 +1143,7 @@ Beyond the tests themselves, every phase was checked with:
 | `backpressure_test` | Bounded queues, `Retry-After`, group commit, torn-WAL recovery |
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
 | `snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes, a dead or slow node not holding back the log |
+| `backup_test` | A backup under load holds every acknowledged write; the real program restores it into a new cluster that works; an old node beside restored ones cannot win; roles, one at a time, abandoned downloads, refusals |
 | `api_test` / `sdk_test` | Status codes, binary values, key rules, SDK retries and leader tracking against a real cluster |
 | `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; idle sessions close alike on every node through snapshots and restarts |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
@@ -1176,7 +1187,7 @@ cargo test -p node --test cluster_integration_test        # the crash-survival t
 node crates/node/tests/dashboard_logic.js                 # dashboard checks
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locked`, runs every test binary, the dashboard checks, `cargo fmt --check` and `cargo clippy -D warnings`, fills one node's disk while the cluster is written to ([`scripts/full_disk.py`](scripts/full_disk.py)), and builds the Docker image. [`dependencies.yml`](.github/workflows/dependencies.yml) checks the dependencies for known vulnerabilities, every week and whenever they change.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locked`, runs every test binary, the dashboard checks, `cargo fmt --check` and `cargo clippy -D warnings`, fills one node's disk while the cluster is written to ([`scripts/full_disk.py`](scripts/full_disk.py)), rehearses a restore ([`scripts/backup_drill.py`](scripts/backup_drill.py)), and builds the Docker image. [`dependencies.yml`](.github/workflows/dependencies.yml) checks the dependencies for known vulnerabilities, every week and whenever they change.
 
 ---
 
@@ -1294,6 +1305,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Reads share heartbeat rounds
 - [x] The log trimmed without stopping the node
 - [x] Tried on five machines in three data centres: power loss, a lost data centre, network cuts, rolling restarts
+- [x] Backup of a running cluster and restore into a new one
 - [x] Every file tested against damage, a full disk tried in CI, dependencies checked for known vulnerabilities
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
@@ -1325,7 +1337,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **872** |
+| Tests | **899** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |
