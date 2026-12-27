@@ -436,8 +436,7 @@ impl Connection {
         tls: &PeerTls,
     ) -> Result<Self, TransportError> {
         let name = server_name_of(addr)?;
-        let tcp = TcpStream::connect(addr).await?;
-        tcp.set_nodelay(true)?;
+        let tcp = crate::tcp::dial(addr).await?;
         let connector = TlsConnector::from(tls.settings().client.clone());
         let stream = tokio::time::timeout(tls.handshake_timeout, connector.connect(name, tcp))
             .await
@@ -456,7 +455,7 @@ impl Connection {
     /// refused here. The connection then knows, from the certificate, which node called
     /// ([`Connection::certified_node_id`]).
     pub async fn accept_tls(stream: TcpStream, tls: &PeerTls) -> Result<Self, TransportError> {
-        stream.set_nodelay(true)?;
+        crate::tcp::prepare(&stream)?;
         let acceptor = TlsAcceptor::from(tls.settings().server.clone());
         let stream = tokio::time::timeout(tls.handshake_timeout, acceptor.accept(stream))
             .await

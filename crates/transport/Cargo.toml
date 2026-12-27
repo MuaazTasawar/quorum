@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 raft-core = { path = "../raft-core" }
 tokio = { workspace = true }
+# Socket settings tokio does not offer: how soon a dead connection is given up.
+socket2 = { version = "0.6", features = ["all"] }
 bincode = { workspace = true }
 thiserror = { workspace = true }
 # Mutual TLS for the peer port. Same versions and backend as the node's HTTPS: `ring`, because

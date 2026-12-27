@@ -36,6 +36,7 @@ fn patient() -> ClientConfig {
         max_backoff: Duration::from_millis(300),
         retry_unknown_writes: false,
         read_from_any_node: false,
+        ..ClientConfig::default()
     }
 }
 

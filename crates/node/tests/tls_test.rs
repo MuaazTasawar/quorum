@@ -402,6 +402,7 @@ async fn the_sdk_talks_https_when_told_to_and_otherwise_cannot_reach_a_tls_node(
         max_backoff: Duration::from_millis(5),
         retry_unknown_writes: false,
         read_from_any_node: false,
+        ..ClientConfig::default()
     };
 
     let trusting = QuorumClient::with_config(nodes.clone(), quick.clone())

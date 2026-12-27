@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-869_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-872_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -69,7 +69,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **869 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **872 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -244,6 +244,8 @@ quorum/
 │
 └── scripts/
     ├── demo.ps1                # the leader-crash demo, end to end
+    ├── aws_machines.py         # creates five nodes on real machines on AWS, and deletes them again
+    ├── machines_trial.py       # measures such a cluster, breaks its machines, checks every write
     ├── full_disk.py            # one node runs out of disk: nothing acknowledged is lost (Linux)
     └── measure_freezes.py      # how long nodes stop answering under write load, for any builds
 ```
@@ -642,7 +644,7 @@ An unknown version, bad magic, truncation, a checksum mismatch or bytes left ove
 
 ### Connection topology
 
-Each node **dials every peer** and **accepts every peer's dial**, so there are two TCP connections between any two nodes, one per direction. A node sends everything for a peer, requests and responses alike, over its own outbound connection; inbound connections are read-only. The first frame on a connection must be `Hello(NodeId)`. Dialers reconnect every 500 ms, so nodes can start in any order. `TCP_NODELAY` is set on both sides.
+Each node **dials every peer** and **accepts every peer's dial**, so there are two TCP connections between any two nodes, one per direction. A node sends everything for a peer, requests and responses alike, over its own outbound connection; inbound connections are read-only. The first frame on a connection must be `Hello(NodeId)`. Dialers reconnect every 500 ms, so nodes can start in any order; one attempt lasts at most 2 s. `TCP_NODELAY` is set on both sides. A connection on which nothing has been confirmed for 5 s is given up and made again (Linux; elsewhere the system decides, on Windows after about 20 s): otherwise a node cut off for a minute would stay out of reach for much longer than the cut.
 
 With the `QUORUM_PEER_TLS_*` settings every one of these connections is **mutual TLS** (ALPN `quorum-raft/1`): the dialer verifies the peer's certificate against the cluster CA, the host it dialed and the node id it expects, the acceptor requires a certificate from the same CA, and only then is `Hello` read, which must name the node the certificate is for. A message naming another node as its sender is dropped. See [docs/security.md](docs/security.md#mutual-tls-for-the-peer-raft-port).
 
@@ -846,7 +848,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **869 tests** (4 more on Linux and macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **872 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -952,6 +954,7 @@ A runnable tour lives in [`crates/client/examples/smoke.rs`](crates/client/examp
 | Behaviour | Detail |
 |---|---|
 | Sticky leader | The last confirmed leader is tried first |
+| Nodes that are gone | A machine without power refuses nothing, it just never answers. If an answer takes long the client asks the node whether it is there, gives it up after 2 s (`unresponsive_after`) and tries it last for 5 s |
 | Untrusted hints | A `leader_hint` naming a node not in the client's map is ignored, not followed |
 | Retries | `503` busy is retried with exponential backoff and jitter (`initial_backoff` 50 ms, `max_backoff` 2 s, `Retry-After` honoured), up to `max_attempts` (5) |
 | Sessions | `open_session()` numbers every later `put` / `delete`; a write whose outcome is unknown is then resent and applied once. `ClientError::SessionExpired` if the cluster evicted the session |
@@ -1183,7 +1186,9 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 
 **2. Leader livelock on a slow disk.** Running three real nodes on a laptop whose repository drive was a spinning disk (25 ms for one 4 KB flush, up to 900 ms with three nodes flushing at once) produced endless elections: a leader busy in `fsync` sends no heartbeats, so with a hard-coded 150–300 ms election timeout it was replaced again and again. Reproduced with a 250 ms `fsync` shim: 0 of 40 writes applied and 145 elections. With the timeout made configurable and defaulting to 1 s: 40 of 40 applied, one election.
 
-**3. Smaller ones caught by verification**: the dashboard reported a lone stale leader as healthy; heartbeats were being timed as WAL appends, hiding slow `fsync`s in the latency quantiles; leader contact had to be stamped *after* durable writes or a slow disk defeated pre-vote; and on Windows, handing a non-certificate to the platform TLS library crashed the process, so the SDK now validates PEM in pure Rust first.
+**3. Machines that vanish instead of refusing.** On one computer a killed node's connections are closed at once. The first run on [five real machines](docs/benchmarks.md#results-five-machines-in-three-data-centres) showed what happens when they are not: after the leader's machine lost its power the cluster had a new leader in 2 s, but users of the client library waited 7 to 10 s, and a node cut off for a minute needed 38 to 40 s more to hear from the others. Now 2.0 to 2.2 s and about 1 s.
+
+**4. Smaller ones caught by verification**: the dashboard reported a lone stale leader as healthy; heartbeats were being timed as WAL appends, hiding slow `fsync`s in the latency quantiles; leader contact had to be stamped *after* durable writes or a slow disk defeated pre-vote; and on Windows, handing a non-certificate to the platform TLS library crashed the process, so the SDK now validates PEM in pure Rust first.
 
 ---
 
@@ -1217,6 +1222,15 @@ method, HDD numbers and caveats in [docs/benchmarks.md](docs/benchmarks.md).
 | Writes, 64 clients (group commit) | 2,757 /s | 20.0 ms | 86.5 ms |
 | Linearizable reads, 16 clients | 12,292 /s | 1.0 ms | 5.4 ms |
 | Leader killed under load | writes resume in **1.8-2.3 s**; with a client session no write is left "unknown" | | |
+
+On five machines in three data centres, with HTTPS, tokens and mutual TLS:
+
+| AWS, c7i-flex.large (2 vCPU), 128 B values | Throughput | p50 | p99 |
+|---|---:|---:|---:|
+| Writes, 1 client | 110-128 /s | 7.8-9.1 ms | 8.7-9.9 ms |
+| Writes, 256 clients | 16,000-17,000 /s | 14.5-15.5 ms | 23-24 ms |
+| Linearizable reads, 64 clients | 17,700-29,600 /s | 2.1-3.6 ms | 3.1-4.6 ms |
+| The leader's machine, or its whole data centre, loses power | writes resume in **2.0-2.3 s**, nothing acknowledged is lost | | |
 
 The 5-node Docker Compose cluster under Docker Desktop is about 100 times slower on the same laptop (2.8 to 129 writes/s,
 182 reads/s): flushes through the WSL2 virtual disk take 38-118 ms and port forwarding adds 30-320 ms per request,
@@ -1279,6 +1293,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Linearizable reads answered by followers
 - [x] Reads share heartbeat rounds
 - [x] The log trimmed without stopping the node
+- [x] Tried on five machines in three data centres: power loss, a lost data centre, network cuts, rolling restarts
 - [x] Every file tested against damage, a full disk tried in CI, dependencies checked for known vulnerabilities
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
@@ -1310,7 +1325,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **869** |
+| Tests | **872** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

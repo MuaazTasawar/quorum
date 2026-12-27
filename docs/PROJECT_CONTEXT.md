@@ -667,6 +667,19 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - rustls marks its *ring* provider deprecated (no post-quantum key exchange): one allowed use, transport::tls::crypto_provider.
 - Minimum Rust is 1.88 (the `time` crate); the README said 1.85.
 
+## Phase 56 (done): five real machines in three data centres (872 tests, 877 on Linux)
+- scripts/aws_machines.py (up / run / results / allow / down; state and key in target/aws-machines) + scripts/machines_trial.py,
+  which runs on a sixth machine: speed, crash, client, zone, cut, restart. Power loss = sysrq `b`, so nothing is flushed. Unique
+  keys, read back from every node itself (QUORUM_FOLLOWER_READS). All passed, 102,685 acknowledged writes, none lost.
+- Found: machines that vanish do not refuse. (1) The SDK waited request_timeout (5 s) on a dead leader, twice: stall 7-10 s ->
+  2.0-2.2 s. ClientConfig::unresponsive_after (2 s): connect timeout, and while an answer is outstanding GET /health decides
+  whether the node is there; LeaderTracker::record_silent tries it last for 5 s and ignores hints at it. (2) After a network cut
+  peers kept retransmitting on the old connection with growing intervals: caught up 38-40 s after a 60 s cut -> 0.3-1.1 s.
+  transport::tcp::{dial, prepare}: 2 s connect timeout, keepalive, TCP_USER_TIMEOUT 5 s (Linux only).
+- The bench tool counts a stall from the END of --kill-cmd: run a slow command (ssh to a dying machine) in the background.
+- Machines delete themselves at a fixed date (systemd timer, survives resets). Fetch results while they run: they are gone after.
+- Three zones in Stockholm, so 2 + 2 + 1. The PC's address changes now and then: `allow` updates the firewall rule.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -688,7 +701,8 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 53 the log is trimmed without stopping the node (done)
 54 the freeze measured on five nodes, on GitHub (done)
 55 damaged files, a full disk, vulnerable dependencies (done)
-56 five real machines in separate data centres | 57 backup and restore | 58 compare-and-set, multi-key writes
+56 five real machines in three data centres (done)
+57 backup and restore | 58 compare-and-set, multi-key writes
 59 list by prefix, key expiry | 60 data larger than memory (and off bincode) | 61 safe upgrades, version policy
 62 48-hour endurance test | 63 v1.0 release
 

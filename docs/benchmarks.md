@@ -136,6 +136,66 @@ Before, every write sent the stopped follower all it was missing once more, and 
 leader; the machine was paging. Once restarted, the follower was missing more than one message may hold (64 MiB), so
 the message never arrived.
 
+## Results: five machines in three data centres
+
+Five AWS machines in Stockholm (c7i-flex.large: 2 vCPU, 4 GB, gp3 disk; Ubuntu 24.04), two each in two availability zones
+and one in the third, and a sixth in that third zone that sends the load. HTTPS, API tokens and mutual TLS on, default
+timing. December 2026, two runs of 20 s per line.
+
+| Between the machines | |
+|---|---|
+| Ping, same zone | 0.23 to 0.41 ms |
+| Ping, different zones | 1.14 to 1.70 ms |
+| One 4 KB write to the disk | 2.9 to 3.1 ms |
+
+| Workload, 128 B values | Clients | Throughput | p50 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| Writes | 1 | 110 to 128 /s | 7.8 to 9.1 ms | 8.7 to 9.9 ms | 12 ms |
+| Writes | 16 | 1,328 to 1,443 /s | 10.7 to 11.9 ms | 14.8 to 15.6 ms | 22 ms |
+| Writes | 64 | 5,017 to 5,489 /s | 11.3 to 12.4 ms | 15.8 to 16.4 ms | 24 ms |
+| Writes | 256 | 15,988 to 16,967 /s | 14.5 to 15.5 ms | 22.7 to 23.9 ms | 32 ms |
+| Linearizable reads | 1 | 326 to 724 /s | 1.4 to 3.1 ms | 2.0 to 3.6 ms | 5 ms |
+| Linearizable reads | 16 | 4,527 to 7,585 /s | 2.1 to 3.5 ms | 2.8 to 4.1 ms | 6 ms |
+| Linearizable reads | 64 | 17,718 to 29,614 /s | 2.1 to 3.6 ms | 3.1 to 4.6 ms | 8 ms |
+| Linearizable reads, any node | 64 | 11,770 to 12,214 /s | 5.6 to 5.8 ms | 8.1 to 8.2 ms | 48 ms |
+| Mixed, 90% reads: reads | 64 | 4,374 to 4,778 /s | 12.5 to 13.0 ms | 18.6 to 21.0 ms | 26 ms |
+| Mixed, 90% reads: writes | 64 | 488 to 534 /s | 10.2 to 11.2 ms | 15.4 to 16.3 ms | 20 ms |
+
+No request failed. The faster reads are from the run in which the leader was in the load generator's own zone. Reading
+from any node was slower here, not faster: every such read still asks the leader, one zone away.
+
+Then the machines were broken while eight clients wrote about 160 new keys a second. A power loss is an instant reset:
+nothing is written out or closed. Afterwards **every one of the 102,685 acknowledged writes of the two runs was on every
+node**, read back from each node itself.
+
+| What happened | No write acknowledged for | Back and caught up |
+|---|---:|---:|
+| The leader's machine loses power (10 times) | 2.1 to 2.3 s | 9 to 15 s, including the restart of the machine |
+| The leader's data centre loses power (3 times) | 2.2 s | 0.3 to 0.5 s after the nodes start |
+| Another data centre loses power (3 times) | 0.05 s | 0.6 to 0.8 s after the nodes start |
+| The leader is cut off the network | 2.2 to 2.3 s | see below |
+| A follower is cut off | 0.05 s | see below |
+| Rolling restart, leader last (2 times) | 0.11 to 0.12 s | |
+
+The clients of this test wait 2 s for an answer, so 2 s is also the least they can measure when a machine vanishes. A leader
+that was cut off neither took a write nor answered a read, and its return caused no election.
+
+The first run showed two delays that do not occur on one computer. Both were fixed, and the versions before and after
+compared on the same machines:
+
+| | Before | After |
+|---|---:|---:|
+| Client library: no write after the leader's machine loses power (5 times each) | 7.0 to 10.0 s | **2.0 to 2.2 s** |
+| Leader caught up after a cut of 60 s | 37.9 s | **0.3 s** |
+| Follower caught up after a cut of 60 s | 40.0 s | **1.1 s** |
+
+- The client waited out its whole timeout on a machine that was gone, then tried it again.
+- The nodes kept using their old connections, on which the system resends at ever longer intervals.
+
+`python scripts/aws_machines.py up`, `run`, `results`, `down` repeats all this on your own AWS account. It costs about
+$0.60 an hour, and the machines delete themselves after `--hours`. Traffic between data centres costs extra; the nodes
+sent a few gigabytes per run.
+
 ## Results: trimming the log
 
 A node that trims its log rewrites the file: everything that is kept, 1000 entries by default. Before, it did so on the
@@ -158,7 +218,7 @@ the time.
 - "Before" is a build from shortly before Phase 51 was finished; the trimming code did not change between that and Phase 52.
 
 The same on Linux, with five nodes on one GitHub-hosted machine, the default election timeout of 1 to 2 s, and one small
-read after another to every node, answered from memory by its event loop. Four runs of 40 s of each version, in turn:
+read after another to every node, answered at once by its event loop (a follower only names the leader). Four runs of 40 s of each version, in turn:
 
 | | Before | After |
 |---|---:|---:|

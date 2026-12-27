@@ -207,6 +207,7 @@ async fn dead_address() -> String {
 fn fast() -> ClientConfig {
     ClientConfig {
         request_timeout: Duration::from_secs(3),
+        unresponsive_after: Duration::from_secs(2),
         max_attempts: 4,
         initial_backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(5),
@@ -546,6 +547,50 @@ async fn a_write_that_got_no_answer_in_time_has_an_unknown_outcome() {
         other.count(),
         0,
         "the write may have reached the first node"
+    );
+}
+
+/// A machine without power: what is sent to it is lost, and nothing comes back.
+#[tokio::test]
+async fn a_node_that_is_gone_is_given_up_long_before_the_request_times_out() {
+    let (gone, other) = (node(vec![Reply::Hang]).await, node(vec![ok()]).await);
+    let config = ClientConfig {
+        request_timeout: Duration::from_secs(60),
+        unresponsive_after: Duration::from_millis(400),
+        ..fast()
+    };
+    let client = cluster(&[&gone, &other], config);
+    let started = std::time::Instant::now();
+    let error = client.put("k", "v").await.unwrap_err();
+    assert!(
+        matches!(error, ClientError::OutcomeUnknown { .. }),
+        "{error}"
+    );
+    assert_eq!(gone.requests()[1].path, "/health");
+    // The next write does not go there again.
+    client.put("k", "v").await.unwrap();
+    assert_eq!((gone.count(), other.count()), (2, 1));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn a_node_that_is_only_slow_is_waited_for() {
+    let (slow, other) = (
+        node(vec![Reply::Hang, json(401, "{}")]).await,
+        node(vec![ok()]).await,
+    );
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(1500),
+        unresponsive_after: Duration::from_millis(400),
+        ..fast()
+    };
+    let started = std::time::Instant::now();
+    let error = cluster(&[&slow, &other], config).put("k", "v").await;
+    assert!(matches!(error, Err(ClientError::OutcomeUnknown { .. })));
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    assert!(
+        slow.count() >= 3,
+        "asked more than once whether it is there"
     );
 }
 

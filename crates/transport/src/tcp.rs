@@ -1,7 +1,45 @@
 use crate::codec::{read_frame, write_frame, CodecError};
 use raft_core::{NodeId, RpcMessage};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+
+/// How long to wait for a peer to take a connection. A machine that is off does not refuse it, and
+/// the system goes on trying for minutes, less and less often: by then the machine may be back.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A connection is given up once what was sent on it has gone unconfirmed for this long. After a
+/// network failure the system resends on the old connection at intervals that double up to two
+/// minutes, so a node that can be reached again would long go without hearing from its peers;
+/// a new connection is tried twice a second.
+const DEAD_AFTER: Duration = Duration::from_secs(5);
+
+/// Connects to `addr`, with the settings of [`prepare`].
+pub(crate) async fn dial(addr: &str) -> std::io::Result<TcpStream> {
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    prepare(&stream)?;
+    Ok(stream)
+}
+
+/// The settings of every peer connection, dialed or accepted.
+pub(crate) fn prepare(stream: &TcpStream) -> std::io::Result<()> {
+    // Disable Nagle's algorithm: Raft RPCs are small and latency-sensitive (an election or a
+    // client write is blocked on this round-trip), so frames are sent immediately rather than
+    // batched with a delay.
+    stream.set_nodelay(true)?;
+    let socket = socket2::SockRef::from(stream);
+    // Also notices a dead peer on a connection that only the peer sends on.
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(DEAD_AFTER)
+        .with_interval(Duration::from_secs(1));
+    socket.set_tcp_keepalive(&probes)?;
+    // Elsewhere the system's own limit applies, about 20 seconds on Windows.
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(DEAD_AFTER))?;
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -44,12 +82,7 @@ impl Connection {
     /// caller may be dialing by address before formal cluster membership is
     /// confirmed (e.g. during initial cluster bootstrap).
     pub async fn connect(addr: &str, peer_id: Option<NodeId>) -> Result<Self, TransportError> {
-        let stream = TcpStream::connect(addr).await?;
-        // Disable Nagle's algorithm: Raft RPCs are small and latency-sensitive
-        // (an election or a client write is blocked on this round-trip), so we
-        // want frames sent immediately rather than batched with a delay.
-        stream.set_nodelay(true)?;
-        Ok(Self::over(stream, peer_id))
+        Ok(Self::over(dial(addr).await?, peer_id))
     }
 
     /// A connection over any stream: used for TLS (see [`crate::tls`]), where the stream is
@@ -77,7 +110,7 @@ impl Connection {
     /// Wraps an already-accepted inbound `TcpStream` (from a listener) as a
     /// `Connection`, symmetric with `connect` for outbound.
     pub fn from_stream(stream: TcpStream, peer_id: Option<NodeId>) -> Result<Self, TransportError> {
-        stream.set_nodelay(true)?;
+        prepare(&stream)?;
         Ok(Self::over(stream, peer_id))
     }
 
@@ -105,6 +138,23 @@ pub async fn bind(addr: &str) -> Result<TcpListener, TransportError> {
 mod tests {
     use super::*;
     use raft_core::{RequestVoteRequest, RpcMessage};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn both_ends_give_up_a_dead_connection_within_seconds() {
+        let listener = bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let dialed = dial(&addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        prepare(&accepted).unwrap();
+        for stream in [&dialed, &accepted] {
+            let socket = socket2::SockRef::from(stream);
+            assert_eq!(socket.tcp_user_timeout().unwrap(), Some(DEAD_AFTER));
+            assert!(socket.keepalive().unwrap());
+            assert_eq!(socket.tcp_keepalive_time().unwrap(), DEAD_AFTER);
+            assert!(stream.nodelay().unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn connection_round_trips_a_message_over_real_tcp() {

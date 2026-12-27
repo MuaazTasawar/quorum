@@ -403,6 +403,7 @@ async fn the_sdk_rides_out_a_leader_change_inside_a_session() {
             max_backoff: Duration::from_millis(500),
             retry_unknown_writes: false,
             read_from_any_node: false,
+            ..ClientConfig::default()
         },
     );
     let id = client.open_session().await.unwrap();

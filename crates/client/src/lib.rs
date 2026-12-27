@@ -44,6 +44,12 @@ pub struct ClientConfig {
     /// timeout (3 seconds by default) is shorter, so a healthy node answers, if only
     /// with an error, before this fires. Membership changes get ten times as long.
     pub request_timeout: Duration,
+    /// How long a node may be out of reach before it is given up, well before `request_timeout`.
+    ///
+    /// A machine that lost its power or its network does not refuse a request: nothing comes back
+    /// at all. So when an answer takes long, the client asks the node whether it is there, and
+    /// goes on waiting only if it is. A slow answer from a node that is there is not affected.
+    pub unresponsive_after: Duration,
     /// How many times to go through the list of nodes before giving up on a request
     /// that keeps meeting retryable conditions (an overloaded node, an election in
     /// progress, no node reachable).
@@ -76,6 +82,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(5),
+            unresponsive_after: Duration::from_secs(2),
             max_attempts: 5,
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_secs(2),
@@ -450,6 +457,7 @@ impl QuorumClient {
 
     pub fn with_config(nodes: HashMap<NodeId, String>, config: ClientConfig) -> Self {
         let http = reqwest::Client::builder()
+            .connect_timeout(config.unresponsive_after)
             .build()
             .expect("reqwest client builds with a static config");
         Self {
@@ -473,7 +481,9 @@ impl QuorumClient {
     ///
     /// Once on HTTPS the client also refuses to follow a redirect back to plain HTTP.
     pub fn with_tls(mut self, ca_pem: Option<&[u8]>) -> Result<Self, ClientError> {
-        let mut builder = reqwest::Client::builder().https_only(true);
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(self.config.unresponsive_after);
         if let Some(pem) = ca_pem {
             for ca in ca_certificates(pem)? {
                 builder = builder.add_root_certificate(ca);
@@ -718,6 +728,7 @@ impl QuorumClient {
                 let raw = match self.send(&op, &addr, numbered).await {
                     Ok(raw) => raw,
                     Err(e) if e.connect_failed || !op.changes_state() => {
+                        self.tracker.record_silent(node_id);
                         // The request never reached the node, or it only reads: the next
                         // node is the right thing to try.
                         last_detail = format!("node {node_id}: {}", e.message);
@@ -725,6 +736,7 @@ impl QuorumClient {
                     }
                     Err(e) => {
                         // Sent, but no answer: a write may have taken effect.
+                        self.tracker.record_silent(node_id);
                         let message =
                             format!("node {node_id} did not answer in time: {}", e.message);
                         if resend_unknown {
@@ -855,15 +867,14 @@ impl QuorumClient {
                 .header(FIRST_UNANSWERED_HEADER, self.first_unanswered(numbered)),
         };
 
-        let response = self
-            .authorize(request)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| SendError {
+        let answer = self.authorize(request).timeout(timeout).send();
+        let response = tokio::select! {
+            answer = answer => answer.map_err(|e| SendError {
                 connect_failed: e.is_connect(),
                 message: e.to_string(),
-            })?;
+            })?,
+            _ = self.gone(addr) => return Err(fail("the node cannot be reached any more".into())),
+        };
         let status = response.status().as_u16();
         let from_follower = response
             .headers()
@@ -885,6 +896,23 @@ impl QuorumClient {
             retry_after,
             body: body.to_vec(),
         })
+    }
+
+    /// Returns once the node at `addr` no longer answers at all; as long as it does, never.
+    async fn gone(&self, addr: &str) {
+        let limit = self.config.unresponsive_after;
+        let url = format!("{}://{addr}/health", self.scheme);
+        // Most answers are here long before the first question is due.
+        let mut pause = limit / 4;
+        loop {
+            tokio::time::sleep(pause).await;
+            // Any answer will do, also a refusal.
+            let asked = self.authorize(self.http.get(&url)).timeout(limit * 3 / 4);
+            if asked.send().await.is_err() {
+                return;
+            }
+            pause = limit;
+        }
     }
 
     /// Current best guess first (if any), then every other node as fallback -
