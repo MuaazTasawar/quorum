@@ -26,7 +26,10 @@ const MAGIC: [u8; 4] = *b"QSNP";
 /// Version 3 added the state machine's clock and each session's time of last use. Version 2
 /// files are read as a state with no clock, whose sessions start counting their idle time at
 /// the first sweep.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
+///
+/// Version 4 added each session's refused transactions. Version 3 files are read as sessions
+/// without any, which is what they had.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
 
 /// The oldest snapshot format this build still reads.
 const OLDEST_READABLE_VERSION: u32 = 1;
@@ -93,6 +96,28 @@ struct ClientSessionV2 {
     floor: u64,
     applied: BTreeSet<u64>,
     last_used: u64,
+}
+
+/// A version 3 payload: sessions without refused transactions.
+#[derive(Deserialize)]
+struct SnapshotPayloadV3 {
+    metadata: SnapshotMetadata,
+    state: KvStoreV3,
+}
+
+#[derive(Deserialize)]
+struct KvStoreV3 {
+    data: HashMap<String, Vec<u8>>,
+    sessions: BTreeMap<u64, ClientSessionV3>,
+    clock_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct ClientSessionV3 {
+    floor: u64,
+    applied: BTreeSet<u64>,
+    last_used: u64,
+    last_active_ms: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -433,13 +458,36 @@ fn decode_state(
                         applied: s.applied,
                         last_used: s.last_used,
                         last_active_ms: None,
+                        refused: BTreeMap::new(),
                     };
                     (id, Arc::new(session))
                 })
                 .collect();
             Ok((
                 decoded.metadata,
-                KvStore::from_untimed(decoded.state.data, sessions),
+                KvStore::from_parts(decoded.state.data, sessions, 0),
+            ))
+        }
+        3 => {
+            let decoded: SnapshotPayloadV3 = read_value(reader, len)?;
+            let sessions = decoded
+                .state
+                .sessions
+                .into_iter()
+                .map(|(id, s)| {
+                    let session = ClientSession {
+                        floor: s.floor,
+                        applied: s.applied,
+                        last_used: s.last_used,
+                        last_active_ms: s.last_active_ms,
+                        refused: BTreeMap::new(),
+                    };
+                    (id, Arc::new(session))
+                })
+                .collect();
+            Ok((
+                decoded.metadata,
+                KvStore::from_parts(decoded.state.data, sessions, decoded.state.clock_ms),
             ))
         }
         _ => {
@@ -479,7 +527,8 @@ pub fn load_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kv_store::Command;
+    use crate::kv_store::{ApplyOutcome, Command};
+    use crate::transaction::{Check, Expected, Transaction, Write};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -687,7 +736,33 @@ mod tests {
         );
         let (_, loaded) =
             decode_snapshot(&encode_snapshot(&metadata(8, 1), &store).unwrap()).unwrap();
-        assert_eq!(loaded.session(7), store.session(7));
+        // A transaction that was refused stays refused.
+        let refused = Command::Session {
+            client_id: 7,
+            seq: 2,
+            first_unanswered: 1,
+            command: Box::new(Command::Transaction(Transaction {
+                checks: vec![Check {
+                    key: "alpha".into(),
+                    expected: Expected::Present,
+                }],
+                writes: vec![Write {
+                    key: "alpha".into(),
+                    value: None,
+                }],
+            })),
+        };
+        let conflict = ApplyOutcome::Conflict(0);
+        assert_eq!(store.apply_entry(9, &refused), conflict);
+        let (_, mut later) =
+            decode_snapshot(&encode_snapshot(&metadata(9, 1), &store).unwrap()).unwrap();
+        assert_eq!(later.session(7), store.session(7));
+        later.apply(&Command::Put {
+            key: "alpha".into(),
+            value: b"back".to_vec(),
+        });
+        assert_eq!(later.apply_entry(10, &refused), conflict);
+        assert!(loaded.session(7).unwrap().refused.is_empty());
         assert!(loaded.get("alpha").is_none());
     }
 
@@ -766,6 +841,51 @@ mod tests {
         let (_, again) = decode_snapshot(&encode_snapshot(&loaded, &store).unwrap()).unwrap();
         assert_eq!(again.clock_ms(), store.clock_ms());
         assert_eq!(again.session(4), store.session(4));
+    }
+
+    /// A snapshot written before transactions existed: the version 3 layout, built by hand.
+    #[test]
+    fn a_version_3_snapshot_loads_with_its_clock_and_sessions() {
+        type SessionV3 = (u64, BTreeSet<u64>, u64, Option<u64>);
+        #[derive(Serialize)]
+        struct V3<'a> {
+            metadata: &'a SnapshotMetadata,
+            data: HashMap<String, Vec<u8>>,
+            sessions: BTreeMap<u64, SessionV3>,
+            clock_ms: u64,
+        }
+        let payload = bincode::serialize(&V3 {
+            metadata: &metadata(9, 3),
+            data: HashMap::from([("alpha".to_string(), b"1".to_vec())]),
+            sessions: BTreeMap::from([
+                (4, (2, BTreeSet::from([2, 3]), 8, Some(1_000))),
+                (5, (1, BTreeSet::new(), 5, None)),
+            ]),
+            clock_ms: 2_000,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&crc32(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+
+        let (loaded, store) = decode_snapshot(&bytes).unwrap();
+        assert_eq!(loaded, metadata(9, 3));
+        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.clock_ms(), 2_000);
+        assert_eq!(
+            store.session(4),
+            Some(&ClientSession {
+                floor: 2,
+                applied: BTreeSet::from([2, 3]),
+                last_used: 8,
+                last_active_ms: Some(1_000),
+                refused: BTreeMap::new(),
+            })
+        );
+        assert_eq!(store.session(5).unwrap().last_active_ms, None);
     }
 
     #[test]

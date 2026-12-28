@@ -11,7 +11,7 @@ of three roles, each allowed everything the one before it is:
 | Role | May do |
 |---|---|
 | `read` | read keys (`GET /kv/{key}`) |
-| `write` | read, write and delete keys (`PUT`, `DELETE /kv/{key}`) |
+| `write` | read, write and delete keys (`PUT`, `DELETE /kv/{key}`, `POST /transactions`) |
 | `admin` | all of the above, change the membership (`/admin/members...`), and download everything (`/admin/backup`) |
 
 A route this code does not know about needs `admin`, so a route added in the future is closed until someone decides

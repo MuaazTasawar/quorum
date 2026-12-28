@@ -3,7 +3,7 @@
 
 mod common;
 
-use client::{ClientConfig, ClientError, QuorumClient};
+use client::{ClientConfig, ClientError, Committed, QuorumClient, Transaction};
 use common::TestCluster;
 use raft_core::NodeId;
 use std::collections::HashMap;
@@ -327,4 +327,79 @@ async fn spreading_reads_falls_back_to_the_leader_when_followers_do_not_answer()
     for _ in 0..10 {
         assert_eq!(client.get("k").await.unwrap(), Some("v".to_string()));
     }
+}
+
+/// Many clients raise one counter by compare-and-set, while the leader is cut off half way: every
+/// raise counts once.
+#[tokio::test]
+async fn a_counter_raised_by_compare_and_set_loses_and_repeats_nothing() {
+    let ids = [1, 2, 3];
+    let cluster = TestCluster::start(&ids);
+    let old = cluster.wait_for_leader(SETTLE).await;
+    let nodes = serve(&cluster, &ids, Duration::from_secs(1), 1024).await;
+    const CLIENTS: usize = 4;
+    const RAISES: usize = 15;
+    let mut tasks = Vec::new();
+    for _ in 0..CLIENTS {
+        let nodes = nodes.clone();
+        tasks.push(tokio::spawn(async move {
+            let client = QuorumClient::with_config(nodes, patient());
+            client.open_session().await.unwrap();
+            for _ in 0..RAISES {
+                loop {
+                    let current = client.get("n").await.unwrap();
+                    let next = current
+                        .as_deref()
+                        .map_or(0, |n| n.parse::<usize>().unwrap())
+                        + 1;
+                    let expected = current.as_ref().map(|n| n.as_bytes());
+                    if client
+                        .compare_and_set("n", expected, next.to_string())
+                        .await
+                        .unwrap()
+                    {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cluster.isolate(old);
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let client = QuorumClient::with_config(nodes, patient());
+    assert_eq!(
+        client.get("n").await.unwrap(),
+        Some((CLIENTS * RAISES).to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_transaction_through_the_sdk_is_all_or_nothing_and_names_the_key() {
+    let ids = [1, 2, 3];
+    let cluster = TestCluster::start(&ids);
+    cluster.wait_for_leader(SETTLE).await;
+    let nodes = serve(&cluster, &ids, Duration::from_secs(2), 1024).await;
+    let client = QuorumClient::with_config(nodes, patient());
+    let binary = [0u8, 255, 10];
+    let made = Transaction::new()
+        .if_absent("a \"quoted\" key")
+        .put("a \"quoted\" key", binary)
+        .put("b", "2");
+    assert_eq!(client.commit(made).await.unwrap(), Committed::Yes);
+    let refused = Transaction::new()
+        .if_value("a \"quoted\" key", binary)
+        .if_exists("gone")
+        .delete("b");
+    assert_eq!(
+        client.commit(refused).await.unwrap(),
+        Committed::Conflict { key: "gone".into() }
+    );
+    assert_eq!(client.get("b").await.unwrap().as_deref(), Some("2"));
+    let moved = Transaction::new().if_exists("b").delete("b").put("c", "2");
+    assert_eq!(client.commit(moved).await.unwrap(), Committed::Yes);
+    assert_eq!(client.get("b").await.unwrap(), None);
+    assert_eq!(client.get("c").await.unwrap().as_deref(), Some("2"));
 }

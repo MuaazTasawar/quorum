@@ -2,7 +2,7 @@
 //! scripted servers so each case is exact and fast: what was sent, to whom, how many
 //! times, and what the caller is told.
 
-use client::{ClientConfig, ClientError, QuorumClient};
+use client::{ClientConfig, ClientError, Committed, QuorumClient, Transaction};
 use raft_core::NodeId;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -879,4 +879,122 @@ async fn a_follower_that_answers_a_read_is_not_taken_for_the_leader() {
     assert_eq!(client.get("k").await.unwrap(), Some("v".to_string()));
     client.put("k", "w").await.unwrap();
     assert_eq!((leader.count(), follower.count()), (2, 1));
+}
+
+// ---- transactions ----------------------------------------------------------------------
+
+fn conflict() -> Reply {
+    json(
+        409,
+        r#"{"error":"the check did not hold","outcome_unknown":false,"applied":false,"failed_check":1,"key":"b"}"#,
+    )
+}
+
+fn swap() -> Transaction {
+    Transaction::new()
+        .if_absent("a")
+        .if_value("b", [0u8, 255])
+        .put("a", "1")
+        .delete("b")
+}
+
+#[tokio::test]
+async fn a_transaction_is_sent_as_json_and_a_failed_check_is_an_answer_not_an_error() {
+    let leader = node(vec![conflict(), ok()]).await;
+    let client = cluster(&[&leader], fast());
+    assert_eq!(
+        client.commit(swap()).await.unwrap(),
+        Committed::Conflict { key: "b".into() }
+    );
+    assert_eq!(client.commit(swap()).await.unwrap(), Committed::Yes);
+    let seen = &leader.requests()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.path.as_str()),
+        ("POST", "/transactions")
+    );
+    let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "checks": [{"key": "a", "exists": false}, {"key": "b", "value_b64": "AP8="}],
+            "writes": [{"key": "a", "value_b64": "MQ=="}, {"key": "b", "delete": true}],
+        })
+    );
+}
+
+#[tokio::test]
+async fn compare_and_set_says_whether_the_key_was_set() {
+    let leader = node(vec![ok(), conflict()]).await;
+    let client = cluster(&[&leader], fast());
+    assert!(client.compare_and_set("k", None, "v").await.unwrap());
+    assert!(!client.compare_and_set("k", Some(b"u"), "v").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_transaction_that_can_never_be_accepted_is_not_sent() {
+    let leader = node(vec![ok()]).await;
+    let client = cluster(&[&leader], fast());
+    for bad in [
+        Transaction::new().if_absent("a"),
+        Transaction::new().put("", "v"),
+        Transaction::new().put("a", "1").delete("a"),
+        (0..200).fold(Transaction::new(), |t, n| t.delete(n.to_string())),
+    ] {
+        let error = client.commit(bad).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::InvalidTransaction(_)),
+            "{error}"
+        );
+    }
+    assert_eq!(leader.count(), 0);
+}
+
+/// Resent outside a session, a transaction that did go through would meet its own writes and be
+/// reported as refused.
+#[tokio::test]
+async fn a_transaction_with_checks_is_only_resent_in_a_session() {
+    let config = || ClientConfig {
+        retry_unknown_writes: true,
+        ..fast()
+    };
+    let leader = node(vec![unknown(), conflict()]).await;
+    let error = cluster(&[&leader], config())
+        .commit(swap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::OutcomeUnknown { .. }),
+        "{error}"
+    );
+    assert_eq!(leader.count(), 1);
+
+    // Without checks it is like any other write.
+    let leader = node(vec![unknown(), ok()]).await;
+    let plain = Transaction::new().put("a", "1").put("b", "2");
+    let made = cluster(&[&leader], config()).commit(plain).await.unwrap();
+    assert_eq!(made, Committed::Yes);
+
+    let leader = node(vec![json(200, OPENED), unknown(), conflict()]).await;
+    let client = cluster(&[&leader], fast());
+    client.open_session().await.unwrap();
+    assert!(matches!(
+        client.commit(swap()).await.unwrap(),
+        Committed::Conflict { .. }
+    ));
+    assert_eq!(leader.requests()[1].header("quorum-seq"), Some("1"));
+    assert_eq!(leader.requests()[2].header("quorum-seq"), Some("1"));
+}
+
+/// A server from before transactions existed.
+#[tokio::test]
+async fn a_cluster_that_knows_no_transactions_is_reported_as_such() {
+    let leader = node(vec![json(404, "{}")]).await;
+    let error = cluster(&[&leader], fast())
+        .commit(swap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::Rejected { status: 404, .. }),
+        "{error}"
+    );
 }

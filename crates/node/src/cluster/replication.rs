@@ -152,6 +152,9 @@ impl Cluster {
                 let _ = respond_to.send(match result {
                     ApplyOutcome::Applied(previous) => ClientCommandResult::Applied(previous),
                     ApplyOutcome::Duplicate => ClientCommandResult::Duplicate,
+                    ApplyOutcome::Conflict(failed_check) => {
+                        ClientCommandResult::Conflict { failed_check }
+                    }
                     ApplyOutcome::SessionRegistered(id) => ClientCommandResult::SessionOpened(id),
                     ApplyOutcome::SessionUnknown => ClientCommandResult::SessionUnknown,
                     ApplyOutcome::SessionFull => ClientCommandResult::SessionFull,

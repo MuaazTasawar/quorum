@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-899_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-924_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -62,6 +62,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 
 - **Raft from scratch**: leader election with **pre-vote** and **check-quorum**, log replication with conflict-index backtracking, conflict-only truncation, the current-term-only commit rule, and a leader no-op on election.
 - **Linearizable reads** via the ReadIndex protocol (§6.4 of the dissertation): a leader proves it is still the leader with a heartbeat round before answering. Followers can answer linearizable reads too, after asking the leader for its commit index. Fast, possibly-stale local reads are an explicit opt-in.
+- **Transactions**: compare-and-set and writes to several keys that take effect together or not at all, retried safely inside a client session.
 - **Membership changes** through the log: single-server add/remove, with new nodes catching up as non-voting **learners** before they count toward a majority.
 - **Log compaction**: automatic snapshots, log trimming, and streamed **InstallSnapshot** transfer to followers that fall behind the compacted prefix, all of it done off the event loop so the node keeps answering.
 - **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), a checksum on every record, torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
@@ -70,7 +71,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **899 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **924 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -106,6 +107,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Mutual TLS on the peer (Raft) port | ✅ | Both ends verified against the cluster CA, each certificate tied to one node id; off unless configured |
 | Certificate reload | ✅ | Changed certificate, key and CA files used without a restart; unusable ones refused, the old ones stay |
 | Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely; idle sessions closed by log time (opt-in) |
+| Compare-and-set, multi-key transactions | ✅ | `POST /transactions`: checks (value, exists, absent) and up to 128 writes in one log entry; a retry in a session gets the first answer |
 | Seeded simulation + linearizability checker | ✅ | 5 nodes on virtual time, random partitions / crashes / restarts; every client history checked |
 | Cross-platform chaos CLI | ✅ | Linux / macOS / Windows, local or Docker, any size; kill, pause, restart, partition; HTTPS `status` |
 | Benchmarks (`bench`) | ✅ | Load generator: throughput, p50-p99.9, failover time; [results](docs/benchmarks.md) |
@@ -190,8 +192,10 @@ quorum/
 │   │       ├── backup.rs       #   looks into a backup, restores one into an empty directory
 │   │       ├── log_rewrite.rs  #   writes a trimmed log file while the node goes on
 │   │       ├── persistence.rs  #   facade: open / recover / snapshot / compact
-│   │       ├── kv_store.rs     #   Command {Put, Delete, NoOp, AddNode, RemoveNode} + KvStore
+│   │       ├── kv_store.rs     #   Command {Put, Delete, Transaction, sessions, membership} + KvStore
+│   │       ├── transaction.rs  #   checks and writes that take effect together
 │   │       ├── keys.rs         #   key validation shared by server and SDK
+│   │       ├── base64.rs       #   strict RFC 4648 codec for value_b64, shared too
 │   │       └── damage_tests.rs #   every reader against flipped bits, cuts and absurd lengths
 │   │
 │   ├── transport/              # Moves bytes. Knows nothing about Raft logic.
@@ -225,7 +229,6 @@ quorum/
 │   │   │   ├── metrics.rs      #   Prometheus text rendering, histograms
 │   │   │   ├── auth.rs         #   API tokens and roles
 │   │   │   ├── tls.rs          #   rustls server config and TLS listener
-│   │   │   ├── base64.rs       #   strict RFC 4648 codec for value_b64
 │   │   │   ├── errors.rs       #   AppError -> HTTP status mapping
 │   │   │   └── dashboard.html  #   self-contained live cluster view
 │   │   └── tests/              #   integration suites (see Testing Strategy)
@@ -629,12 +632,13 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 ### Snapshot file format
 
 ```text
- "QSNP" magic │ format version (3) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
+ "QSNP" magic │ format version (4) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
                                                                          last_included_term, membership }, state }
 ```
 
-`state` is the key-value data, since version 2 the client session table, and since version 3 the state machine's clock and
-each session's time of last use. Version 1 files still load (as no sessions), and version 2 files as sessions with no time yet.
+`state` is the key-value data, since version 2 the client session table, since version 3 the state machine's clock and
+each session's time of last use, and since version 4 each session's refused transactions. Version 1 files still load (as no
+sessions), version 2 files as sessions with no time yet, and version 3 files as sessions with nothing refused.
 An unknown version, bad magic, truncation, a checksum mismatch or bytes left over after the state (a damaged version number) is an error, never "no snapshot". The snapshot is saved durably **first**, and only then is the WAL trimmed; an interrupted compaction is finished on the next start.
 
 ---
@@ -667,6 +671,7 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
 | `GET` | `/kv/{key}` | read | Read a value (linearizable by default) |
 | `PUT` | `/kv/{key}` | write | Write a value. Replicated, committed, then applied before the response |
 | `DELETE` | `/kv/{key}` | write | Delete. Same commit path as `PUT` |
+| `POST` | `/transactions` | write | Several writes that take effect together, if every check holds |
 | `POST` | `/sessions` | write | Open a client session for exactly-once writes: `{"client_id": 42, ...}` |
 | `POST` | `/admin/members` | admin | Add a node: `{"id": 4, "addr": "host:7000"}` |
 | `DELETE` | `/admin/members/{id}` | admin | Remove a node |
@@ -686,19 +691,46 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
   - `PUT` with `Content-Type: application/json`: `{"value": "text"}` or `{"value_b64": "..."}` (exactly one).
   - `GET` returns JSON `{is_leader, answered, found, value, value_b64, leader_hint}`; `answered` is `true` whenever there is an answer, from the leader or (with `QUORUM_FOLLOWER_READS`) a follower, whose answers also carry the header `Quorum-Answered-By: follower`; `value` is `null` when the bytes are not UTF-8, `value_b64` is always exact. Send `Accept: application/octet-stream` to get the raw bytes.
 
+### Transactions (compare-and-set, several keys at once)
+
+`POST /transactions` takes checks and writes. If every check holds, all the writes are made; otherwise none is:
+
+```json
+{ "checks": [ { "key": "alice", "value": "100" }, { "key": "bob", "value": "20" }, { "key": "receipt-7", "exists": false } ],
+  "writes": [ { "key": "alice", "value": "90" }, { "key": "bob", "value": "30" }, { "key": "receipt-7", "value": "10" } ] }
+```
+
+- A **check** gives a key and one of `value` / `value_b64` (it holds exactly this) and `exists` (`true` or `false`). `checks` may be left out.
+- A **write** gives a key and one of `value` / `value_b64` and `"delete": true`. Each key can be written once.
+- Compare-and-set is one check and one write of the same key.
+- When a check fails the answer is `409` with `failed_check` (its position, from 0) and `key`. Read the keys again and decide anew.
+- At most 128 checks and writes together, and `QUORUM_MAX_VALUE_BYTES` for all keys and values together, compared ones included.
+
+A transaction is one log entry, applied in one step. Its checks are made at its place in the log, so every node decides the
+same and no other write comes between a check and the writes. No read ever sees some of the writes without the others.
+Reading several keys takes several requests, though, and a transaction may be made between two of them: check every key the
+decision rests on. A check compares values, so it does not notice one that changed and changed back; where that matters,
+keep a counter in the value.
+
+**Use a session for transactions with checks.** If the answer is lost outside one, sending the transaction again can say
+`409` although the first copy went through: its own writes are what the check met. In a session the cluster remembers what
+it decided, and a second copy gets the first answer, also when that was `409` and the check would hold by now.
+
+**Send the first transaction only once every node runs a version that knows them.** An older node stops when it meets one.
+
 ### Client sessions (exactly-once writes)
 
 A write whose answer is lost (a timeout, a leader that crashed) may or may not have been applied. Sending it again
 blindly can put an old value back on top of a newer one. Client sessions (Raft dissertation §6.3) make the retry safe:
 
 1. `POST /sessions` opens a session; its `client_id` is the log index of the entry that opened it, so every node agrees on it.
-2. Each `PUT` / `DELETE` carries three headers: `Quorum-Client-Id`, `Quorum-Seq` (1, 2, 3, ... per write; a retry
+2. Each `PUT`, `DELETE` and transaction carries three headers: `Quorum-Client-Id`, `Quorum-Seq` (1, 2, 3, ... per write; a retry
    sends the **same** number), and `Quorum-First-Unanswered` (the lowest number the client still has no answer for,
    so the cluster can forget everything below it).
 3. A copy of a write that was already applied answers `200` with `"applied": true, "duplicate": true` and changes nothing.
 
 The session table is part of the replicated state machine: it is decided identically on every node, survives a change of
-leader, and travels in snapshots (snapshot format version 3; older files still load). Writes from one session may be
+leader, and travels in snapshots. Writes from one session may be
 in flight together and commit in any order. The cluster keeps at most 50,000 sessions (the least recently used is
 evicted; a write in an evicted session is `410`) and at most 4,096 unacknowledged writes per session (`429`).
 
@@ -726,6 +758,9 @@ for longer than the limit from that jumped time; the limit is the margin.
 // PUT / DELETE
 { "is_leader": true,  "applied": true,  "leader_hint": null }
 { "is_leader": true,  "applied": true,  "leader_hint": null, "duplicate": true }   // a retried session write
+// POST /transactions with a check that does not hold (409)
+{ "error": "the check on key \"bob\" did not hold; nothing was written", "outcome_unknown": false,
+  "is_leader": true,  "applied": false, "failed_check": 1, "key": "bob" }
 // POST /sessions
 { "is_leader": true,  "applied": true,  "leader_hint": null, "client_id": 42 }
 { "is_leader": false, "applied": false, "leader_hint": 5 }
@@ -754,10 +789,10 @@ Always check `is_leader` first (for a read, `answered`): a follower answers `200
 | `200` | Success, including "not the leader" redirects | – |
 | `400` | Bad key, malformed body, or incomplete session headers | – |
 | `401` / `403` | Missing or wrong token / role too low | – |
-| `409` | Membership change refused (another in flight, unknown node, ...), nothing logged; or a backup is already being taken | – |
-| `413` | Value larger than `QUORUM_MAX_VALUE_BYTES` | – |
+| `409` | A check of a transaction did not hold, nothing written; membership change refused (another in flight, unknown node, ...), nothing logged; or a backup is already being taken | – |
+| `413` | Value, or all keys and values of a transaction together, larger than `QUORUM_MAX_VALUE_BYTES` | – |
 | `410` | Session write naming a session the cluster does not have (never opened, or closed for being idle or to make room); nothing applied | – |
-| `415` | `PUT` with an unsupported `Content-Type` | – |
+| `415` | `PUT` or transaction with an unsupported `Content-Type` | – |
 | `421` | Raw (`application/octet-stream`) read, or a backup, asked of a follower | – |
 | `429` | The session holds 4,096 unacknowledged writes; nothing applied | – |
 | `500` | A backup could not be written, for example because the disk is full; the node carries on | – |
@@ -779,6 +814,9 @@ curl -s localhost:18005/kv/demo
 curl -s -X PUT localhost:18005/kv/blob --data-binary @photo.jpg -H 'content-type: application/octet-stream'
 curl -s localhost:18005/kv/blob -H 'accept: application/octet-stream' -o copy.jpg
 curl -s -X DELETE localhost:18005/kv/demo
+# take a lock, if nobody holds it
+curl -s -X POST localhost:18005/transactions -H 'content-type: application/json' \
+  -d '{"checks":[{"key":"lock","exists":false}],"writes":[{"key":"lock","value":"me"}]}'
 ```
 
 </details>
@@ -858,7 +896,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **899 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **924 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -936,7 +974,7 @@ docker compose ps
 `QuorumClient` hides leader discovery and retries.
 
 ```rust
-use client::{ClientConfig, QuorumClient};
+use client::{ClientConfig, Committed, QuorumClient, Transaction};
 use std::collections::HashMap;
 
 #[tokio::main]
@@ -954,6 +992,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(db.get("greeting").await?, Some("hello".to_string()));
     db.put_bytes("blob", [0u8, 159, 146, 150]).await?;
     db.delete("greeting").await?;
+
+    // A session makes it safe to ask again when an answer is lost.
+    db.open_session().await?;
+    // Sets the key only if it does not exist yet; false if it does.
+    let first = db.compare_and_set("visits", None, "1").await?;
+    println!("first visit: {first}");
+    let transfer = Transaction::new()
+        .if_absent("receipt-7")
+        .put("alice", "90")
+        .put("bob", "110")
+        .put("receipt-7", "10");
+    if let Committed::Conflict { key } = db.commit(transfer).await? {
+        println!("nothing was written, because of {key}");
+    }
     println!("members: {:?}", db.members().await?);
     Ok(())
 }
@@ -967,7 +1019,8 @@ A runnable tour lives in [`crates/client/examples/smoke.rs`](crates/client/examp
 | Nodes that are gone | A machine without power refuses nothing, it just never answers. If an answer takes long the client asks the node whether it is there, gives it up after 2 s (`unresponsive_after`) and tries it last for 5 s |
 | Untrusted hints | A `leader_hint` naming a node not in the client's map is ignored, not followed |
 | Retries | `503` busy is retried with exponential backoff and jitter (`initial_backoff` 50 ms, `max_backoff` 2 s, `Retry-After` honoured), up to `max_attempts` (5) |
-| Sessions | `open_session()` numbers every later `put` / `delete`; a write whose outcome is unknown is then resent and applied once. `ClientError::SessionExpired` if the cluster evicted the session |
+| Sessions | `open_session()` numbers every later `put`, `delete` and `commit`; a write whose outcome is unknown is then resent and applied once. `ClientError::SessionExpired` if the cluster evicted the session |
+| Transactions | `commit` and `compare_and_set`. A check that does not hold is an answer (`Committed::Conflict`, `false`), not an error. Outside a session a transaction with checks is never resent, whatever `retry_unknown_writes` says |
 | Unknown outcomes | Without a session, a write whose outcome is unknown is **not** replayed (it could overwrite a newer write) and returns `ClientError::OutcomeUnknown`; `retry_unknown_writes: true` opts in. Running out of retries after a possibly applied copy is still `OutcomeUnknown`, never "nothing applied" |
 | Reads | Go to the leader. `read_from_any_node: true` spreads them over all nodes (started with `QUORUM_FOLLOWER_READS=true`); a node that does not answer one is left out for 5 s and the read goes to the leader |
 | Keys | Validated with the server's own rules and percent-encoded |
@@ -1144,8 +1197,8 @@ Beyond the tests themselves, every phase was checked with:
 | `membership_test` | Add / remove / self-removal, learner catch-up, non-member votes refused |
 | `snapshot_test` | Compaction, restart from a snapshot, chunked transfer to lagging and new nodes, a dead or slow node not holding back the log |
 | `backup_test` | A backup under load holds every acknowledged write; the real program restores it into a new cluster that works; an old node beside restored ones cannot win; roles, one at a time, abandoned downloads, refusals |
-| `api_test` / `sdk_test` | Status codes, binary values, key rules, SDK retries and leader tracking against a real cluster |
-| `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; idle sessions close alike on every node through snapshots and restarts |
+| `api_test` / `sdk_test` | Status codes, transactions, a counter raised by compare-and-set through a leader change, binary values, key rules, SDK retries and leader tracking against a real cluster |
+| `session_test` | A retried write is applied once: after a later write, on a new leader, after a snapshot and a full restart, over HTTP and through the SDK; a refused transaction stays refused; idle sessions close alike on every node through snapshots and restarts |
 | `auth_test` / `tls_test` | Role matrix, refused requests change nothing, HTTPS by IP and by name, untrusted CAs refused |
 | `observability_test` | Strict Prometheus parser, metrics agree with `/health`, keys never create series |
 | `handover_test` | A stopping leader hands over faster than an election timeout, in one election; writes racing it are applied or redirected, never unknown; a cut-off leader still stops in time |
@@ -1158,7 +1211,7 @@ Plus `crates/client/tests/behaviour_test.rs` (the SDK against scripted fake serv
 
 [`simulation_test.rs`](crates/node/tests/simulation_test.rs) runs a five-node cluster on **virtual time** (tokio's
 paused clock jumps straight to the next timer whenever every task is waiting), so ten seconds of cluster life take
-seconds of real time. Four clients read, write and delete three keys, one of them inside a client session that resends
+seconds of real time. Four clients read, write, compare-and-set and delete three keys, one of them inside a client session that resends
 writes with an unknown outcome. A fault injector heals, isolates, partitions, crashes and restarts nodes every
 200-900 ms (at most two of five down).
 
@@ -1166,6 +1219,10 @@ Every operation is recorded with its invocation and its answer. Afterwards
 [`common/linearizability.rs`](crates/node/tests/common/linearizability.rs) checks the history key by key (Wing & Gong
 search with Lowe's memoisation): it must be explainable by one copy of the map executing every operation at a single
 instant inside its own window. A write that never got a definite answer may land anywhere after it was sent, or never.
+
+A second workload moves money between four accounts under the same faults, each transfer one transaction that also writes a
+receipt. At the end the balances must be exactly what the receipts add up to, every confirmed transfer must have its
+receipt, and no refused one may.
 
 The fault schedule, the workload and every election timeout come from one seed (raft-core reads time and randomness
 through [`clock.rs`](crates/raft-core/src/clock.rs), which the test points at the virtual clock and a seeded
@@ -1257,7 +1314,8 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, a certificate from the cluster CA is accepted as the node it names; whoever holds the CA key can make one for any node.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Without `QUORUM_SESSION_TIMEOUT_SECS` an idle session stays until 50,000 newer ones push it out; with it, a client idle for longer than the limit finds its session closed and must open a new one.
-- **The current snapshot format (3) is not read by older builds**: upgrade every node before snapshots are sent between them.
+- **The current snapshot format (4) is not read by older builds**: upgrade every node before snapshots are sent between them.
+- **Transactions compare values, not versions**, and there is no way yet to read several keys at one instant.
 - **The state must fit in memory**, and a node installing a snapshot holds the old and the new state for a moment. Snapshot files are sent and received through the disk, but at most 1 GiB is accepted, a limit older builds also apply.
 - **A member on a slow link needs matching timing.** Heartbeats queue behind the log entries sent to it: if one message of `QUORUM_MAX_APPEND_BYTES` takes longer than the election timeout to arrive, the member starts elections. Lower the message size or raise `QUORUM_ELECTION_TIMEOUT_MS`.
 - **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
@@ -1306,6 +1364,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] The log trimmed without stopping the node
 - [x] Tried on five machines in three data centres: power loss, a lost data centre, network cuts, rolling restarts
 - [x] Backup of a running cluster and restore into a new one
+- [x] Compare-and-set and transactions over several keys
 - [x] Every file tested against damage, a full disk tried in CI, dependencies checked for known vulnerabilities
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
@@ -1337,7 +1396,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **899** |
+| Tests | **924** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

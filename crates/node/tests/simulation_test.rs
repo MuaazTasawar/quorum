@@ -18,17 +18,18 @@
 
 mod common;
 
-use common::linearizability::{check, Action, History, Pending};
+use common::linearizability::{check, Action, History};
 use common::TestCluster;
 use node::cluster::{ClientCommandResult, QueryResult};
 use node::config::ReadMode;
 use raft_core::NodeId;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::Command;
+use storage::{Check, Command, Expected, Transaction, Write};
 use tokio::time::Instant;
 
 // ---- the simulation --------------------------------------------------------------------
@@ -79,6 +80,10 @@ type Shared = Arc<tokio::sync::Mutex<TestCluster>>;
 /// Runs one simulation on its own single-threaded runtime with paused time, so the clock
 /// the algorithm reads and the random numbers it draws can follow the simulation.
 fn simulate(seed: u64, plan: Plan) -> Run {
+    on_simulated_time(seed, run_simulation(seed, plan))
+}
+
+fn on_simulated_time<T>(seed: u64, simulation: impl std::future::Future<Output = T>) -> T {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -86,9 +91,9 @@ fn simulate(seed: u64, plan: Plan) -> Run {
         .unwrap();
     raft_core::clock::set_thread_clock(|| tokio::time::Instant::now().into_std());
     raft_core::clock::seed_thread_rng(seed);
-    let run = runtime.block_on(run_simulation(seed, plan));
+    let result = runtime.block_on(simulation);
     raft_core::clock::reset_thread();
-    run
+    result
 }
 
 async fn run_simulation(seed: u64, plan: Plan) -> Run {
@@ -174,6 +179,8 @@ async fn client_loop(ctx: ClientCtx) {
     let mut session: Option<u64> = None;
     let mut seq = 0u64;
     let mut written = 0u64;
+    // What this client last knew each key to hold: what its next compare-and-set expects.
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
 
     while Instant::now() < ctx.end {
         tokio::time::sleep(Duration::from_millis(rng.gen_range(0..40))).await;
@@ -193,39 +200,89 @@ async fn client_loop(ctx: ClientCtx) {
             if ctx.plan.read_mode == ReadMode::AnyNode {
                 // Any node will do, and it says nothing about who leads.
                 let mut node = ctx.ids[rng.gen_range(0..ctx.ids.len())];
-                read(&ctx, &mut node, &key).await;
-            } else {
-                read(&ctx, &mut leader, &key).await;
+                if let Some(value) = read(&ctx, &mut node, &key).await {
+                    known.insert(key, value);
+                }
+            } else if let Some(value) = read(&ctx, &mut leader, &key).await {
+                known.insert(key, value);
             }
             continue;
         }
-        let action = if roll < 88 {
-            written += 1;
-            Action::Put(format!("c{}-{written}", ctx.id))
+        written += 1;
+        let value = format!("c{}-{written}", ctx.id);
+        let action = if roll < 70 {
+            Action::Put(value)
+        } else if roll < 92 {
+            Action::CompareAndSet {
+                expected: known.get(&key).cloned().flatten(),
+                new: value,
+                applied: false,
+            }
         } else {
             Action::Delete
         };
-        let command = match &action {
-            Action::Put(v) => Command::Put {
-                key: key.clone(),
-                value: v.as_bytes().to_vec(),
-            },
-            _ => Command::Delete { key: key.clone() },
+        let (command, after) = match &action {
+            Action::Put(v) => (
+                Command::Put {
+                    key: key.clone(),
+                    value: v.as_bytes().to_vec(),
+                },
+                Some(v.clone()),
+            ),
+            Action::CompareAndSet { expected, new, .. } => (
+                Command::Transaction(Transaction {
+                    checks: vec![holds(&key, expected.as_deref())],
+                    writes: vec![sets(&key, new)],
+                }),
+                Some(new.clone()),
+            ),
+            _ => (Command::Delete { key: key.clone() }, None),
         };
-        let command = match session {
-            Some(client_id) => {
-                seq += 1;
-                Command::Session {
-                    client_id,
-                    seq,
-                    first_unanswered: seq,
-                    command: Box::new(command),
+        let command = in_session(session, &mut seq, command);
+        let pending = ctx.history.lock().unwrap().invoke(ctx.id, &key, action);
+        let ended = submit(&ctx, &mut leader, command, session.is_some()).await;
+        let mut history = ctx.history.lock().unwrap();
+        match ended {
+            Ended::Answered { applied } => {
+                history.decided(pending, applied);
+                if applied {
+                    known.insert(key, after);
                 }
             }
-            None => command,
-        };
-        let pending = ctx.history.lock().unwrap().invoke(ctx.id, &key, action);
-        write(&ctx, &mut leader, command, pending, session.is_some()).await;
+            Ended::Unknown => history.unknown(pending),
+            Ended::NotTaken => history.failed(pending),
+        }
+    }
+}
+
+fn holds(key: &str, value: Option<&str>) -> Check {
+    Check {
+        key: key.to_string(),
+        expected: match value {
+            Some(value) => Expected::Value(value.as_bytes().to_vec()),
+            None => Expected::Absent,
+        },
+    }
+}
+
+fn sets(key: &str, value: &str) -> Write {
+    Write {
+        key: key.to_string(),
+        value: Some(value.as_bytes().to_vec()),
+    }
+}
+
+/// Numbers a write in the session, if there is one. A client has one write at a time.
+fn in_session(session: Option<u64>, seq: &mut u64, command: Command) -> Command {
+    let Some(client_id) = session else {
+        return command;
+    };
+    *seq += 1;
+    Command::Session {
+        client_id,
+        seq: *seq,
+        first_unanswered: *seq,
+        command: Box::new(command),
     }
 }
 
@@ -240,13 +297,22 @@ fn next_target(ctx: &ClientCtx, current: NodeId, hint: Option<NodeId>) -> NodeId
     }
 }
 
-async fn write(
+/// What a client knows about its write in the end.
+enum Ended {
+    /// The cluster decided: made (perhaps by an earlier copy), or refused by a check.
+    Answered { applied: bool },
+    /// Some copy may have been made, or may yet be.
+    Unknown,
+    /// No copy was ever taken.
+    NotTaken,
+}
+
+async fn submit(
     ctx: &ClientCtx,
     leader: &mut NodeId,
     command: Command,
-    pending: Pending,
     resend_unknown: bool,
-) {
+) -> Ended {
     let mut maybe_applied = false;
     for _ in 0..ctx.ids.len() * 3 {
         let receiver = ctx
@@ -258,8 +324,9 @@ async fn write(
             None => Attempt::Elsewhere { hint: None },
             Some(rx) => match tokio::time::timeout(ctx.plan.request_timeout, rx).await {
                 Ok(Ok(ClientCommandResult::Applied(_) | ClientCommandResult::Duplicate)) => {
-                    Attempt::Done(())
+                    Attempt::Done(true)
                 }
+                Ok(Ok(ClientCommandResult::Conflict { failed_check: _ })) => Attempt::Done(false),
                 Ok(Ok(ClientCommandResult::NotLeader { leader_hint })) => {
                     Attempt::Elsewhere { hint: leader_hint }
                 }
@@ -272,10 +339,7 @@ async fn write(
             },
         };
         match attempt {
-            Attempt::Done(()) => {
-                ctx.history.lock().unwrap().ok(pending, None);
-                return;
-            }
+            Attempt::Done(applied) => return Ended::Answered { applied },
             Attempt::Elsewhere { hint } => {
                 *leader = next_target(ctx, *leader, hint);
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -285,21 +349,20 @@ async fn write(
                 // A node that did not answer is not worth asking first next time.
                 *leader = next_target(ctx, *leader, None);
                 if !resend_unknown {
-                    ctx.history.lock().unwrap().unknown(pending);
-                    return;
+                    return Ended::Unknown;
                 }
             }
         }
     }
-    let mut history = ctx.history.lock().unwrap();
     if maybe_applied {
-        history.unknown(pending);
+        Ended::Unknown
     } else {
-        history.failed(pending);
+        Ended::NotTaken
     }
 }
 
-async fn read(ctx: &ClientCtx, leader: &mut NodeId, key: &str) {
+/// Reads a key and records it. `None` if no node gave an answer.
+async fn read(ctx: &ClientCtx, leader: &mut NodeId, key: &str) -> Option<Option<String>> {
     let pending = ctx
         .history
         .lock()
@@ -326,8 +389,8 @@ async fn read(ctx: &ClientCtx, leader: &mut NodeId, key: &str) {
         };
         match attempt {
             Attempt::Done(value) => {
-                ctx.history.lock().unwrap().ok(pending, Some(value));
-                return;
+                ctx.history.lock().unwrap().ok(pending, Some(value.clone()));
+                return Some(value);
             }
             Attempt::Elsewhere { hint } => {
                 *leader = next_target(ctx, *leader, hint);
@@ -339,6 +402,7 @@ async fn read(ctx: &ClientCtx, leader: &mut NodeId, key: &str) {
     }
     // A read that never got an answer tells nothing.
     ctx.history.lock().unwrap().failed(pending);
+    None
 }
 
 async fn open_session(ctx: &ClientCtx, leader: &mut NodeId) -> Option<u64> {
@@ -473,8 +537,18 @@ fn run_seeds(default: &[u64], plan: Plan) {
             .filter(|op| !matches!(op.action, Action::Get(_)) && op.returned.is_some())
             .count();
         let reads = definite - writes;
+        let conditional = |made: bool| {
+            ops.iter()
+                .filter(|op| {
+                    op.returned.is_some()
+                        && matches!(op.action, Action::CompareAndSet { applied, .. } if applied == made)
+                })
+                .count()
+        };
+        let (made, refused) = (conditional(true), conditional(false));
         println!(
             "seed {seed}: linearizable; {reads} reads and {writes} writes answered, \
+             {made} compare-and-sets made and {refused} refused, \
              {unknown} writes with an unknown outcome, {} faults, {:?} real time",
             run.faults.len(),
             started.elapsed()
@@ -483,6 +557,10 @@ fn run_seeds(default: &[u64], plan: Plan) {
         assert!(
             reads >= 20 && writes >= 20,
             "seed {seed}: too little got through to check anything ({reads} reads, {writes} writes)"
+        );
+        assert!(
+            made >= 3 && refused >= 3,
+            "seed {seed}: too few compare-and-sets went either way ({made}, {refused})"
         );
         assert!(
             plan.read_mode != ReadMode::AnyNode || run.follower_reads >= 20,
@@ -536,6 +614,224 @@ fn a_run_without_faults_is_linearizable_and_gets_everything_through() {
     check(&run.history.operations()).unwrap_or_else(|v| panic!("{v}"));
     let (_, unknown) = run.history.counts();
     assert_eq!(unknown, 0, "with no faults every write is answered");
+}
+
+// ---- transfers between accounts ----------------------------------------------------------
+
+const ACCOUNTS: usize = 4;
+const OPENING_BALANCE: i64 = 100;
+/// Amounts are multiples of this. With so few different balances an old one often comes back,
+/// and with it the moment at which a late copy of a refused transfer would go through.
+const STEP: i64 = 50;
+
+fn account(n: usize) -> String {
+    format!("account-{n}")
+}
+
+/// A transfer a client tried, the key of the receipt it writes in the same transaction, and
+/// what the client was told.
+struct Transfer {
+    receipt: String,
+    from: usize,
+    to: usize,
+    amount: i64,
+    ended: Ended,
+}
+
+struct Bank {
+    transfers: Vec<Transfer>,
+    /// What the cluster held long after the last transfer.
+    balances: Vec<i64>,
+    receipts: Vec<bool>,
+}
+
+/// Reads until some node answers.
+async fn read_surely(ctx: &ClientCtx, leader: &mut NodeId, key: &str) -> Option<String> {
+    loop {
+        if let Some(value) = read(ctx, leader, key).await {
+            return value;
+        }
+    }
+}
+
+/// Reads two accounts and moves money between them, if both still hold what was read.
+async fn transfer_loop(ctx: &ClientCtx) -> Vec<Transfer> {
+    let mut rng = StdRng::seed_from_u64(ctx.seed);
+    let mut leader: NodeId = ctx.ids[rng.gen_range(0..ctx.ids.len())];
+    let (mut session, mut seq) = (None, 0u64);
+    let mut transfers = Vec::new();
+    while Instant::now() < ctx.end {
+        tokio::time::sleep(Duration::from_millis(rng.gen_range(0..40))).await;
+        if ctx.with_session && session.is_none() {
+            session = open_session(ctx, &mut leader).await;
+            continue;
+        }
+        let from = rng.gen_range(0..ACCOUNTS);
+        let to = (from + rng.gen_range(1..ACCOUNTS)) % ACCOUNTS;
+        let (Some(Some(a)), Some(Some(b))) = (
+            read(ctx, &mut leader, &account(from)).await,
+            read(ctx, &mut leader, &account(to)).await,
+        ) else {
+            continue;
+        };
+        let (has, other): (i64, i64) = (a.parse().unwrap(), b.parse().unwrap());
+        if has == 0 {
+            continue;
+        }
+        let amount = STEP * rng.gen_range(1..=has / STEP);
+        let receipt = format!("receipt-{}-{}", ctx.id, transfers.len());
+        let command = Command::Transaction(Transaction {
+            checks: vec![
+                holds(&account(from), Some(&a)),
+                holds(&account(to), Some(&b)),
+            ],
+            writes: vec![
+                sets(&account(from), &(has - amount).to_string()),
+                sets(&account(to), &(other + amount).to_string()),
+                sets(&receipt, "made"),
+            ],
+        });
+        let command = in_session(session, &mut seq, command);
+        // The reads have just found a leader that works. Without this no transfer would ever
+        // be sent to one that has been cut off.
+        if rng.gen_range(0..100) < 20 {
+            leader = ctx.ids[rng.gen_range(0..ctx.ids.len())];
+        }
+        let ended = submit(ctx, &mut leader, command.clone(), session.is_some()).await;
+        // Now and then a copy arrives after the answer. It must get the same answer.
+        if let (Some(_), Ended::Answered { applied }) = (session, &ended) {
+            if rng.gen_range(0..100) < 50 {
+                tokio::time::sleep(Duration::from_millis(rng.gen_range(0..200))).await;
+                if let Ended::Answered { applied: late } =
+                    submit(ctx, &mut leader, command, true).await
+                {
+                    assert_eq!(
+                        late, *applied,
+                        "a late copy of {receipt} was answered differently"
+                    );
+                }
+            }
+        }
+        transfers.push(Transfer {
+            receipt,
+            from,
+            to,
+            amount,
+            ended,
+        });
+    }
+    transfers
+}
+
+async fn run_bank(seed: u64, plan: Plan) -> Bank {
+    let ids: Vec<NodeId> = (1..=plan.nodes).collect();
+    let cluster: Shared = Arc::new(tokio::sync::Mutex::new(TestCluster::start_simulated(
+        &ids,
+        plan.read_mode,
+        plan.snapshot_every,
+    )));
+    let first = cluster
+        .lock()
+        .await
+        .wait_for_leader(Duration::from_secs(10))
+        .await;
+    let opening = Command::Transaction(Transaction {
+        checks: Vec::new(),
+        writes: (0..ACCOUNTS)
+            .map(|n| sets(&account(n), &OPENING_BALANCE.to_string()))
+            .collect(),
+    });
+    let opened = cluster.lock().await.submit_command(first, opening).await;
+    assert!(matches!(opened, ClientCommandResult::Applied(_)));
+
+    let end = Instant::now() + plan.duration;
+    let ctx = |id: usize| ClientCtx {
+        id,
+        seed: seed.wrapping_mul(37).wrapping_add(id as u64 + 1),
+        cluster: cluster.clone(),
+        history: Arc::new(Mutex::new(History::new())),
+        ids: ids.clone(),
+        plan,
+        end,
+        with_session: id % 2 == 1,
+        follower_reads: Arc::new(AtomicUsize::new(0)),
+    };
+    let clients: Vec<_> = (0..plan.clients)
+        .map(|id| {
+            let ctx = ctx(id);
+            tokio::spawn(async move { transfer_loop(&ctx).await })
+        })
+        .collect();
+    nemesis(seed, cluster.clone(), ids.clone(), end).await;
+    let mut transfers = Vec::new();
+    for client in clients {
+        transfers.extend(client.await.unwrap());
+    }
+    // Copies whose outcome is unknown may still go through.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let reader = ctx(plan.clients);
+    let mut leader = ids[0];
+    let mut balances = Vec::new();
+    for n in 0..ACCOUNTS {
+        let balance = read_surely(&reader, &mut leader, &account(n)).await;
+        balances.push(balance.unwrap().parse().unwrap());
+    }
+    let mut receipts = Vec::new();
+    for transfer in &transfers {
+        let receipt = read_surely(&reader, &mut leader, &transfer.receipt).await;
+        receipts.push(receipt.is_some());
+    }
+    Bank {
+        transfers,
+        balances,
+        receipts,
+    }
+}
+
+/// Every transfer happened as a whole or not at all, and as its client was told: the balances
+/// are what the receipts add up to, a transfer that was confirmed has its receipt, and one that
+/// was refused never went through later, although copies of it were still under way.
+#[test]
+fn transfers_between_accounts_never_lose_or_make_money() {
+    let plan = Plan {
+        snapshot_every: 25,
+        ..Plan::default()
+    };
+    for seed in seeds(&[1, 2, 3]) {
+        let bank = on_simulated_time(seed, run_bank(seed, plan));
+        let mut expected = vec![OPENING_BALANCE; ACCOUNTS];
+        let (mut made, mut refused, mut unknown) = (0, 0, 0);
+        for (transfer, receipt) in bank.transfers.iter().zip(&bank.receipts) {
+            if *receipt {
+                expected[transfer.from] -= transfer.amount;
+                expected[transfer.to] += transfer.amount;
+            }
+            let name = &transfer.receipt;
+            match transfer.ended {
+                Ended::Answered { applied: true } => {
+                    made += 1;
+                    assert!(receipt, "seed {seed}: {name} was confirmed and is missing");
+                }
+                Ended::Answered { applied: false } => {
+                    refused += 1;
+                    assert!(!receipt, "seed {seed}: {name} was refused and went through");
+                }
+                Ended::NotTaken => {
+                    assert!(!receipt, "seed {seed}: {name} was never taken");
+                }
+                Ended::Unknown => unknown += 1,
+            }
+        }
+        println!("seed {seed}: {made} transfers made, {refused} refused, {unknown} unknown");
+        assert_eq!(bank.balances, expected, "seed {seed}");
+        let total: i64 = bank.balances.iter().sum();
+        assert_eq!(total, OPENING_BALANCE * ACCOUNTS as i64, "seed {seed}");
+        assert!(
+            made >= 20 && refused >= 3,
+            "seed {seed}: too little happened to check anything ({made} made, {refused} refused)"
+        );
+    }
 }
 
 #[test]
@@ -703,6 +999,48 @@ fn a_write_with_an_unknown_outcome_may_or_may_not_have_happened() {
         op(1, get(Some("b")), 8, Some(9)),
     ])
     .is_err());
+}
+
+fn set_if(expected: Option<&str>, new: &str, applied: bool) -> Action {
+    Action::CompareAndSet {
+        expected: expected.map(Into::into),
+        new: new.into(),
+        applied,
+    }
+}
+
+#[test]
+fn a_compare_and_set_must_be_answered_as_the_value_says() {
+    let a = op(0, put("a"), 1, Some(2));
+    let then = |action, seen| {
+        check(&[
+            a.clone(),
+            op(1, action, 3, Some(4)),
+            op(2, get(Some(seen)), 5, Some(6)),
+        ])
+    };
+    assert!(then(set_if(Some("a"), "b", true), "b").is_ok());
+    assert!(then(set_if(Some("x"), "b", false), "a").is_ok());
+    assert!(then(set_if(Some("x"), "b", true), "b").is_err());
+    assert!(then(set_if(Some("a"), "b", false), "a").is_err());
+    assert!(
+        then(set_if(Some("x"), "b", false), "b").is_err(),
+        "refused, and went through all the same"
+    );
+    // Two that expect the same value cannot both go through.
+    assert!(check(&[
+        a.clone(),
+        op(1, set_if(Some("a"), "b", true), 3, Some(6)),
+        op(2, set_if(Some("a"), "c", true), 4, Some(5)),
+    ])
+    .is_err());
+    // Without an answer it may have gone through or not, but not against its check.
+    for seen in ["a", "b"] {
+        let unknown = op(1, set_if(Some("a"), "b", false), 3, None);
+        assert!(check(&[a.clone(), unknown, op(2, get(Some(seen)), 4, Some(5))]).is_ok());
+    }
+    let unknown = op(1, set_if(Some("x"), "b", false), 3, None);
+    assert!(check(&[a, unknown, op(2, get(Some("b")), 4, Some(5))]).is_err());
 }
 
 #[test]

@@ -19,6 +19,10 @@ pub enum ClientCommandResult {
     /// A retried copy of a session write that was already applied. Nothing changed this
     /// time; the write is in effect.
     Duplicate,
+    /// A transaction whose check at this position (from 0) did not hold. Nothing changed.
+    Conflict {
+        failed_check: u32,
+    },
     /// The write names a client session this cluster does not have (never opened, or
     /// closed for being idle or to make room). Nothing changed.
     SessionUnknown,

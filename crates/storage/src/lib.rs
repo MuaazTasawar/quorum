@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod base64;
 mod checksum;
 #[cfg(test)]
 mod damage_tests;
@@ -10,6 +11,7 @@ pub mod log_rewrite;
 pub mod persistence;
 pub mod snapshot;
 pub mod snapshot_file;
+pub mod transaction;
 pub mod wal;
 
 pub use backup::{inspect_backup, restore_backup, BackupContents, RestoreError};
@@ -31,5 +33,8 @@ pub use snapshot::{
 };
 pub use snapshot_file::{
     decode_snapshot_file, remove_partials_through, PartialSnapshot, SnapshotFile,
+};
+pub use transaction::{
+    Check, Expected, Transaction, TransactionError, Write, MAX_TRANSACTION_OPERATIONS,
 };
 pub use wal::{Wal, WalError, WalFormat, WalRecovery, WAL_FORMAT_VERSION};

@@ -38,6 +38,9 @@ pub enum AppError {
         "unsupported content type; send application/octet-stream (raw bytes) or application/json"
     )]
     UnsupportedMediaType,
+    /// A transaction that is not sent as JSON.
+    #[error("unsupported content type; send a transaction as application/json")]
+    TransactionNotJson,
     /// A raw read of a key that does not exist on the leader.
     #[error("key not found")]
     KeyNotFound,
@@ -62,6 +65,10 @@ pub enum AppError {
     /// retry once the reason has gone.
     #[error("{0}")]
     MembershipRejected(AdminRejection),
+    /// A check of a transaction did not hold, so none of its writes was made. `failed_check` is
+    /// its position in the request (from 0).
+    #[error("the check on key {key:?} did not hold; nothing was written")]
+    Conflict { failed_check: u32, key: String },
     /// Another backup is being taken from this node, or is still being downloaded.
     #[error("another backup is being taken from this node or is still being sent; retry later")]
     BackupInProgress,
@@ -115,13 +122,15 @@ impl AppError {
             AppError::ChannelClosed | AppError::StoppedMidWrite => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InvalidKey(_) | AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::ValueTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            AppError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            AppError::UnsupportedMediaType | AppError::TransactionNotJson => {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            }
             AppError::KeyNotFound => StatusCode::NOT_FOUND,
             AppError::NotLeader { .. } => StatusCode::MISDIRECTED_REQUEST,
             AppError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             AppError::LeadershipLost => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Timeout { .. } => StatusCode::GATEWAY_TIMEOUT,
-            AppError::BackupInProgress => StatusCode::CONFLICT,
+            AppError::BackupInProgress | AppError::Conflict { .. } => StatusCode::CONFLICT,
             AppError::BackupFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::Forbidden { .. } => StatusCode::FORBIDDEN,
@@ -149,6 +158,7 @@ impl AppError {
             | AppError::BadRequest(_)
             | AppError::ValueTooLarge { .. }
             | AppError::UnsupportedMediaType
+            | AppError::TransactionNotJson
             | AppError::KeyNotFound
             | AppError::NotLeader { .. }
             | AppError::Overloaded
@@ -157,6 +167,7 @@ impl AppError {
             | AppError::SessionUnknown
             | AppError::SessionFull
             | AppError::BackupInProgress
+            | AppError::Conflict { .. }
             | AppError::BackupFailed(_)
             | AppError::MembershipRejected(_) => false,
         }
@@ -171,6 +182,16 @@ struct NotLeaderBody {
     leader_hint: Option<u32>,
 }
 
+#[derive(Serialize)]
+struct ConflictBody {
+    error: String,
+    outcome_unknown: bool,
+    is_leader: bool,
+    applied: bool,
+    failed_check: u32,
+    key: String,
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
@@ -180,6 +201,17 @@ impl IntoResponse for AppError {
                 outcome_unknown: false,
                 is_leader: false,
                 leader_hint: *leader_hint,
+            };
+            return (status, Json(body)).into_response();
+        }
+        if let AppError::Conflict { failed_check, key } = &self {
+            let body = ConflictBody {
+                error: self.to_string(),
+                outcome_unknown: false,
+                is_leader: true,
+                applied: false,
+                failed_check: *failed_check,
+                key: key.clone(),
             };
             return (status, Json(body)).into_response();
         }

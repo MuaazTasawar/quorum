@@ -1,6 +1,5 @@
 use crate::auth::{Auth, Decision};
 use crate::backup_stream;
-use crate::base64;
 use crate::cluster::{
     AdminResult, BackupReply, ClientAdmin, ClientBackup, ClientCommand, ClientCommandResult,
     ClientQuery, ClusterHandle, ClusterSnapshot, MembershipChange, QueryResult,
@@ -20,7 +19,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage::Command;
+use storage::{base64, Check, Command, Expected, Transaction, Write, MAX_TRANSACTION_OPERATIONS};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How many times longer than an ordinary request a membership change may take.
@@ -101,7 +100,16 @@ fn body_limit(max_value_bytes: usize) -> usize {
     max_value_bytes.div_ceil(3) * 4 + 4096
 }
 
+/// The same for a transaction, whose keys and values together may be as large as one value. The
+/// room for the JSON is per operation, and enough for the longest key written with escapes.
+fn transaction_body_limit(max_value_bytes: usize) -> usize {
+    body_limit(max_value_bytes) + MAX_TRANSACTION_OPERATIONS * 1200
+}
+
 pub fn router(state: AppState) -> Router {
+    let transactions = post(commit_transaction).layer(DefaultBodyLimit::max(
+        transaction_body_limit(state.max_value_bytes),
+    ));
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -110,6 +118,7 @@ pub fn router(state: AppState) -> Router {
         .route("/kv/{key}", put(put_key))
         .route("/kv/{key}", delete(delete_key))
         .route("/sessions", post(open_session))
+        .route("/transactions", transactions)
         .route("/admin/members", post(add_member))
         .route("/admin/members/{id}", delete(remove_member))
         .route("/admin/backup", get(backup))
@@ -471,6 +480,24 @@ fn stamped(command: Command, tag: Option<SessionTag>, timeout: Option<Duration>)
     }
 }
 
+/// The value two JSON fields give: `value` is text, `value_b64` any bytes. `None` if neither is
+/// there.
+fn json_value(
+    value: Option<String>,
+    value_b64: Option<String>,
+) -> Result<Option<Vec<u8>>, AppError> {
+    match (value, value_b64) {
+        (None, None) => Ok(None),
+        (Some(text), None) => Ok(Some(text.into_bytes())),
+        (None, Some(encoded)) => base64::decode(&encoded)
+            .map(Some)
+            .map_err(|e| AppError::BadRequest(format!("value_b64 is not valid base64: {e}"))),
+        (Some(_), Some(_)) => Err(AppError::BadRequest(
+            "send either value or value_b64, not both".into(),
+        )),
+    }
+}
+
 /// Works out the value a PUT carries: the raw body for `application/octet-stream`, or
 /// the decoded field of a JSON body.
 fn put_value(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, AppError> {
@@ -484,18 +511,8 @@ fn put_value(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, AppError> {
         "application/json" => {
             let parsed: PutBody = serde_json::from_slice(body)
                 .map_err(|e| AppError::BadRequest(format!("the request body is not valid: {e}")))?;
-            match (parsed.value, parsed.value_b64) {
-                (Some(text), None) => Ok(text.into_bytes()),
-                (None, Some(encoded)) => base64::decode(&encoded).map_err(|e| {
-                    AppError::BadRequest(format!("value_b64 is not valid base64: {e}"))
-                }),
-                (Some(_), Some(_)) => Err(AppError::BadRequest(
-                    "send either value or value_b64, not both".into(),
-                )),
-                (None, None) => Err(AppError::BadRequest(
-                    "the body needs a value or a value_b64".into(),
-                )),
-            }
+            json_value(parsed.value, parsed.value_b64)?
+                .ok_or_else(|| AppError::BadRequest("the body needs a value or a value_b64".into()))
         }
         _ => Err(AppError::UnsupportedMediaType),
     }
@@ -534,6 +551,11 @@ async fn submit_write(state: &AppState, command: Command) -> Result<Json<WriteRe
             duplicate: false,
             client_id: None,
         })),
+        // Only a transaction is ever answered so, and its handler fills in the key.
+        ClientCommandResult::Conflict { failed_check } => Err(AppError::Conflict {
+            failed_check,
+            key: String::new(),
+        }),
         ClientCommandResult::LeadershipLost => Err(AppError::LeadershipLost),
         ClientCommandResult::Overloaded => Err(AppError::Overloaded),
         ClientCommandResult::SessionUnknown => Err(AppError::SessionUnknown),
@@ -552,6 +574,132 @@ fn session_registration(session_timeout: Option<Duration>) -> Command {
     timed(Command::RegisterSession, session_timeout)
 }
 
+/// The body of a write, or why there is none.
+fn received(
+    body: Result<Bytes, BytesRejection>,
+    max_value_bytes: usize,
+) -> Result<Bytes, AppError> {
+    body.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::ValueTooLarge {
+                detail: format!("the request is larger than the limit of {max_value_bytes} bytes"),
+            }
+        } else {
+            AppError::BadRequest("the request body could not be read".into())
+        }
+    })
+}
+
+/// A check in a transaction: the key and exactly one of what it must hold (`value` or
+/// `value_b64`) and whether it must exist at all.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckBody {
+    key: String,
+    value: Option<String>,
+    value_b64: Option<String>,
+    exists: Option<bool>,
+}
+
+/// A write in a transaction: the key and exactly one of its new value and `"delete": true`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransactionWriteBody {
+    key: String,
+    value: Option<String>,
+    value_b64: Option<String>,
+    #[serde(default)]
+    delete: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransactionBody {
+    #[serde(default)]
+    checks: Vec<CheckBody>,
+    writes: Vec<TransactionWriteBody>,
+}
+
+fn parse_transaction(body: &[u8]) -> Result<Transaction, AppError> {
+    let parsed: TransactionBody = serde_json::from_slice(body)
+        .map_err(|e| AppError::BadRequest(format!("the request body is not valid: {e}")))?;
+    let mut transaction = Transaction::default();
+    for check in parsed.checks {
+        let expected = match (json_value(check.value, check.value_b64)?, check.exists) {
+            (Some(value), None) => Expected::Value(value),
+            (None, Some(true)) => Expected::Present,
+            (None, Some(false)) => Expected::Absent,
+            _ => {
+                return Err(AppError::BadRequest(format!(
+                    "the check on key {:?} needs exactly one of value, value_b64 and exists",
+                    check.key
+                )))
+            }
+        };
+        transaction.checks.push(Check {
+            key: check.key,
+            expected,
+        });
+    }
+    for write in parsed.writes {
+        let value = json_value(write.value, write.value_b64)?;
+        if value.is_some() == write.delete {
+            return Err(AppError::BadRequest(format!(
+                "the write to key {:?} needs exactly one of value, value_b64 and \"delete\": true",
+                write.key
+            )));
+        }
+        transaction.writes.push(Write {
+            key: write.key,
+            value,
+        });
+    }
+    transaction
+        .validate()
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(transaction)
+}
+
+/// Makes several writes that take effect together, if every check holds.
+async fn commit_transaction(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WriteResponse>, AppError> {
+    let tag = session_tag(&headers)?;
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| media_type(v) == "application/json");
+    if !is_json {
+        return Err(AppError::TransactionNotJson);
+    }
+    let transaction = parse_transaction(&received(body, state.max_value_bytes)?)?;
+    if transaction.size() > state.max_value_bytes {
+        return Err(AppError::ValueTooLarge {
+            detail: format!(
+                "the keys and values of the transaction are {} bytes together, and the limit is {}",
+                transaction.size(),
+                state.max_value_bytes
+            ),
+        });
+    }
+    let checked: Vec<String> = transaction.checks.iter().map(|c| c.key.clone()).collect();
+    let command = in_session(Command::Transaction(transaction), tag);
+    submit_write(&state, stamped(command, tag, state.session_timeout))
+        .await
+        .map_err(|error| match error {
+            AppError::Conflict { failed_check, .. } => AppError::Conflict {
+                failed_check,
+                key: checked
+                    .get(failed_check as usize)
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            other => other,
+        })
+}
+
 async fn put_key(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
@@ -560,18 +708,7 @@ async fn put_key(
 ) -> Result<Json<WriteResponse>, AppError> {
     let key = checked_key(path)?;
     let tag = session_tag(&headers)?;
-    let body = body.map_err(|rejection| {
-        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            AppError::ValueTooLarge {
-                detail: format!(
-                    "the request is larger than the limit of {} bytes",
-                    state.max_value_bytes
-                ),
-            }
-        } else {
-            AppError::BadRequest("the request body could not be read".into())
-        }
-    })?;
+    let body = received(body, state.max_value_bytes)?;
     let value = put_value(&headers, &body)?;
     if value.len() > state.max_value_bytes {
         return Err(AppError::ValueTooLarge {

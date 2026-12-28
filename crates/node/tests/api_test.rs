@@ -149,7 +149,7 @@ async fn a_binary_value_written_raw_comes_back_byte_for_byte() {
     assert!(
         body.contains(&format!(
             "\"value_b64\":\"{}\"",
-            node::base64::encode(&value)
+            storage::base64::encode(&value)
         )),
         "{body}"
     );
@@ -159,7 +159,7 @@ async fn a_binary_value_written_raw_comes_back_byte_for_byte() {
 async fn a_binary_value_written_as_base64_json_is_the_same_value() {
     let f = fixture(1 << 20).await;
     let value = all_bytes();
-    let body = format!("{{\"value_b64\":\"{}\"}}", node::base64::encode(&value));
+    let body = format!("{{\"value_b64\":\"{}\"}}", storage::base64::encode(&value));
     let put = request(f.leader, "PUT", "/kv/blob", &[JSON], body.as_bytes()).await;
     assert_eq!(put.status, 200, "{}", put.text());
     let raw = request(f.leader, "GET", "/kv/blob", &[WANT_RAW], b"").await;
@@ -348,7 +348,7 @@ async fn a_value_over_the_limit_is_refused_with_413_and_nothing_is_stored() {
     );
     let b64 = format!(
         "{{\"value_b64\":\"{}\"}}",
-        node::base64::encode(&vec![7u8; 1000])
+        storage::base64::encode(&vec![7u8; 1000])
     );
     assert_eq!(
         request(f.leader, "PUT", "/kv/fits-b64", &[JSON], b64.as_bytes())
@@ -363,7 +363,7 @@ async fn a_value_over_the_limit_is_refused_with_413_and_nothing_is_stored() {
     assert_eq!(raw.status, 413, "{}", raw.text());
     let b64 = format!(
         "{{\"value_b64\":\"{}\"}}",
-        node::base64::encode(&vec![7u8; 1001])
+        storage::base64::encode(&vec![7u8; 1001])
     );
     assert_eq!(
         request(f.leader, "PUT", "/kv/big", &[JSON], b64.as_bytes())
@@ -491,4 +491,139 @@ async fn the_accept_header_may_list_several_types() {
         any.text().contains("\"found\":true"),
         "*/* keeps the JSON default"
     );
+}
+
+// ---- transactions ----------------------------------------------------------------------
+
+async fn transact(addr: SocketAddr, body: &str) -> Reply {
+    request(addr, "POST", "/transactions", &[JSON], body.as_bytes()).await
+}
+
+async fn raw_value(addr: SocketAddr, key: &str) -> Option<Vec<u8>> {
+    let reply = request(addr, "GET", &format!("/kv/{key}"), &[ACCEPT_RAW], b"").await;
+    match reply.status {
+        200 => Some(reply.body),
+        404 => None,
+        other => panic!("{other}: {}", reply.text()),
+    }
+}
+
+const ACCEPT_RAW: (&str, &str) = ("Accept", "application/octet-stream");
+
+#[tokio::test]
+async fn a_transaction_makes_every_write_or_says_which_check_failed() {
+    let f = fixture(1000).await;
+    let made = transact(
+        f.leader,
+        r#"{"checks":[{"key":"a","exists":false}],
+            "writes":[{"key":"a","value":"1"},{"key":"b/c","value_b64":"AP8="}]}"#,
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}", made.text());
+    assert!(made.text().contains("\"applied\":true"), "{}", made.text());
+    assert_eq!(raw_value(f.leader, "a").await.unwrap(), b"1");
+    assert_eq!(raw_value(f.leader, "b%2Fc").await.unwrap(), [0, 255]);
+
+    let refused = transact(
+        f.leader,
+        r#"{"checks":[{"key":"a","value":"1"},{"key":"b/c","exists":true},{"key":"a","value":"2"}],
+            "writes":[{"key":"a","delete":true},{"key":"new","value":"x"}]}"#,
+    )
+    .await;
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    let body: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(body["failed_check"], 2, "{body}");
+    assert_eq!(body["key"], "a", "{body}");
+    assert_eq!(body["applied"], false, "{body}");
+    assert_eq!(body["outcome_unknown"], false, "{body}");
+    assert_eq!(raw_value(f.leader, "a").await.unwrap(), b"1");
+    assert_eq!(raw_value(f.leader, "new").await, None);
+
+    let moved = transact(
+        f.leader,
+        r#"{"checks":[{"key":"b/c","value_b64":"AP8="}],
+            "writes":[{"key":"a","delete":true},{"key":"new","value":""}]}"#,
+    )
+    .await;
+    assert_eq!(moved.status, 200, "{}", moved.text());
+    assert_eq!(raw_value(f.leader, "a").await, None);
+    assert_eq!(raw_value(f.leader, "new").await.unwrap(), b"");
+}
+
+#[tokio::test]
+async fn a_transaction_that_makes_no_sense_is_refused_before_it_is_logged() {
+    let f = fixture(1000).await;
+    let leader = f.cluster.wait_for_leader(SETTLE).await;
+    assert_eq!(
+        transact(f.leader, r#"{"writes":[{"key":"a","value":"1"}]}"#)
+            .await
+            .status,
+        200
+    );
+    let before = f.cluster.snapshot(leader).log_len;
+    for bad in [
+        r#"{}"#,
+        r#"{"writes":[]}"#,
+        r#"{"writes":[{"key":"a"}]}"#,
+        r#"{"writes":[{"key":"a","delete":false}]}"#,
+        r#"{"writes":[{"key":"a","value":"1","delete":true}]}"#,
+        r#"{"writes":[{"key":"a","value":"1","value_b64":"MQ=="}]}"#,
+        r#"{"writes":[{"key":"a","value_b64":"not base64"}]}"#,
+        r#"{"writes":[{"key":"a","value":"1"},{"key":"a","delete":true}]}"#,
+        r#"{"writes":[{"key":"","value":"1"}]}"#,
+        r#"{"writes":[{"key":"b","value":"1"}],"checks":[{"key":"a"}]}"#,
+        r#"{"writes":[{"key":"b","value":"1"}],"checks":[{"key":"a","value":null}]}"#,
+        r#"{"writes":[{"key":"b","value":"1"}],"checks":[{"key":"a","value":"1","exists":true}]}"#,
+        r#"{"writes":[{"key":"b","value":"1"}],"check":[{"key":"a","value":"2"}]}"#,
+        r#"{"writes":[{"key":"b","value":"1"}],"checks":[{"key":"a","equals":"2"}]}"#,
+        "not json",
+    ] {
+        let reply = transact(f.leader, bad).await;
+        assert_eq!(reply.status, 400, "{bad}: {}", reply.text());
+    }
+    let writes = vec![r#"{"key":"a","exists":true}"#; 128].join(",");
+    let many = format!(r#"{{"checks":[{writes}],"writes":[{{"key":"b","value":"1"}}]}}"#);
+    let reply = transact(f.leader, &many).await;
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert!(reply.text().contains("at most 128"), "{}", reply.text());
+    let raw = request(f.leader, "POST", "/transactions", &[OCTETS], b"{}").await;
+    assert_eq!(raw.status, 415, "{}", raw.text());
+    assert_eq!(f.cluster.snapshot(leader).log_len, before);
+}
+
+#[tokio::test]
+async fn a_transaction_may_be_as_large_as_one_value_in_total() {
+    let f = fixture(100_000).await;
+    // 100 keys of 500 bytes, each written with escapes, and values for the rest.
+    let writes = |value: usize| {
+        let writes: Vec<String> = (0..100)
+            .map(|n| {
+                let key = format!("{n:03}{}", "\\\"".repeat(497));
+                let value = storage::base64::encode(&vec![7u8; value]);
+                format!(r#"{{"key":"{key}","value_b64":"{value}"}}"#)
+            })
+            .collect();
+        format!(r#"{{"writes":[{}]}}"#, writes.join(","))
+    };
+    let fits = transact(f.leader, &writes(500)).await;
+    assert_eq!(fits.status, 200, "{}", fits.text());
+    let over = transact(f.leader, &writes(501)).await;
+    assert_eq!(over.status, 413, "{}", over.text());
+    assert!(over.text().contains("100100 bytes"), "{}", over.text());
+    // Far over: refused before it is even read in full.
+    let huge = transact(f.leader, &writes(5000)).await;
+    assert_eq!(huge.status, 413, "{}", huge.text());
+}
+
+#[tokio::test]
+async fn a_follower_sends_a_transaction_on_to_the_leader() {
+    let f = fixture(1000).await;
+    let reply = transact(f.follower, r#"{"writes":[{"key":"a","value":"1"}]}"#).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(
+        reply.text().contains("\"is_leader\":false"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(raw_value(f.leader, "a").await, None);
 }

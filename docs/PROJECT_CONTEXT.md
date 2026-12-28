@@ -696,6 +696,21 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   given twice. Now tests/ports: below the systems' own range, never twice in one program.
 - Guide: docs/backup.md. `aws_machines.py up --nodes 0` makes one machine with the build tools.
 
+## Phase 58 (done): compare-and-set, transactions over several keys (924 tests, 929 on Linux)
+- storage/src/transaction.rs: Transaction { checks, writes }, Expected { Absent, Present, Value }; Command::Transaction is a new
+  last variant, one log entry applied in one step. All checks first, then the writes. validate() is shared by server and client:
+  at most 128 operations, each key written once. All keys and values together at most QUORUM_MAX_VALUE_BYTES.
+- POST /transactions (write role, JSON only). A check that does not hold: 409 with failed_check and key.
+- Sessions remember REFUSED transactions too (ClientSession.refused: seq -> position of the check). Without that a late copy of one
+  the client was told is refused could go through once its check holds. Hence snapshot format 4; versions 1 to 3 still load.
+- Client: Transaction builder, commit() -> Committed::{Yes, Conflict { key }}, compare_and_set() -> bool. Outside a session a
+  transaction with checks is never resent: the second copy would meet the first one's writes and be told "refused".
+- simulation_test: compare-and-set in the workload and in the linearizability checker; transfers between accounts with receipts.
+  Reading the balances first leads every client to a working leader, so at first no transfer ever reached a cut-off one (0 unknown
+  outcomes in 100 runs). Hence some go to a random node, and some answered ones are sent again and must get the same answer.
+- An older node stops at a transaction in the log: every node must run this version before the first one is sent (Phase 61).
+- The base64 codec moved from node to storage, so that the client uses the same one.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -719,7 +734,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 55 damaged files, a full disk, vulnerable dependencies (done)
 56 five real machines in three data centres (done)
 57 backup and restore (done)
-58 compare-and-set, multi-key writes
+58 compare-and-set, multi-key writes (done)
 59 list by prefix, key expiry | 60 data larger than memory (and off bincode) | 61 safe upgrades, version policy
 62 48-hour endurance test | 63 v1.0 release
 

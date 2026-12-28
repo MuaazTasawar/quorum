@@ -33,6 +33,12 @@ pub enum Action {
     Delete,
     /// A read and the value it returned.
     Get(Option<String>),
+    /// Sets the key to `new` if it holds `expected`; `applied` is the answer.
+    CompareAndSet {
+        expected: Option<String>,
+        new: String,
+        applied: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +61,11 @@ impl fmt::Display for Operation {
             Action::Put(v) => format!("put {v:?}"),
             Action::Delete => "delete".to_string(),
             Action::Get(v) => format!("get -> {v:?}"),
+            Action::CompareAndSet {
+                expected,
+                new,
+                applied,
+            } => format!("set {new:?} if {expected:?} -> {applied}"),
         };
         write!(
             f,
@@ -106,6 +117,15 @@ impl History {
         op.returned = Some(returned);
         if let Some(value) = read {
             op.action = Action::Get(value);
+        }
+    }
+
+    /// A compare-and-set was answered: made, or refused because the key held something else.
+    pub fn decided(&mut self, pending: Pending, made: bool) {
+        self.ok(pending, None);
+        match &mut self.operations[pending.0].action {
+            Action::CompareAndSet { applied, .. } => *applied = made,
+            other => assert!(made, "only a compare-and-set can be refused: {other:?}"),
         }
     }
 
@@ -202,12 +222,28 @@ impl Done {
 }
 
 /// What applying `op` to a register holding `value` gives, or `None` if `op` cannot go
-/// next (a read that would have returned something else).
+/// next (a read that would have returned something else, a compare-and-set that would have been
+/// answered otherwise). One without an answer goes either way, whatever the key holds.
 fn step(value: &Option<String>, op: &Operation) -> Option<Option<String>> {
     match &op.action {
         Action::Put(v) => Some(Some(v.clone())),
         Action::Delete => Some(None),
         Action::Get(seen) => (seen == value).then(|| value.clone()),
+        Action::CompareAndSet {
+            expected,
+            new,
+            applied,
+        } => {
+            let holds = expected == value;
+            if op.returned.is_some() && holds != *applied {
+                return None;
+            }
+            Some(if holds {
+                Some(new.clone())
+            } else {
+                value.clone()
+            })
+        }
     }
 }
 

@@ -14,7 +14,7 @@
 //!   decides, because only the caller knows whether doing it twice is harmless.
 //!
 //! With a client session ([`QuorumClient::open_session`]) that last case mostly goes away:
-//! every `put` and `delete` carries a number the cluster remembers, so the client can resend a
+//! every `put`, `delete` and `commit` carries a number the cluster remembers, so the client can resend a
 //! write whose outcome is unknown and the cluster applies it at most once. `OutcomeUnknown`
 //! is then only reported when every retry has run out.
 
@@ -30,6 +30,7 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use storage::{base64, Check, Expected, Write};
 
 const RAW: &str = "application/octet-stream";
 const CLIENT_ID_HEADER: &str = "quorum-client-id";
@@ -64,6 +65,10 @@ pub struct ClientConfig {
     /// Writes made in a client session ([`QuorumClient::open_session`]) are always resent,
     /// whatever this says: the cluster recognises the copy and applies it once.
     ///
+    /// A transaction with checks outside a session is never resent, whatever this says: if the
+    /// first copy went through, its checks no longer hold, and the answer to the second would be
+    /// "nothing was written".
+    ///
     /// Off by default, and for a reason. The cluster does not recognise a repeated
     /// request: if the first copy did take effect and something else wrote the key since,
     /// resending puts the OLD value back on top of the newer one. Turn this on only when
@@ -92,11 +97,110 @@ impl Default for ClientConfig {
     }
 }
 
+/// Writes that take effect together, and only if every check holds. Nobody ever sees some of
+/// them without the others, and nothing comes between the checks and the writes.
+///
+/// ```
+/// use client::Transaction;
+/// // Move 10 from one account to the other, if both still hold what was read.
+/// let transfer = Transaction::new()
+///     .if_value("alice", "100")
+///     .if_value("bob", "20")
+///     .put("alice", "90")
+///     .put("bob", "30");
+/// # let _ = transfer;
+/// ```
+///
+/// A value that changed and changed back passes a check. Where that matters, keep a counter in
+/// the value that every write raises.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use = "a transaction does nothing until it is committed"]
+pub struct Transaction(storage::Transaction);
+
+impl Transaction {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn check(mut self, key: impl Into<String>, expected: Expected) -> Self {
+        let key = key.into();
+        self.0.checks.push(Check { key, expected });
+        self
+    }
+
+    fn write(mut self, key: impl Into<String>, value: Option<Vec<u8>>) -> Self {
+        let key = key.into();
+        self.0.writes.push(Write { key, value });
+        self
+    }
+
+    /// Only if the key holds exactly this value.
+    pub fn if_value(self, key: impl Into<String>, value: impl AsRef<[u8]>) -> Self {
+        self.check(key, Expected::Value(value.as_ref().to_vec()))
+    }
+
+    /// Only if the key does not exist.
+    pub fn if_absent(self, key: impl Into<String>) -> Self {
+        self.check(key, Expected::Absent)
+    }
+
+    /// Only if the key exists, whatever it holds.
+    pub fn if_exists(self, key: impl Into<String>) -> Self {
+        self.check(key, Expected::Present)
+    }
+
+    /// Sets a key. Each key can be written once in a transaction.
+    pub fn put(self, key: impl Into<String>, value: impl AsRef<[u8]>) -> Self {
+        self.write(key, Some(value.as_ref().to_vec()))
+    }
+
+    /// Deletes a key. No error if it does not exist: check for that with
+    /// [`if_exists`](Self::if_exists).
+    pub fn delete(self, key: impl Into<String>) -> Self {
+        self.write(key, None)
+    }
+
+    /// What `POST /transactions` takes. Values always as base64, so that the server's size limit
+    /// means the same whatever they hold.
+    fn to_json(&self) -> serde_json::Value {
+        let checks = self.0.checks.iter().map(|c| match &c.expected {
+            Expected::Absent => serde_json::json!({ "key": c.key, "exists": false }),
+            Expected::Present => serde_json::json!({ "key": c.key, "exists": true }),
+            Expected::Value(value) => {
+                serde_json::json!({ "key": c.key, "value_b64": base64::encode(value) })
+            }
+        });
+        let writes = self.0.writes.iter().map(|w| match &w.value {
+            None => serde_json::json!({ "key": w.key, "delete": true }),
+            Some(value) => {
+                serde_json::json!({ "key": w.key, "value_b64": base64::encode(value) })
+            }
+        });
+        serde_json::json!({
+            "checks": checks.collect::<Vec<_>>(),
+            "writes": writes.collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// What became of a transaction the cluster decided on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Committed {
+    /// Every check held, and all the writes are in effect.
+    Yes,
+    /// The check on this key did not hold, the first such. Nothing was written.
+    Conflict { key: String },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// The key breaks the store's rules. Nothing was sent.
     #[error("invalid key: {0}")]
     InvalidKey(String),
+    /// The transaction can never be accepted: no writes, too many checks and writes, a bad key,
+    /// or a key written twice. Nothing was sent.
+    #[error("invalid transaction: {0}")]
+    InvalidTransaction(String),
     /// The cluster refused the request and will refuse it again unchanged: a bad
     /// request (400), an oversized value (413), an unsupported content type (415), a
     /// conflicting membership change (409), or a missing, wrong or too weak API token (401,
@@ -142,12 +246,19 @@ enum Op {
     AddMember { id: NodeId, addr: String },
     RemoveMember(NodeId),
     OpenSession,
+    Transaction(Transaction),
 }
 
 impl Op {
     /// Whether giving up on it half way leaves the outcome unknown.
     fn changes_state(&self) -> bool {
         !matches!(self, Op::Get(_))
+    }
+
+    /// Whether a second copy, outside a session, could be answered as if the first had not gone
+    /// through.
+    fn has_checks(&self) -> bool {
+        matches!(self, Op::Transaction(transaction) if !transaction.0.checks.is_empty())
     }
 }
 
@@ -193,6 +304,8 @@ enum Output {
     Applied,
     Members(Vec<NodeId>),
     Session(u64),
+    /// The position of the check that did not hold.
+    Conflict(usize),
 }
 
 /// An HTTP answer, before it is interpreted.
@@ -233,6 +346,8 @@ struct ErrorBody {
     outcome_unknown: bool,
     #[serde(default)]
     leader_hint: Option<u32>,
+    #[serde(default)]
+    failed_check: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -311,6 +426,18 @@ fn classify(op: &Op, raw: &Raw) -> Verdict {
                 message: format!("HTTP {}", raw.status),
             },
         },
+        409 if matches!(op, Op::Transaction(_)) => {
+            match serde_json::from_slice::<ErrorBody>(&raw.body) {
+                Ok(ErrorBody {
+                    failed_check: Some(position),
+                    ..
+                }) => Verdict::Done(Output::Conflict(position)),
+                _ => Verdict::Fatal(ClientError::Rejected {
+                    status: raw.status,
+                    message: status_text(raw),
+                }),
+            }
+        }
         // The session is gone; every node shares that state, so no other node can help.
         410 => Verdict::Fatal(ClientError::SessionExpired),
         // 401 and 403: no node will accept this token for this request. Trying the next node
@@ -556,15 +683,52 @@ impl QuorumClient {
         check_key(key)?;
         self.write(Op::Put(key.to_string(), value.as_ref().to_vec()))
             .await
+            .map(|_| ())
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), ClientError> {
         check_key(key)?;
-        self.write(Op::Delete(key.to_string())).await
+        self.write(Op::Delete(key.to_string())).await.map(|_| ())
     }
 
-    /// Opens a client session and returns its id. From then on every `put` and `delete` is
-    /// numbered, so a write whose outcome is unknown (a lost answer, a leader that crashed
+    /// Makes all the writes of a transaction, or none if one of its checks does not hold.
+    ///
+    /// Use a session ([`open_session`](Self::open_session)) for transactions with checks. Without
+    /// one, a lost answer leaves the outcome unknown ([`ClientError::OutcomeUnknown`]); in a
+    /// session the client asks again and gets the answer the first copy had.
+    pub async fn commit(&self, transaction: Transaction) -> Result<Committed, ClientError> {
+        transaction
+            .0
+            .validate()
+            .map_err(|e| ClientError::InvalidTransaction(e.to_string()))?;
+        let keys: Vec<String> = transaction.0.checks.iter().map(|c| c.key.clone()).collect();
+        match self.write(Op::Transaction(transaction)).await? {
+            Output::Conflict(position) => Ok(Committed::Conflict {
+                key: keys.get(position).cloned().unwrap_or_default(),
+            }),
+            _ => Ok(Committed::Yes),
+        }
+    }
+
+    /// Sets a key only if it still holds `expected` (`None`: only if it does not exist). Returns
+    /// whether it did; `false` means that nothing was written. See [`commit`](Self::commit) for
+    /// what a session adds.
+    pub async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> Result<bool, ClientError> {
+        check_key(key)?;
+        let transaction = match expected {
+            Some(expected) => Transaction::new().if_value(key, expected),
+            None => Transaction::new().if_absent(key),
+        };
+        Ok(self.commit(transaction.put(key, value)).await? == Committed::Yes)
+    }
+
+    /// Opens a client session and returns its id. From then on every `put`, `delete` and
+    /// `commit` is numbered, so a write whose outcome is unknown (a lost answer, a leader that crashed
     /// mid-write) is resent and the cluster applies it once, never twice: a retry can no
     /// longer put an old value back on top of a newer one.
     ///
@@ -597,7 +761,7 @@ impl QuorumClient {
     }
 
     /// Runs a key-value write, numbered in the session if one is open.
-    async fn write(&self, op: Op) -> Result<(), ClientError> {
+    async fn write(&self, op: Op) -> Result<Output, ClientError> {
         let in_flight = {
             let mut guard = self.lock_session();
             guard.as_mut().map(|session| {
@@ -615,8 +779,7 @@ impl QuorumClient {
         };
         let result = self
             .execute(op, in_flight.as_ref().map(|f| f.numbered))
-            .await
-            .map(|_| ());
+            .await;
         drop(in_flight);
         result
     }
@@ -714,8 +877,9 @@ impl QuorumClient {
         let mut last_busy: Option<String> = None;
         // A numbered write is applied at most once however often it is sent. Opening a
         // session twice only leaves an unused session behind, which the cluster evicts.
-        let resend_unknown =
-            self.config.retry_unknown_writes || numbered.is_some() || matches!(op, Op::OpenSession);
+        let resend_unknown = numbered.is_some()
+            || matches!(op, Op::OpenSession)
+            || (self.config.retry_unknown_writes && !op.has_checks());
         // Set once some copy of the request may have taken effect: from then on, running
         // out of retries means "unknown", never "nothing was applied".
         let mut maybe_applied: Option<String> = None;
@@ -837,6 +1001,9 @@ impl QuorumClient {
                 Op::OpenSession => {
                     segments.extend(["sessions"]);
                 }
+                Op::Transaction(_) => {
+                    segments.extend(["transactions"]);
+                }
             }
         }
 
@@ -858,6 +1025,7 @@ impl QuorumClient {
                 .json(&serde_json::json!({ "id": id, "addr": addr })),
             Op::RemoveMember(_) => self.http.delete(url),
             Op::OpenSession => self.http.post(url),
+            Op::Transaction(transaction) => self.http.post(url).json(&transaction.to_json()),
         };
         let request = match numbered {
             None => request,

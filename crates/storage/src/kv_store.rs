@@ -1,3 +1,4 @@
+use crate::transaction::Transaction;
 use raft_core::{ConfigChange, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -54,7 +55,8 @@ pub enum Command {
     /// A write made within a client session, so that a retried copy of it is applied at
     /// most once. `seq` numbers the client's requests (from 1); `first_unanswered` is the
     /// lowest `seq` the client has not yet had an answer for, so every request below it is
-    /// settled and will never be sent again. `command` is a `Put` or a `Delete`.
+    /// settled and will never be sent again. `command` is a `Put`, a `Delete` or a
+    /// `Transaction`.
     Session {
         client_id: u64,
         seq: u64,
@@ -73,6 +75,8 @@ pub enum Command {
         idle_timeout_ms: u64,
         command: Box<Command>,
     },
+    /// Checks and writes that take effect together or not at all.
+    Transaction(Transaction),
 }
 
 /// What applying one log entry did.
@@ -82,6 +86,9 @@ pub enum ApplyOutcome {
     Applied(Option<Vec<u8>>),
     /// A session request that was already applied (a retried copy): nothing changed.
     Duplicate,
+    /// A transaction whose check at this position (from 0) did not hold, the first such.
+    /// Nothing changed. A retried copy of it in a session gets the same answer.
+    Conflict(u32),
     /// A session was opened with this id.
     SessionRegistered(u64),
     /// The request names a session the state machine does not have: never opened, or
@@ -105,6 +112,10 @@ pub struct ClientSession {
     /// known then (an entry from before `Timed`, or from a snapshot written before it). Such a
     /// session starts its idle count at the first sweep that sees it.
     pub last_active_ms: Option<u64>,
+    /// The transactions at or above `floor` that were refused, with the position of the check
+    /// that did not hold. Such a one changed nothing, but its client may have been told so: a
+    /// late copy of it must not go through because the check holds by now.
+    pub refused: BTreeMap<u64, u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -129,7 +140,8 @@ impl Command {
             | Command::NoOp
             | Command::RegisterSession
             | Command::Session { .. }
-            | Command::Timed { .. } => None,
+            | Command::Timed { .. }
+            | Command::Transaction(_) => None,
         }
     }
 
@@ -227,15 +239,17 @@ impl KvStore {
         }
     }
 
-    /// A store from a snapshot written before `Timed` existed: no clock, and sessions whose
-    /// last use has no time.
-    pub(crate) fn from_untimed(
+    /// A store from a snapshot whose format had other sessions. `clock_ms` is 0 if it was
+    /// written before `Timed` existed.
+    pub(crate) fn from_parts(
         data: HashMap<String, Vec<u8>>,
         sessions: BTreeMap<u64, Arc<ClientSession>>,
+        clock_ms: u64,
     ) -> Self {
         Self {
             data: Arc::new(data),
             sessions,
+            clock_ms,
             ..Self::default()
         }
     }
@@ -313,6 +327,7 @@ impl KvStore {
                 ApplyOutcome::Applied(self.write(key, Some(value.clone())))
             }
             Command::Delete { key } => ApplyOutcome::Applied(self.write(key, None)),
+            Command::Transaction(transaction) => self.apply_transaction(transaction),
             // Membership is not key-value state; the node reads it from the log.
             Command::NoOp | Command::AddNode { .. } | Command::RemoveNode { .. } => {
                 ApplyOutcome::Applied(None)
@@ -337,6 +352,21 @@ impl KvStore {
                 self.apply_entry(index, command)
             }
         }
+    }
+
+    /// Every check is made before anything is written.
+    fn apply_transaction(&mut self, transaction: &Transaction) -> ApplyOutcome {
+        let failed = transaction
+            .checks
+            .iter()
+            .position(|check| !check.expected.holds(self.get(&check.key)));
+        if let Some(position) = failed {
+            return ApplyOutcome::Conflict(position as u32);
+        }
+        for write in &transaction.writes {
+            self.write(&write.key, write.value.clone());
+        }
+        ApplyOutcome::Applied(None)
     }
 
     /// The time to record as a session's last use: the clock, once any time is known.
@@ -384,6 +414,7 @@ impl KvStore {
                 applied: BTreeSet::new(),
                 last_used: index,
                 last_active_ms: self.now(),
+                refused: BTreeMap::new(),
             }),
         );
         ApplyOutcome::SessionRegistered(index)
@@ -408,25 +439,37 @@ impl KvStore {
         if first_unanswered > session.floor {
             session.floor = first_unanswered;
             session.applied = session.applied.split_off(&first_unanswered);
+            session.refused = session.refused.split_off(&first_unanswered);
         }
         // Below the floor: the client already has its answer, so this can only be a stale
         // copy of a request that was handled. Above it: applied once already, or not yet.
         if seq < session.floor || session.applied.contains(&seq) {
             return ApplyOutcome::Duplicate;
         }
-        if session.applied.len() >= MAX_UNACKNOWLEDGED_PER_SESSION {
+        if let Some(position) = session.refused.get(&seq) {
+            return ApplyOutcome::Conflict(*position);
+        }
+        if session.applied.len() + session.refused.len() >= MAX_UNACKNOWLEDGED_PER_SESSION {
             return ApplyOutcome::SessionFull;
         }
-        session.applied.insert(seq);
-        match command {
+        let outcome = match command {
             Command::Put { key, value } => {
                 ApplyOutcome::Applied(self.write(key, Some(value.clone())))
             }
             Command::Delete { key } => ApplyOutcome::Applied(self.write(key, None)),
+            Command::Transaction(transaction) => self.apply_transaction(transaction),
             // Only key-value writes travel in a session; anything else is refused before
             // it is logged, and changes nothing if it ever got here.
             _ => ApplyOutcome::Applied(None),
+        };
+        if let Some(session) = self.sessions.get_mut(&client_id).map(Arc::make_mut) {
+            if let ApplyOutcome::Conflict(position) = outcome {
+                session.refused.insert(seq, position);
+            } else {
+                session.applied.insert(seq);
+            }
         }
+        outcome
     }
 
     /// How many client sessions are open.
@@ -910,5 +953,136 @@ mod tests {
         store.thaw();
         assert_eq!(store.get("a"), Some(&b"2".to_vec()));
         assert_eq!(decoded(&frozen).get("a"), Some(&b"1".to_vec()));
+    }
+
+    // ---- transactions --------------------------------------------------------------
+
+    use crate::transaction::{Check, Expected, Write};
+
+    fn value(text: &str) -> Expected {
+        Expected::Value(text.as_bytes().to_vec())
+    }
+
+    fn transaction(checks: &[(&str, Expected)], writes: &[(&str, Option<&str>)]) -> Command {
+        Command::Transaction(Transaction {
+            checks: checks
+                .iter()
+                .map(|(key, expected)| Check {
+                    key: key.to_string(),
+                    expected: expected.clone(),
+                })
+                .collect(),
+            writes: writes
+                .iter()
+                .map(|(key, value)| Write {
+                    key: key.to_string(),
+                    value: value.map(|v| v.as_bytes().to_vec()),
+                })
+                .collect(),
+        })
+    }
+
+    fn text(store: &KvStore, key: &str) -> Option<String> {
+        store
+            .get(key)
+            .map(|v| String::from_utf8(v.clone()).unwrap())
+    }
+
+    /// In both states a store can be in: as it is, and frozen for a snapshot.
+    #[test]
+    fn a_transaction_makes_all_its_writes_or_none() {
+        for frozen in [false, true] {
+            let mut store = KvStore::new();
+            store.apply(&transaction(&[], &[("a", Some("1")), ("b", Some("2"))]));
+            let state = frozen.then(|| store.freeze());
+            let move_on = transaction(
+                &[("a", value("1")), ("c", Expected::Absent)],
+                &[("a", None), ("b", Some("3")), ("c", Some("1"))],
+            );
+            assert_eq!(store.apply_entry(1, &move_on), ApplyOutcome::Applied(None));
+            assert_eq!(text(&store, "a"), None);
+            assert_eq!(text(&store, "b").as_deref(), Some("3"));
+            assert_eq!(text(&store, "c").as_deref(), Some("1"));
+            // Only the last check fails, and by its position: nothing at all is written.
+            let refused = transaction(
+                &[
+                    ("b", Expected::Present),
+                    ("a", Expected::Absent),
+                    ("c", value("2")),
+                ],
+                &[("a", Some("x")), ("b", None)],
+            );
+            assert_eq!(store.apply_entry(2, &refused), ApplyOutcome::Conflict(2));
+            assert_eq!(text(&store, "a"), None);
+            assert_eq!(text(&store, "b").as_deref(), Some("3"));
+            drop(state);
+            store.thaw();
+            assert_eq!(text(&store, "b").as_deref(), Some("3"));
+            assert_eq!(store.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_retried_transaction_gets_its_first_answer_and_is_not_made_again() {
+        let mut store = KvStore::new();
+        store.apply_entry(5, &Command::RegisterSession);
+        let count = transaction(&[("n", Expected::Absent)], &[("n", Some("1"))]);
+        assert_eq!(
+            store.apply_entry(6, &in_session(5, 1, 1, count.clone())),
+            ApplyOutcome::Applied(None)
+        );
+        // Its check does not hold any more, because it went through.
+        assert_eq!(
+            store.apply_entry(7, &in_session(5, 1, 1, count.clone())),
+            ApplyOutcome::Duplicate
+        );
+        // The other way round: refused, and then its check would hold.
+        assert_eq!(
+            store.apply_entry(8, &in_session(5, 2, 1, count.clone())),
+            ApplyOutcome::Conflict(0)
+        );
+        store.apply(&Command::Delete { key: "n".into() });
+        assert_eq!(
+            store.apply_entry(9, &in_session(5, 2, 1, count.clone())),
+            ApplyOutcome::Conflict(0)
+        );
+        assert_eq!(text(&store, "n"), None);
+        // As a new request it goes through, and the settled ones are forgotten.
+        assert_eq!(
+            store.apply_entry(10, &in_session(5, 3, 3, count)),
+            ApplyOutcome::Applied(None)
+        );
+        let session = store.session(5).unwrap();
+        assert!(session.refused.is_empty());
+        assert_eq!(session.applied, BTreeSet::from([3]));
+    }
+
+    #[test]
+    fn refused_transactions_count_toward_what_a_session_may_leave_unacknowledged() {
+        let mut store = KvStore::new();
+        store.apply_entry(1, &Command::RegisterSession);
+        let refused = transaction(&[("n", Expected::Present)], &[("n", None)]);
+        for seq in 1..=MAX_UNACKNOWLEDGED_PER_SESSION as u64 {
+            assert_eq!(
+                store.apply_entry(1 + seq, &in_session(1, seq, 1, refused.clone())),
+                ApplyOutcome::Conflict(0)
+            );
+        }
+        let next = MAX_UNACKNOWLEDGED_PER_SESSION as u64 + 1;
+        assert_eq!(
+            store.apply_entry(1 + next, &in_session(1, next, 1, refused)),
+            ApplyOutcome::SessionFull
+        );
+    }
+
+    /// The position of a command in the enum is its number on disk and on the wire.
+    #[test]
+    fn a_transaction_is_encoded_after_every_older_command() {
+        let encoded = transaction(&[], &[("a", None)]).encode().unwrap();
+        assert_eq!(encoded[..4], [8, 0, 0, 0]);
+        assert_eq!(
+            Command::decode(&encoded).unwrap(),
+            transaction(&[], &[("a", None)])
+        );
     }
 }

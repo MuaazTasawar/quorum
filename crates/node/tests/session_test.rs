@@ -11,7 +11,7 @@ use raft_core::NodeId;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
-use storage::Command;
+use storage::{Check, Command, Expected, Transaction, Write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -149,6 +149,108 @@ async fn sessions_survive_a_snapshot_and_a_restart_of_every_node() {
         ClientCommandResult::Duplicate
     ));
     assert_eq!(value(&cluster, leader, "k").await.as_deref(), Some("after"));
+}
+
+fn create(key: &str, value: &str) -> Command {
+    Command::Transaction(Transaction {
+        checks: vec![Check {
+            key: key.into(),
+            expected: Expected::Absent,
+        }],
+        writes: vec![Write {
+            key: key.into(),
+            value: Some(value.as_bytes().to_vec()),
+        }],
+    })
+}
+
+/// The client may have been told "refused" by one copy while another is still under way. That
+/// one must not go through, on whatever node, although its check holds by then.
+#[tokio::test]
+async fn a_refused_transaction_stays_refused_on_a_new_leader_and_after_a_restart() {
+    let mut cluster = TestCluster::start_with_snapshots(&[1, 2, 3], 10, 2);
+    let old_leader = cluster.wait_for_leader(SETTLE).await;
+    let session = open_session(&cluster, old_leader).await;
+    cluster.put(old_leader, "k", "taken").await;
+    let refused = numbered(session, 1, create("k", "mine"));
+    assert!(matches!(
+        cluster.submit_command(old_leader, refused.clone()).await,
+        ClientCommandResult::Conflict { failed_check: 0 }
+    ));
+    cluster
+        .submit_command(old_leader, Command::Delete { key: "k".into() })
+        .await;
+
+    cluster.crash(old_leader).await;
+    let others: Vec<NodeId> = [1, 2, 3]
+        .into_iter()
+        .filter(|&id| id != old_leader)
+        .collect();
+    let leader = cluster.wait_for_leader_among(&others, SETTLE).await;
+    assert!(matches!(
+        cluster.submit_command(leader, refused.clone()).await,
+        ClientCommandResult::Conflict { failed_check: 0 }
+    ));
+
+    // From now on only the snapshots know.
+    cluster.restart(old_leader).await;
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    cluster.put_many(leader, 40).await;
+    cluster
+        .wait_until(SETTLE, "every node to take a snapshot", |c| {
+            [1, 2, 3].iter().all(|&id| c.snapshot(id).log_base > 10)
+        })
+        .await;
+    for id in [1, 2, 3] {
+        cluster.crash(id).await;
+    }
+    for id in [1, 2, 3] {
+        cluster.restart(id).await;
+    }
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    assert!(matches!(
+        cluster.submit_command(leader, refused).await,
+        ClientCommandResult::Conflict { failed_check: 0 }
+    ));
+    assert_eq!(value(&cluster, leader, "k").await, None);
+    // A new attempt goes through.
+    assert!(matches!(
+        cluster
+            .submit_command(leader, numbered(session, 2, create("k", "mine")))
+            .await,
+        ClientCommandResult::Applied(_)
+    ));
+    assert_eq!(value(&cluster, leader, "k").await.as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn the_http_api_answers_a_retried_transaction_as_it_did_the_first() {
+    let cluster = TestCluster::start(&[1, 2, 3]);
+    let leader = cluster.wait_for_leader(SETTLE).await;
+    let addr = cluster.serve_http(leader, Duration::from_secs(3)).await;
+    let id = client_id(&request(addr, "POST", "/sessions", &[], b"").await.body);
+    let create = br#"{"checks":[{"key":"k","exists":false}],"writes":[{"key":"k","value":"v"}]}"#;
+    let send = |seq: &'static str| {
+        let id = id.clone();
+        async move {
+            let headers = [
+                ("Content-Type", "application/json"),
+                ("Quorum-Client-Id", id.as_str()),
+                ("Quorum-Seq", seq),
+            ];
+            request(addr, "POST", "/transactions", &headers, create).await
+        }
+    };
+    assert_eq!(send("1").await.status, 200);
+    let again = send("1").await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert!(again.body.contains("\"duplicate\":true"), "{}", again.body);
+    assert_eq!(send("2").await.status, 409);
+    request(addr, "DELETE", "/kv/k", &[], b"").await;
+    let again = send("2").await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(again.body.contains("\"key\":\"k\""), "{}", again.body);
+    assert_eq!(value(&cluster, leader, "k").await, None);
 }
 
 fn timed(now_ms: u64, command: Command) -> Command {

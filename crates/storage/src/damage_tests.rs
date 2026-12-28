@@ -4,7 +4,9 @@
 use crate::checksum::crc32;
 use crate::hard_state;
 use crate::kv_store::{Command, KvStore};
-use crate::snapshot::{decode_snapshot, encode_snapshot, SnapshotMetadata};
+use crate::snapshot::{
+    decode_snapshot, encode_snapshot, SnapshotMetadata, SNAPSHOT_FORMAT_VERSION,
+};
 use crate::snapshot_file::{decode_snapshot_file, SnapshotFile};
 use crate::wal::Wal;
 use raft_core::{LogEntry, Membership, PersistentState};
@@ -134,7 +136,7 @@ fn a_flipped_bit_anywhere_in_a_snapshot_is_reported() {
 fn a_snapshot_with_absurd_lengths_and_a_matching_checksum_is_an_error_not_a_crash() {
     let file = TestFile::new();
     for length in [1u64 << 40, 1 << 62, u64::MAX] {
-        for version in 1..=3u32 {
+        for version in 1..=SNAPSHOT_FORMAT_VERSION {
             let one_key = [1u64.to_le_bytes(), length.to_le_bytes()].concat();
             let after_metadata = [bincode::serialize(&metadata()).unwrap(), one_key].concat();
             // Positions, then a membership of one with an address of that length.
