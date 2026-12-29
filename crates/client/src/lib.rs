@@ -27,7 +27,7 @@ use read_spreading::ReadSpreader;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::Url;
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::{base64, Check, Expected, Write};
@@ -36,6 +36,9 @@ const RAW: &str = "application/octet-stream";
 const CLIENT_ID_HEADER: &str = "quorum-client-id";
 const ANSWERED_BY_HEADER: &str = "quorum-answered-by";
 const SEQ_HEADER: &str = "quorum-seq";
+const TTL_HEADER: &str = "quorum-ttl-ms";
+/// Keys in one page when [`QuorumClient::list`] reads them all: the most a node gives.
+const PAGE_KEYS: usize = 1000;
 const FIRST_UNANSWERED_HEADER: &str = "quorum-first-unanswered";
 
 /// How the client behaves when things go wrong.
@@ -115,7 +118,11 @@ impl Default for ClientConfig {
 /// the value that every write raises.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use = "a transaction does nothing until it is committed"]
-pub struct Transaction(storage::Transaction);
+pub struct Transaction {
+    inner: storage::Transaction,
+    /// Which writes expire: by position, after how many milliseconds.
+    ttls: BTreeMap<u32, u64>,
+}
 
 impl Transaction {
     pub fn new() -> Self {
@@ -124,13 +131,13 @@ impl Transaction {
 
     fn check(mut self, key: impl Into<String>, expected: Expected) -> Self {
         let key = key.into();
-        self.0.checks.push(Check { key, expected });
+        self.inner.checks.push(Check { key, expected });
         self
     }
 
     fn write(mut self, key: impl Into<String>, value: Option<Vec<u8>>) -> Self {
         let key = key.into();
-        self.0.writes.push(Write { key, value });
+        self.inner.writes.push(Write { key, value });
         self
     }
 
@@ -154,6 +161,18 @@ impl Transaction {
         self.write(key, Some(value.as_ref().to_vec()))
     }
 
+    /// Sets a key that expires after `ttl`, as [`QuorumClient::put_expiring`] does.
+    pub fn put_expiring(
+        mut self,
+        key: impl Into<String>,
+        value: impl AsRef<[u8]>,
+        ttl: Duration,
+    ) -> Self {
+        self.ttls
+            .insert(self.inner.writes.len() as u32, whole_ms(ttl));
+        self.put(key, value)
+    }
+
     /// Deletes a key. No error if it does not exist: check for that with
     /// [`if_exists`](Self::if_exists).
     pub fn delete(self, key: impl Into<String>) -> Self {
@@ -163,17 +182,23 @@ impl Transaction {
     /// What `POST /transactions` takes. Values always as base64, so that the server's size limit
     /// means the same whatever they hold.
     fn to_json(&self) -> serde_json::Value {
-        let checks = self.0.checks.iter().map(|c| match &c.expected {
+        let checks = self.inner.checks.iter().map(|c| match &c.expected {
             Expected::Absent => serde_json::json!({ "key": c.key, "exists": false }),
             Expected::Present => serde_json::json!({ "key": c.key, "exists": true }),
             Expected::Value(value) => {
                 serde_json::json!({ "key": c.key, "value_b64": base64::encode(value) })
             }
         });
-        let writes = self.0.writes.iter().map(|w| match &w.value {
+        let writes = (0u32..).zip(&self.inner.writes);
+        let writes = writes.map(|(position, w)| match &w.value {
             None => serde_json::json!({ "key": w.key, "delete": true }),
             Some(value) => {
-                serde_json::json!({ "key": w.key, "value_b64": base64::encode(value) })
+                let mut write =
+                    serde_json::json!({ "key": w.key, "value_b64": base64::encode(value) });
+                if let Some(ttl_ms) = self.ttls.get(&position) {
+                    write["ttl_ms"] = (*ttl_ms).into();
+                }
+                write
             }
         });
         serde_json::json!({
@@ -192,6 +217,24 @@ pub enum Committed {
     Conflict { key: String },
 }
 
+/// A key found by [`QuorumClient::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyValue {
+    pub key: String,
+    pub value: Vec<u8>,
+    /// When the key expires, in milliseconds since the Unix epoch, if it does.
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Some of the keys that start with a prefix, in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListPage {
+    pub entries: Vec<KeyValue>,
+    /// Give this to [`QuorumClient::list_page`] to get the page after this one; `None` if there
+    /// is none.
+    pub next: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// The key breaks the store's rules. Nothing was sent.
@@ -201,6 +244,10 @@ pub enum ClientError {
     /// or a key written twice. Nothing was sent.
     #[error("invalid transaction: {0}")]
     InvalidTransaction(String),
+    /// A key cannot expire after that time: it must be between a second and ten years. Nothing
+    /// was sent.
+    #[error("invalid time to live: {0}")]
+    InvalidTtl(String),
     /// The cluster refused the request and will refuse it again unchanged: a bad
     /// request (400), an oversized value (413), an unsupported content type (415), a
     /// conflicting membership change (409), or a missing, wrong or too weak API token (401,
@@ -241,9 +288,18 @@ pub enum ClientError {
 #[derive(Debug, Clone)]
 enum Op {
     Get(String),
-    Put(String, Vec<u8>),
+    List {
+        prefix: String,
+        after: Option<String>,
+        limit: usize,
+    },
+    /// The last is the time to live in milliseconds, if the key is to expire.
+    Put(String, Vec<u8>, Option<u64>),
     Delete(String),
-    AddMember { id: NodeId, addr: String },
+    AddMember {
+        id: NodeId,
+        addr: String,
+    },
     RemoveMember(NodeId),
     OpenSession,
     Transaction(Transaction),
@@ -252,13 +308,13 @@ enum Op {
 impl Op {
     /// Whether giving up on it half way leaves the outcome unknown.
     fn changes_state(&self) -> bool {
-        !matches!(self, Op::Get(_))
+        !matches!(self, Op::Get(_) | Op::List { .. })
     }
 
     /// Whether a second copy, outside a session, could be answered as if the first had not gone
     /// through.
     fn has_checks(&self) -> bool {
-        matches!(self, Op::Transaction(transaction) if !transaction.0.checks.is_empty())
+        matches!(self, Op::Transaction(transaction) if !transaction.inner.checks.is_empty())
     }
 }
 
@@ -301,6 +357,7 @@ impl Drop for InFlight {
 #[derive(Debug, PartialEq, Eq)]
 enum Output {
     Value(Option<Vec<u8>>),
+    Page(ListPage),
     Applied,
     Members(Vec<NodeId>),
     Session(u64),
@@ -362,6 +419,59 @@ struct WriteBody {
 }
 
 #[derive(Deserialize)]
+struct ListBody {
+    answered: bool,
+    #[serde(default)]
+    keys: Vec<ListedKeyBody>,
+    #[serde(default)]
+    next: Option<String>,
+    #[serde(default)]
+    leader_hint: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ListedKeyBody {
+    key: String,
+    value_b64: String,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
+}
+
+/// What the answer to a listing means.
+fn classify_page(body: &[u8]) -> Verdict {
+    let not_understood = |e: String| Verdict::Skip {
+        detail: format!("an answer that is not understood: {e}"),
+    };
+    let body = match serde_json::from_slice::<ListBody>(body) {
+        Ok(body) => body,
+        Err(e) => return not_understood(e.to_string()),
+    };
+    if !body.answered {
+        return Verdict::NotLeader {
+            hint: body.leader_hint,
+        };
+    }
+    let entries: Result<Vec<KeyValue>, _> = body
+        .keys
+        .into_iter()
+        .map(|entry| {
+            base64::decode(&entry.value_b64).map(|value| KeyValue {
+                key: entry.key,
+                value,
+                expires_at_ms: entry.expires_at_ms,
+            })
+        })
+        .collect();
+    match entries {
+        Ok(entries) => Verdict::Done(Output::Page(ListPage {
+            entries,
+            next: body.next,
+        })),
+        Err(e) => not_understood(e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
 struct HealthBody {
     members: Vec<NodeId>,
 }
@@ -383,6 +493,7 @@ fn classify(op: &Op, raw: &Raw) -> Verdict {
     match raw.status {
         200 => match op {
             Op::Get(_) => Verdict::Done(Output::Value(Some(raw.body.clone()))),
+            Op::List { .. } => classify_page(&raw.body),
             _ => match serde_json::from_slice::<WriteBody>(&raw.body) {
                 Ok(body) if body.is_leader => match op {
                     Op::AddMember { .. } | Op::RemoveMember(_) => {
@@ -662,15 +773,56 @@ impl QuorumClient {
     /// does not exist.
     pub async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, ClientError> {
         check_key(key)?;
-        let op = Op::Get(key.to_string());
-        if self.config.read_from_any_node {
-            if let Some(value) = self.read_from_next_node(&op).await {
-                return Ok(value);
-            }
-        }
-        match self.execute(op, None).await? {
+        match self.read(Op::Get(key.to_string())).await? {
             Output::Value(value) => Ok(value),
             _ => unreachable!("a read answers with a value"),
+        }
+    }
+
+    async fn read(&self, op: Op) -> Result<Output, ClientError> {
+        if self.config.read_from_any_node {
+            if let Some(output) = self.read_from_next_node(&op).await {
+                return Ok(output);
+            }
+        }
+        self.execute(op, None).await
+    }
+
+    /// All the keys that start with `prefix`, with their values, in byte order. An empty prefix
+    /// means every key.
+    ///
+    /// They are read a page at a time, and all of them are held in memory: for many keys use
+    /// [`list_page`](Self::list_page). Each page shows one moment, but writes may come between
+    /// two pages, so a longer list can mix older and newer values.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<KeyValue>, ClientError> {
+        let (mut entries, mut after) = (Vec::new(), None);
+        loop {
+            let page = self.list_page(prefix, after.as_deref(), PAGE_KEYS).await?;
+            entries.extend(page.entries);
+            after = page.next;
+            if after.is_none() {
+                return Ok(entries);
+            }
+        }
+    }
+
+    /// One page of the keys that start with `prefix`: at most `limit` (1 to 1000) that come after
+    /// the key `after`, which is the [`next`](ListPage::next) of the page before. A page of large
+    /// values holds fewer keys than `limit`; only `next` says whether there are more.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ListPage, ClientError> {
+        let op = Op::List {
+            prefix: prefix.to_string(),
+            after: after.map(str::to_string),
+            limit,
+        };
+        match self.read(op).await? {
+            Output::Page(page) => Ok(page),
+            _ => unreachable!("a listing answers with a page"),
         }
     }
 
@@ -681,9 +833,28 @@ impl QuorumClient {
     /// Writes any bytes. Returns once the write is committed on a majority.
     pub async fn put_bytes(&self, key: &str, value: impl AsRef<[u8]>) -> Result<(), ClientError> {
         check_key(key)?;
-        self.write(Op::Put(key.to_string(), value.as_ref().to_vec()))
+        self.write(Op::Put(key.to_string(), value.as_ref().to_vec(), None))
             .await
             .map(|_| ())
+    }
+
+    /// Writes a value that is deleted by itself after `ttl` (one second to ten years), unless the
+    /// key is written again before: with a new time, or with `put` to keep it.
+    ///
+    /// The cluster removes it soon after that time, normally within a fraction of a second, and
+    /// later if it has no leader just then. The time is measured by the leader's clock, so
+    /// after a change of leader it is off by as much as the two clocks differ.
+    pub async fn put_expiring(
+        &self,
+        key: &str,
+        value: impl AsRef<[u8]>,
+        ttl: Duration,
+    ) -> Result<(), ClientError> {
+        check_key(key)?;
+        let ttl_ms = whole_ms(ttl);
+        check_ttl(ttl_ms)?;
+        let op = Op::Put(key.to_string(), value.as_ref().to_vec(), Some(ttl_ms));
+        self.write(op).await.map(|_| ())
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), ClientError> {
@@ -698,10 +869,18 @@ impl QuorumClient {
     /// session the client asks again and gets the answer the first copy had.
     pub async fn commit(&self, transaction: Transaction) -> Result<Committed, ClientError> {
         transaction
-            .0
+            .inner
             .validate()
             .map_err(|e| ClientError::InvalidTransaction(e.to_string()))?;
-        let keys: Vec<String> = transaction.0.checks.iter().map(|c| c.key.clone()).collect();
+        for ttl_ms in transaction.ttls.values() {
+            check_ttl(*ttl_ms)?;
+        }
+        let keys: Vec<String> = transaction
+            .inner
+            .checks
+            .iter()
+            .map(|c| c.key.clone())
+            .collect();
         match self.write(Op::Transaction(transaction)).await? {
             Output::Conflict(position) => Ok(Committed::Conflict {
                 key: keys.get(position).cloned().unwrap_or_default(),
@@ -857,11 +1036,11 @@ impl QuorumClient {
     /// Sends a read to the node whose turn it is. `None` if that gave no answer, whatever the
     /// reason: the ordinary way, to the leader and with retries, then finds the answer or the
     /// error to report.
-    async fn read_from_next_node(&self, op: &Op) -> Option<Option<Vec<u8>>> {
+    async fn read_from_next_node(&self, op: &Op) -> Option<Output> {
         let (id, addr) = self.spreader.pick(Instant::now())?;
         if let Ok(raw) = self.send(op, &addr, None).await {
-            if let Verdict::Done(Output::Value(value)) = classify(op, &raw) {
-                return Some(value);
+            if let Verdict::Done(output) = classify(op, &raw) {
+                return Some(output);
             }
         }
         self.spreader.rest(id, Instant::now());
@@ -989,8 +1168,11 @@ impl QuorumClient {
                 .path_segments_mut()
                 .map_err(|_| fail(format!("bad node address {addr:?}")))?;
             match op {
-                Op::Get(key) | Op::Put(key, _) | Op::Delete(key) => {
+                Op::Get(key) | Op::Put(key, ..) | Op::Delete(key) => {
                     segments.extend(["kv", key.as_str()]);
+                }
+                Op::List { .. } => {
+                    segments.extend(["kv"]);
                 }
                 Op::AddMember { .. } => {
                     segments.extend(["admin", "members"]);
@@ -1007,17 +1189,35 @@ impl QuorumClient {
             }
         }
 
+        if let Op::List {
+            prefix,
+            after,
+            limit,
+        } = op
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("prefix", prefix);
+            query.append_pair("limit", &limit.to_string());
+            if let Some(after) = after {
+                query.append_pair("after", after);
+            }
+        }
+
         let timeout = match op {
             Op::AddMember { .. } | Op::RemoveMember(_) => self.config.request_timeout * 10,
             _ => self.config.request_timeout,
         };
         let request = match op {
             Op::Get(_) => self.http.get(url).header(ACCEPT, RAW),
-            Op::Put(_, value) => self
-                .http
-                .put(url)
-                .header(CONTENT_TYPE, RAW)
-                .body(value.clone()),
+            Op::List { .. } => self.http.get(url),
+            Op::Put(_, value, ttl_ms) => {
+                let request = self.http.put(url).header(CONTENT_TYPE, RAW);
+                let request = match ttl_ms {
+                    Some(ttl_ms) => request.header(TTL_HEADER, *ttl_ms),
+                    None => request,
+                };
+                request.body(value.clone())
+            }
             Op::Delete(_) => self.http.delete(url),
             Op::AddMember { id, addr } => self
                 .http
@@ -1097,6 +1297,15 @@ impl QuorumClient {
     }
 }
 
+/// A duration in milliseconds, for the server to judge if it is too long to count.
+fn whole_ms(ttl: Duration) -> u64 {
+    u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn check_ttl(ttl_ms: u64) -> Result<(), ClientError> {
+    storage::validate_ttl_ms(ttl_ms).map_err(|e| ClientError::InvalidTtl(e.to_string()))
+}
+
 fn check_key(key: &str) -> Result<(), ClientError> {
     storage::validate_key(key).map_err(|e| ClientError::InvalidKey(e.to_string()))
 }
@@ -1119,7 +1328,7 @@ mod tests {
     }
 
     fn put() -> Op {
-        Op::Put("k".into(), b"v".to_vec())
+        Op::Put("k".into(), b"v".to_vec(), None)
     }
 
     #[test]
@@ -1301,7 +1510,11 @@ mod tests {
     fn a_missing_or_weak_token_is_rejected_for_good_and_never_retried() {
         for status in [401, 403] {
             let body = r#"{"error":"missing or invalid API token","outcome_unknown":false}"#;
-            for op in [get(), Op::Put("k".into(), vec![1]), Op::RemoveMember(2)] {
+            for op in [
+                get(),
+                Op::Put("k".into(), vec![1], None),
+                Op::RemoveMember(2),
+            ] {
                 match classify(&op, &raw(status, body)) {
                     Verdict::Fatal(ClientError::Rejected { status: s, message }) => {
                         assert_eq!(s, status);

@@ -302,6 +302,21 @@ pub fn render(
         "Client sessions closed for being idle (QUORUM_SESSION_TIMEOUT_SECS) since this process started.",
         snapshot.client_sessions_expired,
     );
+    e.gauge(
+        "quorum_keys",
+        "Keys in this node's state machine.",
+        snapshot.keys,
+    );
+    e.gauge(
+        "quorum_keys_expiring",
+        "Keys in this node's state machine that expire some day.",
+        snapshot.keys_expiring,
+    );
+    e.counter(
+        "quorum_keys_expired_total",
+        "Keys removed for having expired since this process started.",
+        snapshot.keys_expired,
+    );
     e.counter(
         "quorum_follower_reads_total",
         "Reads this process has answered while it was not the leader (QUORUM_FOLLOWER_READS).",

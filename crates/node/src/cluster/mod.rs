@@ -36,6 +36,7 @@ use crate::metrics::Histogram;
 
 mod backup;
 mod election;
+mod expiry;
 mod follower_reads;
 mod jobs;
 mod membership;
@@ -53,6 +54,7 @@ pub use backup::{BackupFile, BackupReply, ClientBackup};
 pub use types::{
     AdminRejection, AdminResult, ClientAdmin, ClientCommand, ClientCommandResult, ClientQuery,
     ClusterHandle, ClusterSnapshot, MembershipChange, PeerConnector, PeerSnapshot, QueryResult,
+    Read,
 };
 
 /// Takes `first` plus whatever else is already waiting in `queue`, up to `max`
@@ -90,7 +92,7 @@ fn persist_must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T 
 
 /// A read that is waiting for the leader to prove it is still the leader.
 struct PendingRead {
-    key: String,
+    read: Read,
     respond_to: oneshot::Sender<QueryResult>,
     /// The log index the state machine must have applied before this read may
     /// be answered: the commit index when the read arrived, but never lower than
@@ -236,6 +238,8 @@ pub struct Cluster {
     heartbeat_seq: u64,
     /// Index of the no-op this node appended when it last became leader.
     noop_index: u64,
+    /// Leader only: the entry last logged to remove expired keys.
+    expiring: Option<expiry::Expiring>,
     snapshot_tx: watch::Sender<ClusterSnapshot>,
     /// Set once the node has been asked to stop while leading.
     handover: Option<Handover>,
@@ -370,6 +374,7 @@ impl Cluster {
             remote_reads: HashMap::new(),
             heartbeat_seq: 0,
             noop_index: 0,
+            expiring: None,
             snapshot_tx,
             handover: None,
         };
@@ -494,6 +499,7 @@ impl Cluster {
             }
 
             self.apply_committed_entries();
+            self.continue_expiring();
             self.maybe_snapshot();
             self.drive_admin();
             self.drive_reads();

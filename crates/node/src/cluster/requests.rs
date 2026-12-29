@@ -83,6 +83,17 @@ impl Cluster {
         self.handle_client_queries(vec![query]);
     }
 
+    /// Answers a read from this node's state as it is now.
+    pub(super) fn read_state(&self, read: &Read) -> QueryResult {
+        match read {
+            Read::Key(key) => QueryResult::Value(self.kv_store.get(key).cloned()),
+            Read::Keys(listing) => QueryResult::Page {
+                page: self.kv_store.list(listing),
+                from_follower: false,
+            },
+        }
+    }
+
     /// The index a read arriving now must see. Never below this leader's own no-op: until that
     /// entry commits, our commit index may lag what earlier leaders committed, and only the
     /// no-op committing settles that.
@@ -115,8 +126,7 @@ impl Cluster {
 
         if self.config.read_mode == ReadMode::Local {
             for query in queries {
-                let value = self.kv_store.get(&query.key).cloned();
-                let _ = query.respond_to.send(QueryResult::Value(value));
+                let _ = query.respond_to.send(self.read_state(&query.read));
             }
             return;
         }
@@ -143,7 +153,7 @@ impl Cluster {
 
         for query in accepted {
             self.pending_reads.push(PendingRead {
-                key: query.key,
+                read: query.read,
                 respond_to: query.respond_to,
                 read_index,
                 required_seq,
@@ -201,15 +211,14 @@ impl Cluster {
         let last_applied = self.volatile.last_applied;
 
         let mut still_waiting = Vec::new();
-        for read in self.pending_reads.drain(..) {
+        for read in std::mem::take(&mut self.pending_reads) {
             let leadership_proven = self.leader_state.has_quorum_acked(
                 read.required_seq,
                 self.config.id,
                 &self.membership,
             );
             if leadership_proven && last_applied >= read.read_index {
-                let value = self.kv_store.get(&read.key).cloned();
-                let _ = read.respond_to.send(QueryResult::Value(value));
+                let _ = read.respond_to.send(self.read_state(&read.read));
             } else {
                 still_waiting.push(read);
             }

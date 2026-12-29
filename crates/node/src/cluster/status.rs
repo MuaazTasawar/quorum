@@ -28,6 +28,9 @@ impl Cluster {
             peers: self.peer_snapshots(),
             client_sessions: self.kv_store.session_count() as u64,
             client_sessions_expired: self.kv_store.sessions_expired(),
+            keys: self.kv_store.len() as u64,
+            keys_expiring: self.kv_store.expiring_count() as u64,
+            keys_expired: self.kv_store.keys_expired(),
             follower_reads: self.follower_reads.answered,
         });
     }

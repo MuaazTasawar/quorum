@@ -7,7 +7,7 @@ use super::*;
 
 /// A read waiting on this node, which is not the leader.
 struct WaitingRead {
-    key: String,
+    read: Read,
     respond_to: oneshot::Sender<QueryResult>,
     arrived: Instant,
 }
@@ -84,7 +84,7 @@ impl Cluster {
                 continue;
             }
             self.follower_reads.queued.push(WaitingRead {
-                key: query.key,
+                read: query.read,
                 respond_to: query.respond_to,
                 arrived,
             });
@@ -116,8 +116,15 @@ impl Cluster {
         let mut waiting = Vec::new();
         for (read_index, read) in std::mem::take(&mut self.follower_reads.confirmed) {
             if last_applied >= read_index {
-                let value = self.kv_store.get(&read.key).cloned();
-                let _ = read.respond_to.send(QueryResult::FollowerValue(value));
+                let answer = match self.read_state(&read.read) {
+                    QueryResult::Value(value) => QueryResult::FollowerValue(value),
+                    QueryResult::Page { page, .. } => QueryResult::Page {
+                        page,
+                        from_follower: true,
+                    },
+                    other => other,
+                };
+                let _ = read.respond_to.send(answer);
                 self.follower_reads.answered += 1;
             } else {
                 waiting.push((read_index, read));

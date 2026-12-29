@@ -6,6 +6,7 @@ mod damage_tests;
 pub mod hard_state;
 pub mod keys;
 pub mod kv_store;
+pub mod listing;
 pub mod lock;
 pub mod log_rewrite;
 pub mod persistence;
@@ -18,9 +19,10 @@ pub use backup::{inspect_backup, restore_backup, BackupContents, RestoreError};
 pub use hard_state::{load_hard_state, save_hard_state, HardStateError};
 pub use keys::{validate_key, KeyError, MAX_KEY_BYTES};
 pub use kv_store::{
-    ApplyOutcome, ClientSession, Command, CommandError, FrozenState, KvStore, MAX_SESSIONS,
-    MAX_UNACKNOWLEDGED_PER_SESSION,
+    ApplyOutcome, ClientSession, Command, CommandError, FrozenState, KvStore,
+    MAX_EXPIRED_PER_ENTRY, MAX_SESSIONS, MAX_UNACKNOWLEDGED_PER_SESSION,
 };
+pub use listing::{ListedKey, Listing, Page};
 pub use lock::{DirLock, LockError, LOCK_FILE};
 pub use log_rewrite::{LogRewrite, RewrittenLog};
 pub use persistence::{
@@ -35,6 +37,7 @@ pub use snapshot_file::{
     decode_snapshot_file, remove_partials_through, PartialSnapshot, SnapshotFile,
 };
 pub use transaction::{
-    Check, Expected, Transaction, TransactionError, Write, MAX_TRANSACTION_OPERATIONS,
+    validate_ttl_ms, Check, Expected, Transaction, TransactionError, TtlError, Write,
+    MAX_TRANSACTION_OPERATIONS, MAX_TTL_MS, MIN_TTL_MS,
 };
 pub use wal::{Wal, WalError, WalFormat, WalRecovery, WAL_FORMAT_VERSION};

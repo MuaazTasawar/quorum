@@ -10,10 +10,13 @@
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::cell::{Cell, RefCell};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// A clock, and what it read when it was set.
+type ThreadClock = (fn() -> Instant, Instant);
 
 thread_local! {
-    static CLOCK: Cell<Option<fn() -> Instant>> = const { Cell::new(None) };
+    static CLOCK: Cell<Option<ThreadClock>> = const { Cell::new(None) };
     static RNG: RefCell<Option<StdRng>> = const { RefCell::new(None) };
 }
 
@@ -23,14 +26,34 @@ thread_local! {
 /// `Instant::elapsed`, which always reads the system clock.
 pub fn now() -> Instant {
     match CLOCK.with(Cell::get) {
-        Some(clock) => clock(),
+        Some((clock, _)) => clock(),
         None => Instant::now(),
     }
 }
 
+/// What the wall clock says when a thread's own clock is set: a date in 2023.
+const SIMULATED_START_MS: u64 = 1_700_000_000_000;
+
+/// The date and time, in milliseconds since the Unix epoch: the system's, or on a thread that has
+/// its own clock one that starts at a fixed date and runs with that clock.
+///
+/// Nodes' clocks differ, and a clock can be set back. Use it only for what is a date to the user,
+/// never to measure how long something took.
+pub fn wall_ms() -> u64 {
+    let since = match CLOCK.with(Cell::get) {
+        Some((clock, start)) => {
+            return SIMULATED_START_MS
+                + clock().saturating_duration_since(start).as_millis() as u64;
+        }
+        None => SystemTime::now().duration_since(UNIX_EPOCH),
+    };
+    since.map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Makes `now` on this thread read `clock` instead of the system clock.
 pub fn set_thread_clock(clock: fn() -> Instant) {
-    CLOCK.with(|c| c.set(Some(clock)));
+    let start = clock();
+    CLOCK.with(|c| c.set(Some((clock, start))));
 }
 
 /// Makes random draws on this thread come from a generator seeded with `seed`, so the same
@@ -79,6 +102,17 @@ mod tests {
         assert_eq!(now(), an_hour_ago());
         reset_thread();
         assert!(now() > an_hour_ago() + Duration::from_secs(3000));
+    }
+
+    #[test]
+    fn the_wall_clock_runs_with_the_clock_of_the_thread() {
+        thread_local! { static AT: Cell<Instant> = Cell::new(Instant::now()); }
+        set_thread_clock(|| AT.with(Cell::get));
+        assert_eq!(wall_ms(), SIMULATED_START_MS);
+        AT.with(|at| at.set(at.get() + Duration::from_millis(1500)));
+        assert_eq!(wall_ms(), SIMULATED_START_MS + 1500);
+        reset_thread();
+        assert!(wall_ms() > SIMULATED_START_MS + 1500);
     }
 
     #[test]

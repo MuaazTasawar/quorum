@@ -20,8 +20,9 @@ mod common;
 
 use common::linearizability::{check, Action, History};
 use common::TestCluster;
-use node::cluster::{ClientCommandResult, QueryResult};
+use node::cluster::{ClientCommandResult, QueryResult, Read};
 use node::config::ReadMode;
+use raft_core::clock::wall_ms;
 use raft_core::NodeId;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -29,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::{Check, Command, Expected, Transaction, Write};
+use storage::{Check, Command, Expected, Listing, Transaction, Write};
 use tokio::time::Instant;
 
 // ---- the simulation --------------------------------------------------------------------
@@ -196,6 +197,14 @@ async fn client_loop(ctx: ClientCtx) {
         }
         let key = format!("k{}", rng.gen_range(0..ctx.plan.keys));
         let roll = rng.gen_range(0..100);
+        if roll < 8 {
+            let mut node = leader;
+            if ctx.plan.read_mode == ReadMode::AnyNode {
+                node = ctx.ids[rng.gen_range(0..ctx.ids.len())];
+            }
+            list_all(&ctx, &mut node).await;
+            continue;
+        }
         if roll < 50 {
             if ctx.plan.read_mode == ReadMode::AnyNode {
                 // Any node will do, and it says nothing about who leads.
@@ -361,48 +370,88 @@ async fn submit(
     }
 }
 
-/// Reads a key and records it. `None` if no node gave an answer.
-async fn read(ctx: &ClientCtx, leader: &mut NodeId, key: &str) -> Option<Option<String>> {
-    let pending = ctx
-        .history
-        .lock()
-        .unwrap()
-        .invoke(ctx.id, key, Action::Get(None));
+/// Asks until a node gives an answer, for up to a few rounds.
+async fn ask(ctx: &ClientCtx, leader: &mut NodeId, read: Read) -> Option<QueryResult> {
     for _ in 0..ctx.ids.len() * 3 {
-        let receiver = ctx.cluster.lock().await.try_query(*leader, key);
-        let attempt = match receiver {
-            None => Attempt::Elsewhere { hint: None },
+        let receiver = ctx.cluster.lock().await.try_read(*leader, read.clone());
+        let hint = match receiver {
+            None => None,
             Some(rx) => match tokio::time::timeout(ctx.plan.request_timeout, rx).await {
-                Ok(Ok(QueryResult::Value(v))) => {
-                    Attempt::Done(v.map(|b| String::from_utf8(b).unwrap()))
-                }
-                Ok(Ok(QueryResult::FollowerValue(v))) => {
-                    ctx.follower_reads.fetch_add(1, Ordering::Relaxed);
-                    Attempt::Done(v.map(|b| String::from_utf8(b).unwrap()))
-                }
-                Ok(Ok(QueryResult::NotLeader { leader_hint })) => {
-                    Attempt::Elsewhere { hint: leader_hint }
-                }
-                Ok(Ok(QueryResult::Overloaded)) => Attempt::Elsewhere { hint: None },
-                Ok(Err(_)) | Err(_) => Attempt::Elsewhere { hint: None },
+                Ok(Ok(QueryResult::NotLeader { leader_hint })) => leader_hint,
+                // A read changes nothing, so a lost answer is just "try elsewhere".
+                Ok(Ok(QueryResult::Overloaded)) | Ok(Err(_)) | Err(_) => None,
+                Ok(Ok(answer)) => return Some(answer),
             },
         };
-        match attempt {
-            Attempt::Done(value) => {
-                ctx.history.lock().unwrap().ok(pending, Some(value.clone()));
-                return Some(value);
+        *leader = next_target(ctx, *leader, hint);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+fn text(value: Vec<u8>) -> String {
+    String::from_utf8(value).unwrap()
+}
+
+/// Reads a key and records it. `None` if no node gave an answer.
+async fn read(ctx: &ClientCtx, leader: &mut NodeId, key: &str) -> Option<Option<String>> {
+    let action = Action::Get(None);
+    let pending = ctx.history.lock().unwrap().invoke(ctx.id, key, action);
+    let value = match ask(ctx, leader, Read::Key(key.to_string())).await {
+        Some(QueryResult::Value(value)) => value,
+        Some(QueryResult::FollowerValue(value)) => {
+            ctx.follower_reads.fetch_add(1, Ordering::Relaxed);
+            value
+        }
+        // A read that never got an answer tells nothing.
+        _ => {
+            ctx.history.lock().unwrap().failed(pending);
+            return None;
+        }
+    };
+    let value = value.map(text);
+    ctx.history.lock().unwrap().ok(pending, Some(value.clone()));
+    Some(value)
+}
+
+/// Lists every key with the prefix. `None` if no node gave an answer.
+async fn list(ctx: &ClientCtx, leader: &mut NodeId, prefix: &str) -> Option<Vec<(String, String)>> {
+    let listing = Listing {
+        prefix: prefix.to_string(),
+        after: None,
+        limit: usize::MAX,
+        max_bytes: usize::MAX,
+        values: true,
+    };
+    let Some(QueryResult::Page { page, .. }) = ask(ctx, leader, Read::Keys(listing)).await else {
+        return None;
+    };
+    let entries = page.entries.into_iter();
+    Some(entries.map(|e| (e.key, text(e.value.unwrap()))).collect())
+}
+
+/// Lists the keys of the workload and records it as a read of each one: what a page says about a
+/// key must hold for that key as if it had been read by itself.
+async fn list_all(ctx: &ClientCtx, leader: &mut NodeId) {
+    let keys: Vec<String> = (0..ctx.plan.keys).map(|n| format!("k{n}")).collect();
+    let pending: Vec<_> = {
+        let mut history = ctx.history.lock().unwrap();
+        let reads = keys.iter();
+        reads
+            .map(|key| history.invoke(ctx.id, key, Action::Get(None)))
+            .collect()
+    };
+    let found = list(ctx, leader, "k").await;
+    let mut history = ctx.history.lock().unwrap();
+    for (key, pending) in keys.iter().zip(pending) {
+        match &found {
+            Some(found) => {
+                let value = found.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+                history.ok(pending, Some(value));
             }
-            Attempt::Elsewhere { hint } => {
-                *leader = next_target(ctx, *leader, hint);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            // A read changes nothing, so a lost answer is just "try elsewhere".
-            Attempt::Unknown => unreachable!("reads never report an unknown outcome"),
+            None => history.failed(pending),
         }
     }
-    // A read that never got an answer tells nothing.
-    ctx.history.lock().unwrap().failed(pending);
-    None
 }
 
 async fn open_session(ctx: &ClientCtx, leader: &mut NodeId) -> Option<u64> {
@@ -643,6 +692,28 @@ struct Bank {
     /// What the cluster held long after the last transfer.
     balances: Vec<i64>,
     receipts: Vec<bool>,
+    /// How often all the accounts were added up while money was being moved.
+    audits: usize,
+}
+
+/// Adds up all the accounts again and again. A page shows one moment, so never a transfer that
+/// is half made.
+async fn audit_loop(ctx: &ClientCtx) -> usize {
+    let mut leader = ctx.ids[0];
+    let mut audits = 0;
+    while Instant::now() < ctx.end {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if let Some(accounts) = list(ctx, &mut leader, "account-").await {
+            assert_eq!(accounts.len(), ACCOUNTS, "{accounts:?}");
+            let total: i64 = accounts
+                .iter()
+                .map(|(_, v)| v.parse::<i64>().unwrap())
+                .sum();
+            assert_eq!(total, OPENING_BALANCE * ACCOUNTS as i64, "{accounts:?}");
+            audits += 1;
+        }
+    }
+    audits
 }
 
 /// Reads until some node answers.
@@ -762,15 +833,18 @@ async fn run_bank(seed: u64, plan: Plan) -> Bank {
             tokio::spawn(async move { transfer_loop(&ctx).await })
         })
         .collect();
+    let auditor = ctx(plan.clients);
+    let audits = tokio::spawn(async move { audit_loop(&auditor).await });
     nemesis(seed, cluster.clone(), ids.clone(), end).await;
     let mut transfers = Vec::new();
     for client in clients {
         transfers.extend(client.await.unwrap());
     }
+    let audits = audits.await.unwrap();
     // Copies whose outcome is unknown may still go through.
     tokio::time::sleep(Duration::from_secs(10)).await;
 
-    let reader = ctx(plan.clients);
+    let reader = ctx(plan.clients + 1);
     let mut leader = ids[0];
     let mut balances = Vec::new();
     for n in 0..ACCOUNTS {
@@ -786,6 +860,7 @@ async fn run_bank(seed: u64, plan: Plan) -> Bank {
         transfers,
         balances,
         receipts,
+        audits,
     }
 }
 
@@ -825,12 +900,197 @@ fn transfers_between_accounts_never_lose_or_make_money() {
         }
         println!("seed {seed}: {made} transfers made, {refused} refused, {unknown} unknown");
         assert_eq!(bank.balances, expected, "seed {seed}");
+        assert!(
+            bank.audits >= 20,
+            "seed {seed}: only {} audits",
+            bank.audits
+        );
         let total: i64 = bank.balances.iter().sum();
         assert_eq!(total, OPENING_BALANCE * ACCOUNTS as i64, "seed {seed}");
         assert!(
             made >= 20 && refused >= 3,
             "seed {seed}: too little happened to check anything ({made} made, {refused} refused)"
         );
+    }
+}
+
+// ---- keys that expire --------------------------------------------------------------------
+
+/// A key written once, with a time to live.
+#[derive(Clone)]
+struct Lease {
+    key: String,
+    expires_at_ms: u64,
+}
+
+/// What a read said about a lease that had been confirmed before the read began.
+struct Look {
+    lease: Lease,
+    began_ms: u64,
+    ended_ms: u64,
+    found: bool,
+}
+
+/// The leases confirmed so far, and what was seen of them.
+#[derive(Default)]
+struct Leases {
+    confirmed: Vec<Lease>,
+    looks: Vec<Look>,
+}
+
+/// Writes keys that expire after one to three seconds.
+async fn lease_loop(ctx: &ClientCtx, leases: &Mutex<Leases>) {
+    let mut rng = StdRng::seed_from_u64(ctx.seed);
+    let mut leader: NodeId = ctx.ids[rng.gen_range(0..ctx.ids.len())];
+    let (mut session, mut seq) = (None, 0u64);
+    for n in 0.. {
+        if Instant::now() >= ctx.end {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(rng.gen_range(0..80))).await;
+        if ctx.with_session && session.is_none() {
+            session = open_session(ctx, &mut leader).await;
+            continue;
+        }
+        let lease = Lease {
+            key: format!("lease-{}-{n}", ctx.id),
+            expires_at_ms: wall_ms() + rng.gen_range(1000..3000),
+        };
+        let command = Command::ExpiringTransaction {
+            transaction: Transaction {
+                checks: Vec::new(),
+                writes: vec![sets(&lease.key, "held")],
+            },
+            expires_at_ms: [(0, lease.expires_at_ms)].into(),
+        };
+        let command = in_session(session, &mut seq, command);
+        let ended = submit(ctx, &mut leader, command, session.is_some()).await;
+        if let Ended::Answered { applied: true } = ended {
+            leases.lock().unwrap().confirmed.push(lease);
+        }
+    }
+}
+
+/// Looks at one lease by itself or at all of them in one page, at any node.
+async fn look_loop(ctx: &ClientCtx, leases: &Mutex<Leases>) {
+    let mut rng = StdRng::seed_from_u64(ctx.seed);
+    while Instant::now() < ctx.end {
+        tokio::time::sleep(Duration::from_millis(rng.gen_range(0..30))).await;
+        let mut watched: Vec<Lease> = {
+            let leases = leases.lock().unwrap();
+            // Those of long ago are all gone.
+            let recent = leases.confirmed.iter().rev().take(100);
+            recent.cloned().collect()
+        };
+        if watched.is_empty() {
+            continue;
+        }
+        let mut node = ctx.ids[rng.gen_range(0..ctx.ids.len())];
+        let began_ms = wall_ms();
+        let found: Vec<bool> = if rng.gen_bool(0.5) {
+            let Some(page) = list(ctx, &mut node, "lease-").await else {
+                continue;
+            };
+            let held = |lease: &Lease| page.iter().any(|(key, _)| *key == lease.key);
+            watched.iter().map(held).collect()
+        } else {
+            watched = vec![watched.swap_remove(rng.gen_range(0..watched.len()))];
+            let Some(value) = read(ctx, &mut node, &watched[0].key).await else {
+                continue;
+            };
+            vec![value.is_some()]
+        };
+        let ended_ms = wall_ms();
+        let looks = watched.into_iter().zip(found).map(|(lease, found)| Look {
+            lease,
+            began_ms,
+            ended_ms,
+            found,
+        });
+        leases.lock().unwrap().looks.extend(looks);
+    }
+}
+
+/// Runs the workload, and returns what was seen and, for each node, how many keys it held long
+/// after the last had expired.
+async fn run_leases(seed: u64, plan: Plan) -> (Leases, Vec<u64>) {
+    let ids: Vec<NodeId> = (1..=plan.nodes).collect();
+    let cluster: Shared = Arc::new(tokio::sync::Mutex::new(TestCluster::start_simulated(
+        &ids,
+        plan.read_mode,
+        plan.snapshot_every,
+    )));
+    let end = Instant::now() + plan.duration;
+    let leases = Arc::new(Mutex::new(Leases::default()));
+    let clients: Vec<_> = (0..plan.clients)
+        .map(|id| {
+            let leases = leases.clone();
+            let ctx = ClientCtx {
+                id,
+                seed: seed.wrapping_mul(41).wrapping_add(id as u64 + 1),
+                cluster: cluster.clone(),
+                history: Arc::new(Mutex::new(History::new())),
+                ids: ids.clone(),
+                plan,
+                end,
+                with_session: id == 1,
+                follower_reads: Arc::new(AtomicUsize::new(0)),
+            };
+            tokio::spawn(async move {
+                if id < 2 {
+                    lease_loop(&ctx, &leases).await
+                } else {
+                    look_loop(&ctx, &leases).await
+                }
+            })
+        })
+        .collect();
+    nemesis(seed, cluster.clone(), ids.clone(), end).await;
+    for client in clients {
+        client.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let cluster = cluster.lock().await;
+    let left = ids.iter().map(|&id| cluster.snapshot(id).keys).collect();
+    let leases = std::mem::take(&mut *leases.lock().unwrap());
+    (leases, left)
+}
+
+/// A confirmed key is there until its time has come, whichever node is asked and whatever breaks;
+/// once it is gone it stays gone; and in the end every node has removed every key.
+#[test]
+fn keys_expire_on_every_node_never_early_and_never_come_back() {
+    let plan = Plan {
+        read_mode: ReadMode::AnyNode,
+        snapshot_every: 25,
+        ..Plan::default()
+    };
+    for seed in seeds(&[1, 2, 3]) {
+        let (leases, left) = on_simulated_time(seed, run_leases(seed, plan));
+        // When each lease was first known to be gone.
+        let mut gone: HashMap<&str, u64> = HashMap::new();
+        for look in leases.looks.iter().filter(|look| !look.found) {
+            let key = &look.lease.key;
+            assert!(
+                look.ended_ms >= look.lease.expires_at_ms,
+                "seed {seed}: {key} was gone {} ms early",
+                look.lease.expires_at_ms - look.ended_ms
+            );
+            let first = gone.entry(key).or_insert(look.ended_ms);
+            *first = look.ended_ms.min(*first);
+        }
+        let held = leases.looks.iter().filter(|look| look.found);
+        for look in held.clone() {
+            let key = look.lease.key.as_str();
+            assert!(
+                gone.get(key).is_none_or(|&at| look.began_ms <= at),
+                "seed {seed}: {key} came back"
+            );
+        }
+        assert_eq!(left, vec![0; left.len()], "seed {seed}: keys left per node");
+        let (held, gone) = (held.count(), gone.len());
+        println!("seed {seed}: {held} looks found a lease, {gone} leases seen to be gone");
+        assert!(held >= 100 && gone >= 20, "seed {seed}: {held}, {gone}");
     }
 }
 

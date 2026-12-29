@@ -67,6 +67,17 @@ fn snapshot() -> Vec<u8> {
         command: Box::new(Command::RegisterSession),
     };
     store.apply_entry(8, &timed);
+    let expiring = Command::ExpiringTransaction {
+        transaction: crate::Transaction {
+            checks: Vec::new(),
+            writes: vec![crate::Write {
+                key: "lease".into(),
+                value: Some(b"v".to_vec()),
+            }],
+        },
+        expires_at_ms: [(0, 1_700_000_005_000)].into(),
+    };
+    store.apply_entry(9, &expiring);
     encode_snapshot(&metadata(), &store).unwrap()
 }
 

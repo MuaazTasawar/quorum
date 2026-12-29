@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-924_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-956_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -63,6 +63,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Raft from scratch**: leader election with **pre-vote** and **check-quorum**, log replication with conflict-index backtracking, conflict-only truncation, the current-term-only commit rule, and a leader no-op on election.
 - **Linearizable reads** via the ReadIndex protocol (§6.4 of the dissertation): a leader proves it is still the leader with a heartbeat round before answering. Followers can answer linearizable reads too, after asking the leader for its commit index. Fast, possibly-stale local reads are an explicit opt-in.
 - **Transactions**: compare-and-set and writes to several keys that take effect together or not at all, retried safely inside a client session.
+- **Listing and expiry**: keys listed by prefix in order, each page one moment of the data; keys with a time to live, removed through the log so that no node ever differs about which keys exist.
 - **Membership changes** through the log: single-server add/remove, with new nodes catching up as non-voting **learners** before they count toward a majority.
 - **Log compaction**: automatic snapshots, log trimming, and streamed **InstallSnapshot** transfer to followers that fall behind the compacted prefix, all of it done off the event loop so the node keeps answering.
 - **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), a checksum on every record, torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
@@ -71,7 +72,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **924 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **956 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -108,6 +109,8 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Certificate reload | ✅ | Changed certificate, key and CA files used without a restart; unusable ones refused, the old ones stay |
 | Exactly-once writes (client sessions) | ✅ | `POST /sessions` + numbered writes; replicated, snapshotted, survive leader changes; the SDK resends unknown writes safely; idle sessions closed by log time (opt-in) |
 | Compare-and-set, multi-key transactions | ✅ | `POST /transactions`: checks (value, exists, absent) and up to 128 writes in one log entry; a retry in a session gets the first answer |
+| List keys by prefix | ✅ | `GET /kv?prefix=`: in byte order, a page at a time, linearizable like any read, from followers too |
+| Keys that expire | ✅ | `Quorum-Ttl-Ms` on a `PUT`, `ttl_ms` in a transaction; removed at the same log entry on every node |
 | Seeded simulation + linearizability checker | ✅ | 5 nodes on virtual time, random partitions / crashes / restarts; every client history checked |
 | Cross-platform chaos CLI | ✅ | Linux / macOS / Windows, local or Docker, any size; kill, pause, restart, partition; HTTPS `status` |
 | Benchmarks (`bench`) | ✅ | Load generator: throughput, p50-p99.9, failover time; [results](docs/benchmarks.md) |
@@ -193,6 +196,7 @@ quorum/
 │   │       ├── log_rewrite.rs  #   writes a trimmed log file while the node goes on
 │   │       ├── persistence.rs  #   facade: open / recover / snapshot / compact
 │   │       ├── kv_store.rs     #   Command {Put, Delete, Transaction, sessions, membership} + KvStore
+│   │       ├── listing.rs      #   one page of the keys with a prefix
 │   │       ├── transaction.rs  #   checks and writes that take effect together
 │   │       ├── keys.rs         #   key validation shared by server and SDK
 │   │       ├── base64.rs       #   strict RFC 4648 codec for value_b64, shared too
@@ -637,8 +641,10 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 ```
 
 `state` is the key-value data, since version 2 the client session table, since version 3 the state machine's clock and
-each session's time of last use, and since version 4 each session's refused transactions. Version 1 files still load (as no
-sessions), version 2 files as sessions with no time yet, and version 3 files as sessions with nothing refused.
+each session's time of last use, since version 4 each session's refused transactions, and since version 5 when each
+key expires. Version 1 files still load (as no
+sessions), version 2 files as sessions with no time yet, version 3 files as sessions with nothing refused, and version 4
+files as keys that do not expire.
 An unknown version, bad magic, truncation, a checksum mismatch or bytes left over after the state (a damaged version number) is an error, never "no snapshot". The snapshot is saved durably **first**, and only then is the WAL trimmed; an interrupted compaction is finished on the next start.
 
 ---
@@ -669,6 +675,7 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
 | Method | Path | Role needed* | Description |
 |---|---|---|---|
 | `GET` | `/kv/{key}` | read | Read a value (linearizable by default) |
+| `GET` | `/kv?prefix=user/` | read | List keys by prefix, in order, a page at a time |
 | `PUT` | `/kv/{key}` | write | Write a value. Replicated, committed, then applied before the response |
 | `DELETE` | `/kv/{key}` | write | Delete. Same commit path as `PUT` |
 | `POST` | `/transactions` | write | Several writes that take effect together, if every check holds |
@@ -691,6 +698,47 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
   - `PUT` with `Content-Type: application/json`: `{"value": "text"}` or `{"value_b64": "..."}` (exactly one).
   - `GET` returns JSON `{is_leader, answered, found, value, value_b64, leader_hint}`; `answered` is `true` whenever there is an answer, from the leader or (with `QUORUM_FOLLOWER_READS`) a follower, whose answers also carry the header `Quorum-Answered-By: follower`; `value` is `null` when the bytes are not UTF-8, `value_b64` is always exact. Send `Accept: application/octet-stream` to get the raw bytes.
 
+### Listing keys
+
+`GET /kv` lists keys in byte order. Every part of the query may be left out:
+
+| Query | Meaning |
+|---|---|
+| `prefix=user/` | Only keys that start with this |
+| `limit=100` | At most this many keys: 100 if left out, 1000 at most |
+| `after=user/42` | Only keys after this one: the `next` of the page before |
+| `values=false` | Keys only |
+
+```json
+{ "is_leader": true, "answered": true, "leader_hint": null, "next": "user/2",
+  "keys": [ { "key": "user/1", "value": "ada", "value_b64": "YWRh" },
+            { "key": "user/2", "value": "bob", "value_b64": "Ym9i", "expires_at_ms": 1767225600000 } ] }
+```
+
+`next` is `null` on the last page. A page also ends once it holds about 1 MiB, so it can be shorter than `limit`; only
+`next` says whether there is more. A listing is as current as a read of one key and is answered by followers too
+(`QUORUM_FOLLOWER_READS`). **A page is one moment**: a transaction shows in it as a whole or not at all. Writes may come
+between two pages.
+
+### Keys that expire
+
+A `PUT` with the header `Quorum-Ttl-Ms: 30000`, or a write in a transaction with `"ttl_ms": 30000`, makes a key that is
+deleted by itself after that time (1 second to 10 years). The last write decides: a new time to live starts again, a
+write without one keeps the key for good. With a check that the key does not exist this makes a lock that frees itself
+when its holder dies.
+
+The leader's clock decides when the time has come, and the leader then logs an entry that removes the key. So a key goes
+at the same place in the log on every node, whatever their clocks say, and no two reads disagree about it. What follows:
+
+- A key goes a little late, normally within a heartbeat and a round trip, and later while the cluster has no leader.
+- After a change of leader the time is off by as much as the two leaders' clocks differ. Keep the clocks in step (NTP), and
+  do not let anything rest on a key being there until the last moment: a holder of a lock should stop well before.
+- One entry removes at most 1000 keys, so many that expire at once do not stop the node.
+- A restored backup holds the keys it had, and those whose time has passed go at once.
+
+`quorum_keys`, `quorum_keys_expiring` and `quorum_keys_expired_total` are in `/metrics`. **Write the first key with a time
+to live only once every node runs a version that knows them.** An older node stops when it meets one.
+
 ### Transactions (compare-and-set, several keys at once)
 
 `POST /transactions` takes checks and writes. If every check holds, all the writes are made; otherwise none is:
@@ -701,15 +749,15 @@ Every node serves the same API on `QUORUM_METRICS_ADDR` (default `:8000`; `18001
 ```
 
 - A **check** gives a key and one of `value` / `value_b64` (it holds exactly this) and `exists` (`true` or `false`). `checks` may be left out.
-- A **write** gives a key and one of `value` / `value_b64` and `"delete": true`. Each key can be written once.
+- A **write** gives a key and one of `value` / `value_b64` and `"delete": true`. Each key can be written once. With a value it may have a `ttl_ms`, see [Keys that expire](#keys-that-expire).
 - Compare-and-set is one check and one write of the same key.
 - When a check fails the answer is `409` with `failed_check` (its position, from 0) and `key`. Read the keys again and decide anew.
 - At most 128 checks and writes together, and `QUORUM_MAX_VALUE_BYTES` for all keys and values together, compared ones included.
 
 A transaction is one log entry, applied in one step. Its checks are made at its place in the log, so every node decides the
 same and no other write comes between a check and the writes. No read ever sees some of the writes without the others.
-Reading several keys takes several requests, though, and a transaction may be made between two of them: check every key the
-decision rests on. A check compares values, so it does not notice one that changed and changed back; where that matters,
+Reading several keys takes several requests, unless they share a prefix and fit in one page, and a transaction may be made
+between two of them: check every key the decision rests on. A check compares values, so it does not notice one that changed and changed back; where that matters,
 keep a counter in the value.
 
 **Use a session for transactions with checks.** If the answer is lost outside one, sending the transaction again can say
@@ -814,9 +862,13 @@ curl -s localhost:18005/kv/demo
 curl -s -X PUT localhost:18005/kv/blob --data-binary @photo.jpg -H 'content-type: application/octet-stream'
 curl -s localhost:18005/kv/blob -H 'accept: application/octet-stream' -o copy.jpg
 curl -s -X DELETE localhost:18005/kv/demo
-# take a lock, if nobody holds it
+# the first ten keys that start with "d"
+curl -s 'localhost:18005/kv?prefix=d&limit=10'
+# a key that is gone after a minute
+curl -s -X PUT localhost:18005/kv/session-1 --data 'x' -H 'content-type: application/octet-stream' -H 'quorum-ttl-ms: 60000'
+# take a lock for 30 seconds, if nobody holds it
 curl -s -X POST localhost:18005/transactions -H 'content-type: application/json' \
-  -d '{"checks":[{"key":"lock","exists":false}],"writes":[{"key":"lock","value":"me"}]}'
+  -d '{"checks":[{"key":"lock","exists":false}],"writes":[{"key":"lock","value":"me","ttl_ms":30000}]}'
 ```
 
 </details>
@@ -896,7 +948,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **924 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **956 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -976,6 +1028,7 @@ docker compose ps
 ```rust
 use client::{ClientConfig, Committed, QuorumClient, Transaction};
 use std::collections::HashMap;
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1006,6 +1059,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Committed::Conflict { key } = db.commit(transfer).await? {
         println!("nothing was written, because of {key}");
     }
+    db.put_expiring("online/ada", "1", Duration::from_secs(30)).await?;
+    for entry in db.list("online/").await? {
+        println!("{} is online", entry.key);
+    }
     println!("members: {:?}", db.members().await?);
     Ok(())
 }
@@ -1021,6 +1078,8 @@ A runnable tour lives in [`crates/client/examples/smoke.rs`](crates/client/examp
 | Retries | `503` busy is retried with exponential backoff and jitter (`initial_backoff` 50 ms, `max_backoff` 2 s, `Retry-After` honoured), up to `max_attempts` (5) |
 | Sessions | `open_session()` numbers every later `put`, `delete` and `commit`; a write whose outcome is unknown is then resent and applied once. `ClientError::SessionExpired` if the cluster evicted the session |
 | Transactions | `commit` and `compare_and_set`. A check that does not hold is an answer (`Committed::Conflict`, `false`), not an error. Outside a session a transaction with checks is never resent, whatever `retry_unknown_writes` says |
+| Listing | `list(prefix)` reads every page, `list_page` one. Read from any node like `get` with `read_from_any_node` |
+| Expiry | `put_expiring`, also in a `Transaction`. A time to live the server would refuse is `ClientError::InvalidTtl` and nothing is sent |
 | Unknown outcomes | Without a session, a write whose outcome is unknown is **not** replayed (it could overwrite a newer write) and returns `ClientError::OutcomeUnknown`; `retry_unknown_writes: true` opts in. Running out of retries after a possibly applied copy is still `OutcomeUnknown`, never "nothing applied" |
 | Reads | Go to the leader. `read_from_any_node: true` spreads them over all nodes (started with `QUORUM_FOLLOWER_READS=true`); a node that does not answer one is left out for 5 s and the read goes to the leader |
 | Keys | Validated with the server's own rules and percent-encoded |
@@ -1212,7 +1271,7 @@ Plus `crates/client/tests/behaviour_test.rs` (the SDK against scripted fake serv
 [`simulation_test.rs`](crates/node/tests/simulation_test.rs) runs a five-node cluster on **virtual time** (tokio's
 paused clock jumps straight to the next timer whenever every task is waiting), so ten seconds of cluster life take
 seconds of real time. Four clients read, write, compare-and-set and delete three keys, one of them inside a client session that resends
-writes with an unknown outcome. A fault injector heals, isolates, partitions, crashes and restarts nodes every
+writes with an unknown outcome. Now and then one lists all three at once, which is checked as a read of each. A fault injector heals, isolates, partitions, crashes and restarts nodes every
 200-900 ms (at most two of five down).
 
 Every operation is recorded with its invocation and its answer. Afterwards
@@ -1222,7 +1281,10 @@ instant inside its own window. A write that never got a definite answer may land
 
 A second workload moves money between four accounts under the same faults, each transfer one transaction that also writes a
 receipt. At the end the balances must be exactly what the receipts add up to, every confirmed transfer must have its
-receipt, and no refused one may.
+receipt, and no refused one may. All the while a client lists the accounts, and every page must add up to the same total.
+
+A third writes keys that expire after one to three seconds and looks at them on every node. No confirmed key may be gone
+before its time, none may come back, and in the end no node may hold any.
 
 The fault schedule, the workload and every election timeout come from one seed (raft-core reads time and randomness
 through [`clock.rs`](crates/raft-core/src/clock.rs), which the test points at the virtual clock and a seeded
@@ -1314,8 +1376,9 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, a certificate from the cluster CA is accepted as the node it names; whoever holds the CA key can make one for any node.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Without `QUORUM_SESSION_TIMEOUT_SECS` an idle session stays until 50,000 newer ones push it out; with it, a client idle for longer than the limit finds its session closed and must open a new one.
-- **The current snapshot format (4) is not read by older builds**: upgrade every node before snapshots are sent between them.
-- **Transactions compare values, not versions**, and there is no way yet to read several keys at one instant.
+- **The current snapshot format (5) is not read by older builds**: upgrade every node before snapshots are sent between them.
+- **Transactions compare values, not versions**, and several keys are read at one instant only if they fit in one page of a listing.
+- **Expiry follows the leader's clock.** A leader whose clock is ahead removes keys that much too early.
 - **The state must fit in memory**, and a node installing a snapshot holds the old and the new state for a moment. Snapshot files are sent and received through the disk, but at most 1 GiB is accepted, a limit older builds also apply.
 - **A member on a slow link needs matching timing.** Heartbeats queue behind the log entries sent to it: if one message of `QUORUM_MAX_APPEND_BYTES` takes longer than the election timeout to arrive, the member starts elections. Lower the message size or raise `QUORUM_ELECTION_TIMEOUT_MS`.
 - **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
@@ -1365,6 +1428,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Tried on five machines in three data centres: power loss, a lost data centre, network cuts, rolling restarts
 - [x] Backup of a running cluster and restore into a new one
 - [x] Compare-and-set and transactions over several keys
+- [x] Keys listed by prefix, and keys that expire
 - [x] Every file tested against damage, a full disk tried in CI, dependencies checked for known vulnerabilities
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
@@ -1396,7 +1460,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **924** |
+| Tests | **956** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

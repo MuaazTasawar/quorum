@@ -2,7 +2,7 @@ use crate::checksum::{crc32, Crc32};
 use crate::kv_store::{ClientSession, FrozenState, KvStore};
 use raft_core::Membership;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -29,7 +29,9 @@ const MAGIC: [u8; 4] = *b"QSNP";
 ///
 /// Version 4 added each session's refused transactions. Version 3 files are read as sessions
 /// without any, which is what they had.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+///
+/// Version 5 added to each value when it expires. Version 4 files are read as values that do not.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
 
 /// The oldest snapshot format this build still reads.
 const OLDEST_READABLE_VERSION: u32 = 1;
@@ -75,7 +77,7 @@ struct SnapshotPayloadV1 {
 
 #[derive(Deserialize)]
 struct KvStoreV1 {
-    data: HashMap<String, Vec<u8>>,
+    data: BTreeMap<String, Vec<u8>>,
 }
 
 /// A version 2 payload: sessions without times, no clock.
@@ -87,7 +89,7 @@ struct SnapshotPayloadV2 {
 
 #[derive(Deserialize)]
 struct KvStoreV2 {
-    data: HashMap<String, Vec<u8>>,
+    data: BTreeMap<String, Vec<u8>>,
     sessions: BTreeMap<u64, ClientSessionV2>,
 }
 
@@ -107,7 +109,7 @@ struct SnapshotPayloadV3 {
 
 #[derive(Deserialize)]
 struct KvStoreV3 {
-    data: HashMap<String, Vec<u8>>,
+    data: BTreeMap<String, Vec<u8>>,
     sessions: BTreeMap<u64, ClientSessionV3>,
     clock_ms: u64,
 }
@@ -118,6 +120,20 @@ struct ClientSessionV3 {
     applied: BTreeSet<u64>,
     last_used: u64,
     last_active_ms: Option<u64>,
+}
+
+/// A version 4 payload: values without an expiry.
+#[derive(Deserialize)]
+struct SnapshotPayloadV4 {
+    metadata: SnapshotMetadata,
+    state: KvStoreV4,
+}
+
+#[derive(Deserialize)]
+struct KvStoreV4 {
+    data: BTreeMap<String, Vec<u8>>,
+    sessions: BTreeMap<u64, Arc<ClientSession>>,
+    clock_ms: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -490,6 +506,18 @@ fn decode_state(
                 KvStore::from_parts(decoded.state.data, sessions, decoded.state.clock_ms),
             ))
         }
+        4 => {
+            let decoded: SnapshotPayloadV4 = read_value(reader, len)?;
+            let KvStoreV4 {
+                data,
+                sessions,
+                clock_ms,
+            } = decoded.state;
+            Ok((
+                decoded.metadata,
+                KvStore::from_parts(data, sessions, clock_ms),
+            ))
+        }
         _ => {
             let decoded: SnapshotPayload = read_value(reader, len)?;
             Ok((decoded.metadata, decoded.state))
@@ -529,6 +557,7 @@ mod tests {
     use super::*;
     use crate::kv_store::{ApplyOutcome, Command};
     use crate::transaction::{Check, Expected, Transaction, Write};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -886,6 +915,75 @@ mod tests {
             })
         );
         assert_eq!(store.session(5).unwrap().last_active_ms, None);
+    }
+
+    /// A snapshot written before keys could expire: the version 4 layout, built by hand.
+    #[test]
+    fn a_version_4_snapshot_loads_with_keys_that_do_not_expire() {
+        type SessionV4 = (u64, BTreeSet<u64>, u64, Option<u64>, BTreeMap<u64, u32>);
+        #[derive(Serialize)]
+        struct V4<'a> {
+            metadata: &'a SnapshotMetadata,
+            data: HashMap<String, Vec<u8>>,
+            sessions: BTreeMap<u64, SessionV4>,
+            clock_ms: u64,
+        }
+        let refused = BTreeMap::from([(4, 1)]);
+        let payload = bincode::serialize(&V4 {
+            metadata: &metadata(9, 3),
+            data: HashMap::from([
+                ("alpha".to_string(), b"1".to_vec()),
+                ("beta".to_string(), b"2".to_vec()),
+            ]),
+            sessions: BTreeMap::from([(
+                4,
+                (2, BTreeSet::from([2, 3]), 8, Some(1_000), refused.clone()),
+            )]),
+            clock_ms: 2_000,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&crc32(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+
+        let (loaded, store) = decode_snapshot(&bytes).unwrap();
+        assert_eq!(loaded, metadata(9, 3));
+        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.get("beta"), Some(&b"2".to_vec()));
+        assert_eq!((store.clock_ms(), store.expiring_count()), (2_000, 0));
+        assert_eq!(store.session(4).unwrap().refused, refused);
+    }
+
+    #[test]
+    fn when_keys_expire_is_in_the_snapshot() {
+        let mut store = state();
+        let expiring = |key: &str| Command::ExpiringTransaction {
+            transaction: crate::Transaction {
+                checks: Vec::new(),
+                writes: vec![crate::Write {
+                    key: key.into(),
+                    value: Some(b"v".to_vec()),
+                }],
+            },
+            expires_at_ms: BTreeMap::from([(0, 5_000)]),
+        };
+        store.apply(&expiring("lease"));
+        let frozen = store.freeze();
+        store.apply(&expiring("later"));
+        let dir = TestDir::new();
+        PreparedSnapshot::write(&dir.path(), &metadata(9, 3), &frozen)
+            .unwrap()
+            .adopt(&dir.path())
+            .unwrap();
+        let (_, mut loaded) = load_snapshot(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.next_expiry_ms(), Some(5_000));
+        assert_eq!(loaded.expiring_count(), 1);
+        loaded.apply(&Command::ExpireKeys { now_ms: 5_000 });
+        assert_eq!(loaded.get("lease"), None);
+        assert_eq!(loaded.len(), 2);
     }
 
     #[test]

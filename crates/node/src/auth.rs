@@ -238,7 +238,7 @@ impl Auth {
             // Nothing sensitive: a 404, and the static dashboard page.
             "unmatched" | "/dashboard" => None,
             "/health" | "/metrics" | "/ws" => self.protect_observability.then_some(Role::Read),
-            "/kv/{key}" => Some(if method == Method::GET || method == Method::HEAD {
+            "/kv" | "/kv/{key}" => Some(if method == Method::GET || method == Method::HEAD {
                 Role::Read
             } else {
                 Role::Write
@@ -392,6 +392,8 @@ mod tests {
         let need = |route, method| a.required_role(route, &method);
         assert_eq!(need("/kv/{key}", Method::GET), Some(Role::Read));
         assert_eq!(need("/kv/{key}", Method::HEAD), Some(Role::Read));
+        assert_eq!(need("/kv", Method::GET), Some(Role::Read));
+        assert_eq!(need("/kv", Method::DELETE), Some(Role::Write));
         assert_eq!(need("/kv/{key}", Method::PUT), Some(Role::Write));
         assert_eq!(need("/kv/{key}", Method::DELETE), Some(Role::Write));
         // Any other method on a key is treated as a change, not a read.

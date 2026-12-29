@@ -58,7 +58,7 @@ async fn query_rejected_when_not_leader() {
     let mut cluster = build_cluster(&dir, &[]);
     let (respond_to, receiver) = oneshot::channel();
     cluster.handle_client_query(ClientQuery {
-        key: "k".into(),
+        read: Read::Key("k".into()),
         respond_to,
     });
     let result = receiver.await.unwrap();
@@ -81,7 +81,7 @@ async fn leader_answers_query_from_applied_state() {
 
     let (respond_to, receiver) = oneshot::channel();
     cluster.handle_client_query(ClientQuery {
-        key: "k".into(),
+        read: Read::Key("k".into()),
         respond_to,
     });
     // A read is parked until leadership is proven. A single node needs no peers

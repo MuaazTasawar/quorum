@@ -10,7 +10,7 @@ of three roles, each allowed everything the one before it is:
 
 | Role | May do |
 |---|---|
-| `read` | read keys (`GET /kv/{key}`) |
+| `read` | read and list keys (`GET /kv/{key}`, `GET /kv`) |
 | `write` | read, write and delete keys (`PUT`, `DELETE /kv/{key}`, `POST /transactions`) |
 | `admin` | all of the above, change the membership (`/admin/members...`), and download everything (`/admin/backup`) |
 

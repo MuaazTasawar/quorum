@@ -13,7 +13,7 @@ pub mod linearizability;
 
 use node::cluster::{
     AdminResult, ClientAdmin, ClientCommand, ClientCommandResult, ClientQuery, Cluster,
-    ClusterHandle, ClusterSnapshot, MembershipChange, PeerConnector, QueryResult,
+    ClusterHandle, ClusterSnapshot, MembershipChange, PeerConnector, QueryResult, Read,
 };
 use node::config::{
     Limits, NodeConfig, ReadMode, DEFAULT_CATCH_UP_TIMEOUT, DEFAULT_SNAPSHOT_CHUNK_BYTES,
@@ -758,15 +758,17 @@ impl TestCluster {
     /// Queues a read of `key` at node `id` without waiting; `None` if the node is down or
     /// its queue is full.
     pub fn try_query(&self, id: NodeId, key: &str) -> Option<oneshot::Receiver<QueryResult>> {
+        self.try_read(id, Read::Key(key.to_string()))
+    }
+
+    /// The same for any kind of read.
+    pub fn try_read(&self, id: NodeId, read: Read) -> Option<oneshot::Receiver<QueryResult>> {
         let (respond_to, receiver) = oneshot::channel();
         self.nodes
             .get(&id)?
             .handle
             .query_tx
-            .try_send(ClientQuery {
-                key: key.to_string(),
-                respond_to,
-            })
+            .try_send(ClientQuery { read, respond_to })
             .ok()?;
         Some(receiver)
     }
@@ -807,7 +809,7 @@ impl TestCluster {
             .handle
             .query_tx
             .send(ClientQuery {
-                key: key.to_string(),
+                read: Read::Key(key.to_string()),
                 respond_to,
             })
             .await

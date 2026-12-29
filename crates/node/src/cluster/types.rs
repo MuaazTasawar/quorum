@@ -53,8 +53,17 @@ pub enum ClientCommandResult {
 /// has been cut off therefore cannot return a stale value; it answers "not the
 /// leader" instead. `ReadMode::Local` skips the proof for speed.
 pub struct ClientQuery {
-    pub key: String,
+    pub read: Read,
     pub respond_to: oneshot::Sender<QueryResult>,
+}
+
+/// What a read asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Read {
+    /// The value of one key.
+    Key(String),
+    /// A page of the keys that start with a prefix.
+    Keys(storage::Listing),
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +71,12 @@ pub enum QueryResult {
     Value(Option<Vec<u8>>),
     /// The same answer, just as current, from a node that is not the leader.
     FollowerValue(Option<Vec<u8>>),
+    /// The page of keys that was asked for. `from_follower`: from a node that is not the leader,
+    /// and just as current.
+    Page {
+        page: storage::Page,
+        from_follower: bool,
+    },
     NotLeader {
         leader_hint: Option<NodeId>,
     },
@@ -195,6 +210,12 @@ pub struct ClusterSnapshot {
     pub client_sessions: u64,
     /// Client sessions this node's state machine closed for being idle since it started.
     pub client_sessions_expired: u64,
+    /// Keys in this node's state machine.
+    pub keys: u64,
+    /// How many of them expire some day.
+    pub keys_expiring: u64,
+    /// Keys this node's state machine removed for having expired, since it started.
+    pub keys_expired: u64,
     /// Reads this node has answered while it was not the leader, since it started.
     pub follower_reads: u64,
 }

@@ -2,24 +2,27 @@ use crate::auth::{Auth, Decision};
 use crate::backup_stream;
 use crate::cluster::{
     AdminResult, BackupReply, ClientAdmin, ClientBackup, ClientCommand, ClientCommandResult,
-    ClientQuery, ClusterHandle, ClusterSnapshot, MembershipChange, QueryResult,
+    ClientQuery, ClusterHandle, ClusterSnapshot, MembershipChange, QueryResult, Read,
 };
 use crate::errors::AppError;
 use crate::metrics::HttpMetrics;
 use crate::tls_reload::CertificateStatus;
 use axum::body::Bytes;
-use axum::extract::rejection::{BytesRejection, PathRejection};
+use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage::{base64, Check, Command, Expected, Transaction, Write, MAX_TRANSACTION_OPERATIONS};
+use storage::{
+    base64, Check, Command, Expected, Listing, Page, Transaction, Write, MAX_TRANSACTION_OPERATIONS,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How many times longer than an ordinary request a membership change may take.
@@ -114,6 +117,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/dashboard", get(dashboard))
+        .route("/kv", get(list_keys))
         .route("/kv/{key}", get(get_key))
         .route("/kv/{key}", put(put_key))
         .route("/kv/{key}", delete(delete_key))
@@ -338,7 +342,8 @@ async fn get_key(
         .is_some_and(|accept| accept.split(',').any(|part| media_type(part) == RAW));
 
     let (respond_to, receiver) = oneshot::channel();
-    enqueue(&state.query_tx, ClientQuery { key, respond_to })?;
+    let read = Read::Key(key);
+    enqueue(&state.query_tx, ClientQuery { read, respond_to })?;
 
     match await_reply(receiver, state.request_timeout, false).await? {
         QueryResult::Value(value) => read_answer(value, wants_raw, true),
@@ -362,6 +367,116 @@ async fn get_key(
         })
         .into_response()),
         QueryResult::Overloaded => Err(AppError::Overloaded),
+        QueryResult::Page { .. } => unreachable!("one key was asked for"),
+    }
+}
+
+/// Keys in a page of `GET /kv` if the request does not say, and the most it may ask for.
+const DEFAULT_PAGE_KEYS: usize = 100;
+const MAX_PAGE_KEYS: usize = 1000;
+/// About how many bytes of keys and values one page holds. The node does nothing else while it
+/// copies them.
+const MAX_PAGE_BYTES: usize = 1 << 20;
+
+/// The query of `GET /kv`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    #[serde(default)]
+    prefix: String,
+    after: Option<String>,
+    limit: Option<usize>,
+    /// `false` leaves the values out.
+    values: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ListedKeyBody {
+    key: String,
+    /// The value as text, when it is valid UTF-8; `value_b64` always has the exact bytes. Both
+    /// are left out if the request asked for keys only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_ms: Option<u64>,
+}
+
+/// The same fields as an answer to a read of one key, with a page of keys in place of the value.
+#[derive(Serialize)]
+struct ListResponse {
+    is_leader: bool,
+    answered: bool,
+    keys: Vec<ListedKeyBody>,
+    /// Send this as `after` to get the next page; `null` if this is the last.
+    next: Option<String>,
+    leader_hint: Option<u32>,
+}
+
+fn list_answer(page: Page, is_leader: bool) -> ListResponse {
+    let next = page.entries.last().filter(|_| page.more);
+    ListResponse {
+        is_leader,
+        answered: true,
+        next: next.map(|last| last.key.clone()),
+        keys: page
+            .entries
+            .into_iter()
+            .map(|entry| ListedKeyBody {
+                key: entry.key,
+                value_b64: entry.value.as_deref().map(base64::encode),
+                value: entry.value.and_then(|bytes| String::from_utf8(bytes).ok()),
+                expires_at_ms: entry.expires_at_ms,
+            })
+            .collect(),
+        leader_hint: None,
+    }
+}
+
+/// Lists the keys that start with a prefix, in order, a page at a time.
+async fn list_keys(
+    State(state): State<AppState>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Response, AppError> {
+    let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE_KEYS);
+    if !(1..=MAX_PAGE_KEYS).contains(&limit) {
+        return Err(AppError::BadRequest(format!(
+            "limit must be between 1 and {MAX_PAGE_KEYS}, got {limit}"
+        )));
+    }
+    let read = Read::Keys(Listing {
+        prefix: query.prefix,
+        after: query.after,
+        limit,
+        max_bytes: MAX_PAGE_BYTES,
+        values: query.values.unwrap_or(true),
+    });
+    let (respond_to, receiver) = oneshot::channel();
+    enqueue(&state.query_tx, ClientQuery { read, respond_to })?;
+
+    match await_reply(receiver, state.request_timeout, false).await? {
+        QueryResult::Page {
+            page,
+            from_follower: false,
+        } => Ok(Json(list_answer(page, true)).into_response()),
+        QueryResult::Page { page, .. } => {
+            let from = [(ANSWERED_BY, HeaderValue::from_static("follower"))];
+            Ok((from, Json(list_answer(page, false))).into_response())
+        }
+        QueryResult::NotLeader { leader_hint } => Ok(Json(ListResponse {
+            is_leader: false,
+            answered: false,
+            keys: Vec::new(),
+            next: None,
+            leader_hint,
+        })
+        .into_response()),
+        QueryResult::Overloaded => Err(AppError::Overloaded),
+        QueryResult::Value(_) | QueryResult::FollowerValue(_) => {
+            unreachable!("a page was asked for")
+        }
     }
 }
 
@@ -395,6 +510,41 @@ pub const SEQ_HEADER: &str = "quorum-seq";
 /// The header giving the lowest number the client has not yet had an answer for. Every
 /// write below it is settled, so the cluster may forget it. Defaults to 1.
 pub const FIRST_UNANSWERED_HEADER: &str = "quorum-first-unanswered";
+
+/// The header that makes a key expire: after how many milliseconds. Without it the key stays until
+/// it is deleted, whatever an earlier write to it said.
+pub const TTL_HEADER: &str = "quorum-ttl-ms";
+
+/// How long the key a PUT writes is to live, from its headers.
+fn ttl_ms(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
+    let Some(value) = headers.get(TTL_HEADER) else {
+        return Ok(None);
+    };
+    let ttl_ms = value
+        .to_str()
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            AppError::BadRequest(format!("{TTL_HEADER} must be a number of milliseconds"))
+        })?;
+    storage::validate_ttl_ms(ttl_ms).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Some(ttl_ms))
+}
+
+/// The command for a transaction, some of whose writes expire: by position, after how many
+/// milliseconds from now on this node's clock. Only the leader's clock ever counts: any other
+/// node refuses the write.
+fn transaction_command(transaction: Transaction, ttls: BTreeMap<u32, u64>) -> Command {
+    if ttls.is_empty() {
+        return Command::Transaction(transaction);
+    }
+    let now_ms = raft_core::clock::wall_ms();
+    let expires = |(position, ttl_ms)| (position, now_ms.saturating_add(ttl_ms));
+    Command::ExpiringTransaction {
+        transaction,
+        expires_at_ms: ttls.into_iter().map(expires).collect(),
+    }
+}
 
 /// A write's session, from its headers: `None` for a write outside any session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,12 +598,8 @@ fn timed(command: Command, session_timeout: Option<Duration>) -> Command {
     let Some(timeout) = session_timeout else {
         return command;
     };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
     Command::Timed {
-        now_ms,
+        now_ms: raft_core::clock::wall_ms(),
         idle_timeout_ms: timeout.as_millis() as u64,
         command: Box::new(command),
     }
@@ -601,7 +747,8 @@ struct CheckBody {
     exists: Option<bool>,
 }
 
-/// A write in a transaction: the key and exactly one of its new value and `"delete": true`.
+/// A write in a transaction: the key and exactly one of its new value and `"delete": true`. A
+/// new value may come with the time after which the key expires.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TransactionWriteBody {
@@ -610,6 +757,7 @@ struct TransactionWriteBody {
     value_b64: Option<String>,
     #[serde(default)]
     delete: bool,
+    ttl_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -620,10 +768,12 @@ struct TransactionBody {
     writes: Vec<TransactionWriteBody>,
 }
 
-fn parse_transaction(body: &[u8]) -> Result<Transaction, AppError> {
+/// The transaction, and which of its writes expire: by position, after how many milliseconds.
+fn parse_transaction(body: &[u8]) -> Result<(Transaction, BTreeMap<u32, u64>), AppError> {
     let parsed: TransactionBody = serde_json::from_slice(body)
         .map_err(|e| AppError::BadRequest(format!("the request body is not valid: {e}")))?;
     let mut transaction = Transaction::default();
+    let mut ttls = BTreeMap::new();
     for check in parsed.checks {
         let expected = match (json_value(check.value, check.value_b64)?, check.exists) {
             (Some(value), None) => Expected::Value(value),
@@ -641,13 +791,23 @@ fn parse_transaction(body: &[u8]) -> Result<Transaction, AppError> {
             expected,
         });
     }
-    for write in parsed.writes {
+    for (position, write) in (0u32..).zip(parsed.writes) {
         let value = json_value(write.value, write.value_b64)?;
         if value.is_some() == write.delete {
             return Err(AppError::BadRequest(format!(
                 "the write to key {:?} needs exactly one of value, value_b64 and \"delete\": true",
                 write.key
             )));
+        }
+        if let Some(ttl_ms) = write.ttl_ms {
+            if write.delete {
+                return Err(AppError::BadRequest(format!(
+                    "the write to key {:?} deletes it, so it cannot have a ttl_ms",
+                    write.key
+                )));
+            }
+            storage::validate_ttl_ms(ttl_ms).map_err(|e| AppError::BadRequest(e.to_string()))?;
+            ttls.insert(position, ttl_ms);
         }
         transaction.writes.push(Write {
             key: write.key,
@@ -657,7 +817,7 @@ fn parse_transaction(body: &[u8]) -> Result<Transaction, AppError> {
     transaction
         .validate()
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
-    Ok(transaction)
+    Ok((transaction, ttls))
 }
 
 /// Makes several writes that take effect together, if every check holds.
@@ -674,7 +834,7 @@ async fn commit_transaction(
     if !is_json {
         return Err(AppError::TransactionNotJson);
     }
-    let transaction = parse_transaction(&received(body, state.max_value_bytes)?)?;
+    let (transaction, ttls) = parse_transaction(&received(body, state.max_value_bytes)?)?;
     if transaction.size() > state.max_value_bytes {
         return Err(AppError::ValueTooLarge {
             detail: format!(
@@ -685,7 +845,7 @@ async fn commit_transaction(
         });
     }
     let checked: Vec<String> = transaction.checks.iter().map(|c| c.key.clone()).collect();
-    let command = in_session(Command::Transaction(transaction), tag);
+    let command = in_session(transaction_command(transaction, ttls), tag);
     submit_write(&state, stamped(command, tag, state.session_timeout))
         .await
         .map_err(|error| match error {
@@ -708,6 +868,7 @@ async fn put_key(
 ) -> Result<Json<WriteResponse>, AppError> {
     let key = checked_key(path)?;
     let tag = session_tag(&headers)?;
+    let ttl_ms = ttl_ms(&headers)?;
     let body = received(body, state.max_value_bytes)?;
     let value = put_value(&headers, &body)?;
     if value.len() > state.max_value_bytes {
@@ -719,7 +880,21 @@ async fn put_key(
             ),
         });
     }
-    let command = in_session(Command::Put { key, value }, tag);
+    let command = match ttl_ms {
+        None => Command::Put { key, value },
+        Some(ttl_ms) => {
+            let write = Write {
+                key,
+                value: Some(value),
+            };
+            let transaction = Transaction {
+                checks: Vec::new(),
+                writes: vec![write],
+            };
+            transaction_command(transaction, BTreeMap::from([(0, ttl_ms)]))
+        }
+    };
+    let command = in_session(command, tag);
     submit_write(&state, stamped(command, tag, state.session_timeout)).await
 }
 

@@ -711,6 +711,25 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - An older node stops at a transaction in the log: every node must run this version before the first one is sent (Phase 61).
 - The base64 codec moved from node to storage, so that the client uses the same one.
 
+## Phase 59 (done): list by prefix, keys that expire (956 tests, 961 on Linux)
+- KvStore.data is a BTreeMap<String, Stored { value, expires_at_ms (0 = never) }> (was a HashMap); the changes kept while frozen
+  too. storage/src/listing.rs merges the two for one page. Snapshot format 5; versions 1 to 4 still load.
+- GET /kv?prefix&after&limit&values. ClientQuery { read: Read::Key | Read::Keys(Listing) }, QueryResult::Page { page,
+  from_follower }: same ReadIndex path as a read of one key. A page: at most 1000 keys and about 1 MiB, at least one key.
+- Expiry: the accepting node turns the ttl into an absolute time (raft_core::clock::wall_ms, virtual in simulations).
+  Command::ExpiringTransaction { transaction, expires_at_ms: position -> time } (9), also for a PUT with Quorum-Ttl-Ms;
+  Command::Transaction is unchanged so Phase 58 logs stay readable. Command::ExpireKeys { now_ms } (10) removes at most 1000,
+  soonest first. A key exists until that entry is applied: no node ever compares a key's time with its own clock.
+- node/src/cluster/expiry.rs: the leader logs ExpireKeys at a heartbeat if a key is due, one at a time, not before its no-op is
+  applied, not during a handover; if one entry was not enough it goes on as soon as that is applied.
+- KvStore.expiring: BTreeSet (time, key), rebuilt from the data on load, not in snapshots.
+- ExpireKeys does not move clock_ms: that would use up the once-a-second sweep for idle sessions.
+- Client: list, list_page, put_expiring, Transaction::put_expiring.
+- simulation_test: listings in the workload (checked as a read of each key), an auditor that adds up all accounts in one page,
+  and keys_expire_on_every_node_never_early_and_never_come_back.
+- Measured with a million keys: a get or put costs about 0.6 us more than with the hash map, a page of 1000 keys takes 0.09 ms,
+  an entry that expires 1000 keys 0.6 ms. Mutation: all caught.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -735,7 +754,8 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 56 five real machines in three data centres (done)
 57 backup and restore (done)
 58 compare-and-set, multi-key writes (done)
-59 list by prefix, key expiry | 60 data larger than memory (and off bincode) | 61 safe upgrades, version policy
+59 list by prefix, key expiry (done)
+60 data larger than memory (and off bincode) | 61 safe upgrades, version policy
 62 48-hour endurance test | 63 v1.0 release
 
 ## How we work

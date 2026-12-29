@@ -1,7 +1,8 @@
+use crate::listing::{self, Listing, Page, Stored};
 use crate::transaction::Transaction;
 use raft_core::{ConfigChange, NodeId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The most client sessions the state machine keeps. Registering one more evicts the session
@@ -16,6 +17,10 @@ pub const MAX_UNACKNOWLEDGED_PER_SESSION: usize = 4096;
 /// Idle sessions are looked for at most once per this much log time, so that 50,000 sessions
 /// are not walked through for every write.
 pub const SESSION_SWEEP_EVERY_MS: u64 = 1000;
+
+/// The most keys one [`Command::ExpireKeys`] removes. Applying it is one step during which the
+/// node does nothing else, however many keys expire at the same moment.
+pub const MAX_EXPIRED_PER_ENTRY: usize = 1000;
 
 /// The actual command a client issues, encoded into `LogEntry.command` bytes
 /// at the raft-core layer. raft-core never inspects these - it only ever sees
@@ -77,6 +82,19 @@ pub enum Command {
     },
     /// Checks and writes that take effect together or not at all.
     Transaction(Transaction),
+    /// The same, for a transaction some of whose writes expire: by position in its writes, when
+    /// (milliseconds since the Unix epoch, on the clock of the node that accepted it).
+    ExpiringTransaction {
+        transaction: Transaction,
+        expires_at_ms: BTreeMap<u32, u64>,
+    },
+    /// Removes the keys that expired by `now_ms`, the time on the leader's clock, longest expired
+    /// first and at most [`MAX_EXPIRED_PER_ENTRY`]. A key is there until such an entry is
+    /// applied, whatever a node's own clock says, so it goes at the same place in the log on
+    /// every node.
+    ExpireKeys {
+        now_ms: u64,
+    },
 }
 
 /// What applying one log entry did.
@@ -141,7 +159,9 @@ impl Command {
             | Command::RegisterSession
             | Command::Session { .. }
             | Command::Timed { .. }
-            | Command::Transaction(_) => None,
+            | Command::Transaction(_)
+            | Command::ExpiringTransaction { .. }
+            | Command::ExpireKeys { .. } => None,
         }
     }
 
@@ -171,9 +191,12 @@ impl Command {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(from = "StateOwned")]
 pub struct KvStore {
-    data: Arc<HashMap<String, Vec<u8>>>,
+    /// In key order, so that keys can be listed by prefix.
+    data: Arc<BTreeMap<String, Stored>>,
     /// While frozen: the keys written (`Some`) or deleted (`None`) since.
-    changes: Option<HashMap<String, Option<Vec<u8>>>>,
+    changes: Option<BTreeMap<String, Option<Stored>>>,
+    /// Every key that expires, soonest first. Follows from the data, so it is not in snapshots.
+    expiring: BTreeSet<(u64, String)>,
     /// Each behind its own `Arc`, so freezing copies pointers; at most `MAX_SESSIONS` of them.
     sessions: BTreeMap<u64, Arc<ClientSession>>,
     /// The latest time any `Timed` entry carried (milliseconds since the Unix epoch), 0 before
@@ -181,13 +204,15 @@ pub struct KvStore {
     clock_ms: u64,
     /// Sessions closed for being idle since this process started. Not part of the state.
     sessions_expired: u64,
+    /// Keys removed for having expired since this process started. Not part of the state.
+    keys_expired: u64,
 }
 
 /// The state machine as it was when [`KvStore::freeze`] was called. Does not change, and can be
 /// sent to another thread. Encodes to exactly the bytes the store itself would have.
 #[derive(Debug, Serialize)]
 pub struct FrozenState {
-    data: Arc<HashMap<String, Vec<u8>>>,
+    data: Arc<BTreeMap<String, Stored>>,
     sessions: BTreeMap<u64, Arc<ClientSession>>,
     clock_ms: u64,
 }
@@ -195,19 +220,25 @@ pub struct FrozenState {
 /// What a store is decoded from: the same fields, in the same order, as `FrozenState`.
 #[derive(Deserialize)]
 struct StateOwned {
-    data: HashMap<String, Vec<u8>>,
+    data: BTreeMap<String, Stored>,
     sessions: BTreeMap<u64, Arc<ClientSession>>,
     clock_ms: u64,
 }
 
 impl From<StateOwned> for KvStore {
     fn from(state: StateOwned) -> Self {
+        let expiring = state
+            .data
+            .iter()
+            .filter(|(_, stored)| stored.expires_at_ms > 0)
+            .map(|(key, stored)| (stored.expires_at_ms, key.clone()))
+            .collect();
         Self {
             data: Arc::new(state.data),
-            changes: None,
+            expiring,
             sessions: state.sessions,
             clock_ms: state.clock_ms,
-            sessions_expired: 0,
+            ..Self::default()
         }
     }
 }
@@ -232,22 +263,24 @@ impl KvStore {
 
     /// A store holding `data` and no sessions: what a snapshot from before sessions existed
     /// decodes to.
-    pub(crate) fn from_data(data: HashMap<String, Vec<u8>>) -> Self {
-        Self {
-            data: Arc::new(data),
-            ..Self::default()
-        }
+    pub(crate) fn from_data(data: BTreeMap<String, Vec<u8>>) -> Self {
+        Self::from_parts(data, BTreeMap::new(), 0)
     }
 
-    /// A store from a snapshot whose format had other sessions. `clock_ms` is 0 if it was
+    /// A store from a snapshot written before keys could expire. `clock_ms` is 0 if it was
     /// written before `Timed` existed.
     pub(crate) fn from_parts(
-        data: HashMap<String, Vec<u8>>,
+        data: BTreeMap<String, Vec<u8>>,
         sessions: BTreeMap<u64, Arc<ClientSession>>,
         clock_ms: u64,
     ) -> Self {
+        let stored = |value| Stored {
+            value,
+            expires_at_ms: 0,
+        };
+        let data = data.into_iter().map(|(key, value)| (key, stored(value)));
         Self {
-            data: Arc::new(data),
+            data: Arc::new(data.collect()),
             sessions,
             clock_ms,
             ..Self::default()
@@ -258,7 +291,7 @@ impl KvStore {
     /// changes aside until [`thaw`](Self::thaw). Freezing again starts a new frozen state.
     pub fn freeze(&mut self) -> FrozenState {
         self.thaw();
-        self.changes = Some(HashMap::new());
+        self.changes = Some(BTreeMap::new());
         FrozenState {
             data: self.data.clone(),
             sessions: self.sessions.clone(),
@@ -292,16 +325,56 @@ impl KvStore {
 
     /// Sets (`Some`) or deletes (`None`) a key and returns the value it held before.
     fn write(&mut self, key: &str, value: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        if let Some(changes) = &mut self.changes {
-            return match changes.insert(key.to_string(), value) {
+        self.write_expiring(key, value, 0)
+    }
+
+    /// The same, for a value that expires at `expires_at_ms` (0: never). Whatever is written
+    /// replaces the key's earlier expiry too.
+    fn write_expiring(
+        &mut self,
+        key: &str,
+        value: Option<Vec<u8>>,
+        expires_at_ms: u64,
+    ) -> Option<Vec<u8>> {
+        // A key that is deleted has nothing left to expire.
+        let expires_at_ms = if value.is_some() { expires_at_ms } else { 0 };
+        let written = value.map(|value| Stored {
+            value,
+            expires_at_ms,
+        });
+        if expires_at_ms > 0 {
+            self.expiring.insert((expires_at_ms, key.to_string()));
+        }
+        let previous = if let Some(changes) = &mut self.changes {
+            match changes.insert(key.to_string(), written) {
                 Some(previous) => previous,
                 None => self.data.get(key).cloned(),
-            };
+            }
+        } else {
+            let data = Arc::make_mut(&mut self.data);
+            match written {
+                Some(written) => data.insert(key.to_string(), written),
+                None => data.remove(key),
+            }
+        };
+        let previous = previous?;
+        if previous.expires_at_ms > 0 && previous.expires_at_ms != expires_at_ms {
+            self.expiring
+                .remove(&(previous.expires_at_ms, key.to_string()));
         }
-        let data = Arc::make_mut(&mut self.data);
-        match value {
-            Some(value) => data.insert(key.to_string(), value),
-            None => data.remove(key),
+        Some(previous.value)
+    }
+
+    /// Removes what expired by `now_ms`, as [`Command::ExpireKeys`] says.
+    fn expire_keys(&mut self, now_ms: u64) {
+        for _ in 0..MAX_EXPIRED_PER_ENTRY {
+            if self.next_expiry_ms().is_none_or(|at| at > now_ms) {
+                return;
+            }
+            if let Some((_, key)) = self.expiring.pop_first() {
+                self.write(&key, None);
+                self.keys_expired += 1;
+            }
         }
     }
 
@@ -327,7 +400,17 @@ impl KvStore {
                 ApplyOutcome::Applied(self.write(key, Some(value.clone())))
             }
             Command::Delete { key } => ApplyOutcome::Applied(self.write(key, None)),
-            Command::Transaction(transaction) => self.apply_transaction(transaction),
+            Command::Transaction(transaction) => {
+                self.apply_transaction(transaction, &BTreeMap::new())
+            }
+            Command::ExpiringTransaction {
+                transaction,
+                expires_at_ms,
+            } => self.apply_transaction(transaction, expires_at_ms),
+            Command::ExpireKeys { now_ms } => {
+                self.expire_keys(*now_ms);
+                ApplyOutcome::Applied(None)
+            }
             // Membership is not key-value state; the node reads it from the log.
             Command::NoOp | Command::AddNode { .. } | Command::RemoveNode { .. } => {
                 ApplyOutcome::Applied(None)
@@ -354,8 +437,13 @@ impl KvStore {
         }
     }
 
-    /// Every check is made before anything is written.
-    fn apply_transaction(&mut self, transaction: &Transaction) -> ApplyOutcome {
+    /// Every check is made before anything is written. `expires_at_ms` names the writes that
+    /// expire, by position.
+    fn apply_transaction(
+        &mut self,
+        transaction: &Transaction,
+        expires_at_ms: &BTreeMap<u32, u64>,
+    ) -> ApplyOutcome {
         let failed = transaction
             .checks
             .iter()
@@ -363,8 +451,9 @@ impl KvStore {
         if let Some(position) = failed {
             return ApplyOutcome::Conflict(position as u32);
         }
-        for write in &transaction.writes {
-            self.write(&write.key, write.value.clone());
+        for (position, write) in (0u32..).zip(&transaction.writes) {
+            let expires = expires_at_ms.get(&position).copied().unwrap_or(0);
+            self.write_expiring(&write.key, write.value.clone(), expires);
         }
         ApplyOutcome::Applied(None)
     }
@@ -457,7 +546,13 @@ impl KvStore {
                 ApplyOutcome::Applied(self.write(key, Some(value.clone())))
             }
             Command::Delete { key } => ApplyOutcome::Applied(self.write(key, None)),
-            Command::Transaction(transaction) => self.apply_transaction(transaction),
+            Command::Transaction(transaction) => {
+                self.apply_transaction(transaction, &BTreeMap::new())
+            }
+            Command::ExpiringTransaction {
+                transaction,
+                expires_at_ms,
+            } => self.apply_transaction(transaction, expires_at_ms),
             // Only key-value writes travel in a session; anything else is refused before
             // it is logged, and changes nothing if it ever got here.
             _ => ApplyOutcome::Applied(None),
@@ -493,10 +588,31 @@ impl KvStore {
     }
 
     pub fn get(&self, key: &str) -> Option<&Vec<u8>> {
-        match self.changes.as_ref().and_then(|c| c.get(key)) {
+        let stored = match self.changes.as_ref().and_then(|c| c.get(key)) {
             Some(changed) => changed.as_ref(),
             None => self.data.get(key),
-        }
+        };
+        stored.map(|stored| &stored.value)
+    }
+
+    /// One page of the keys that start with a prefix.
+    pub fn list(&self, listing: &Listing) -> Page {
+        listing::list(&self.data, self.changes.as_ref(), listing)
+    }
+
+    /// When the next key expires (milliseconds since the Unix epoch), if any does.
+    pub fn next_expiry_ms(&self) -> Option<u64> {
+        self.expiring.first().map(|(at, _)| *at)
+    }
+
+    /// How many keys expire some day.
+    pub fn expiring_count(&self) -> usize {
+        self.expiring.len()
+    }
+
+    /// Keys removed for having expired since this process started.
+    pub fn keys_expired(&self) -> u64 {
+        self.keys_expired
     }
 
     pub fn len(&self) -> usize {
@@ -1084,5 +1200,144 @@ mod tests {
             Command::decode(&encoded).unwrap(),
             transaction(&[], &[("a", None)])
         );
+    }
+
+    /// Writes `key` so that it expires at `at`.
+    fn lease(key: &str, at: u64) -> Command {
+        let Command::Transaction(transaction) = transaction(&[], &[(key, Some("v"))]) else {
+            unreachable!()
+        };
+        Command::ExpiringTransaction {
+            transaction,
+            expires_at_ms: BTreeMap::from([(0, at)]),
+        }
+    }
+
+    fn expire(now_ms: u64) -> Command {
+        Command::ExpireKeys { now_ms }
+    }
+
+    #[test]
+    fn a_key_goes_when_the_log_says_that_its_time_has_come() {
+        let mut store = KvStore::new();
+        store.apply(&lease("a", 5_000));
+        store.apply(&lease("b", 6_000));
+        store.apply(&put("c", "stays"));
+        assert_eq!(store.next_expiry_ms(), Some(5_000));
+        store.apply(&expire(4_999));
+        assert_eq!(store.len(), 3);
+        store.apply(&expire(5_000));
+        assert_eq!((text(&store, "a"), store.len()), (None, 2));
+        store.apply(&expire(u64::MAX));
+        assert_eq!(text(&store, "c").as_deref(), Some("stays"));
+        assert_eq!((store.len(), store.keys_expired()), (1, 2));
+        assert_eq!(store.next_expiry_ms(), None);
+    }
+
+    /// While the store is frozen, and while it is not.
+    #[test]
+    fn the_last_write_decides_when_a_key_expires() {
+        for frozen in [false, true] {
+            let mut store = KvStore::new();
+            for key in ["put", "sooner", "later", "same", "deleted", "again"] {
+                store.apply(&lease(key, 5_000));
+            }
+            let state = frozen.then(|| store.freeze());
+            store.apply(&put("put", "v"));
+            store.apply(&lease("sooner", 2_000));
+            store.apply(&lease("later", 9_000));
+            store.apply(&lease("same", 5_000));
+            store.apply(&Command::Delete {
+                key: "deleted".into(),
+            });
+            store.apply(&Command::Delete {
+                key: "again".into(),
+            });
+            store.apply(&put("again", "v"));
+            assert_eq!(store.expiring_count(), 3, "sooner, later and same");
+            store.apply(&expire(2_000));
+            assert_eq!(text(&store, "sooner"), None);
+            store.apply(&expire(5_000));
+            assert_eq!(text(&store, "same"), None);
+            drop(state);
+            store.thaw();
+            for key in ["put", "later", "again"] {
+                assert!(store.get(key).is_some(), "{key}");
+            }
+            store.apply(&expire(9_000));
+            assert_eq!((store.len(), store.expiring_count()), (2, 0));
+        }
+    }
+
+    /// A deletion that comes with a time leaves nothing behind that could expire.
+    #[test]
+    fn a_deleted_key_does_not_expire() {
+        let mut store = KvStore::new();
+        store.apply(&lease("a", 5_000));
+        let Command::Transaction(delete) = transaction(&[], &[("a", None)]) else {
+            unreachable!()
+        };
+        store.apply(&Command::ExpiringTransaction {
+            transaction: delete,
+            expires_at_ms: BTreeMap::from([(0, 5_000)]),
+        });
+        assert_eq!((store.len(), store.expiring_count()), (0, 0));
+    }
+
+    #[test]
+    fn one_entry_removes_a_limited_number_and_the_longest_expired_first() {
+        let mut store = KvStore::new();
+        for n in 0..=MAX_EXPIRED_PER_ENTRY {
+            store.apply(&lease(&format!("k{n}"), 10_000 - n as u64));
+        }
+        store.apply(&expire(10_000));
+        assert_eq!(store.len(), 1);
+        assert!(store.get("k0").is_some(), "it expired last");
+        store.apply(&expire(10_000));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn only_the_writes_named_expire_and_none_if_a_check_fails() {
+        let mut store = KvStore::new();
+        let Command::Transaction(transaction) = transaction(
+            &[("a", Expected::Absent)],
+            &[("a", Some("1")), ("b", Some("2"))],
+        ) else {
+            unreachable!()
+        };
+        let command = Command::ExpiringTransaction {
+            transaction,
+            expires_at_ms: BTreeMap::from([(1, 5_000)]),
+        };
+        store.apply_entry(1, &Command::RegisterSession);
+        let in_session = |seq| in_session(1, seq, 1, command.clone());
+        assert_eq!(
+            store.apply_entry(2, &in_session(1)),
+            ApplyOutcome::Applied(None)
+        );
+        assert_eq!(
+            store.apply_entry(3, &in_session(2)),
+            ApplyOutcome::Conflict(0)
+        );
+        assert_eq!(store.expiring_count(), 1);
+        store.apply(&expire(5_000));
+        assert_eq!(text(&store, "a").as_deref(), Some("1"));
+        assert_eq!(text(&store, "b"), None);
+        // A copy that comes after the key has expired does not bring it back.
+        assert_eq!(
+            store.apply_entry(5, &in_session(1)),
+            ApplyOutcome::Duplicate
+        );
+        assert_eq!(text(&store, "b"), None);
+    }
+
+    #[test]
+    fn the_commands_for_expiry_are_encoded_after_every_older_one() {
+        for (number, command) in [(9, lease("a", 5)), (10, expire(5))] {
+            let encoded = command.encode().unwrap();
+            assert_eq!(encoded[..4], [number, 0, 0, 0]);
+            assert_eq!(Command::decode(&encoded).unwrap(), command);
+        }
     }
 }

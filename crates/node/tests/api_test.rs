@@ -576,6 +576,9 @@ async fn a_transaction_that_makes_no_sense_is_refused_before_it_is_logged() {
         r#"{"writes":[{"key":"b","value":"1"}],"checks":[{"key":"a","value":"1","exists":true}]}"#,
         r#"{"writes":[{"key":"b","value":"1"}],"check":[{"key":"a","value":"2"}]}"#,
         r#"{"writes":[{"key":"b","value":"1"}],"checks":[{"key":"a","equals":"2"}]}"#,
+        r#"{"writes":[{"key":"b","value":"1","ttl_ms":999}]}"#,
+        r#"{"writes":[{"key":"b","value":"1","ttl_ms":-1}]}"#,
+        r#"{"writes":[{"key":"b","delete":true,"ttl_ms":5000}]}"#,
         "not json",
     ] {
         let reply = transact(f.leader, bad).await;
@@ -626,4 +629,160 @@ async fn a_follower_sends_a_transaction_on_to_the_leader() {
         reply.text()
     );
     assert_eq!(raw_value(f.leader, "a").await, None);
+}
+
+// ---- listing and expiry ----------------------------------------------------------------
+
+async fn list(addr: SocketAddr, query: &str) -> serde_json::Value {
+    let reply = request(addr, "GET", &format!("/kv{query}"), &[], b"").await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    serde_json::from_slice(&reply.body).unwrap()
+}
+
+fn names(page: &serde_json::Value) -> Vec<&str> {
+    let keys = page["keys"].as_array().unwrap().iter();
+    keys.map(|entry| entry["key"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn keys_are_listed_by_prefix_a_page_at_a_time() {
+    let f = fixture(1000).await;
+    for (key, value) in [("u%2F2", "two"), ("u%2F1", ""), ("u%2F3", "x"), ("v", "x")] {
+        let path = format!("/kv/{key}");
+        let put = request(f.leader, "PUT", &path, &[OCTETS], value.as_bytes());
+        assert_eq!(put.await.status, 200);
+    }
+    let binary = request(f.leader, "PUT", "/kv/bin", &[OCTETS], &[0, 255]).await;
+    assert_eq!(binary.status, 200);
+
+    let page = list(f.leader, "?prefix=u/&limit=2").await;
+    assert_eq!(names(&page), ["u/1", "u/2"]);
+    assert_eq!(page["next"], "u/2");
+    assert_eq!(
+        (&page["is_leader"], &page["answered"]),
+        (&true.into(), &true.into())
+    );
+    assert_eq!(page["keys"][1]["value"], "two");
+    assert_eq!(page["keys"][1]["value_b64"], "dHdv");
+    assert!(page["keys"][1].get("expires_at_ms").is_none());
+    let page = list(f.leader, "?prefix=u/&limit=2&after=u/2").await;
+    assert_eq!(names(&page), ["u/3"]);
+    assert!(page["next"].is_null());
+
+    let page = list(f.leader, "").await;
+    assert_eq!(names(&page), ["bin", "u/1", "u/2", "u/3", "v"]);
+    assert_eq!(page["keys"][0]["value_b64"], "AP8=");
+    assert!(page["keys"][0].get("value").is_none(), "not text");
+    let page = list(f.leader, "?values=false&prefix=u").await;
+    assert_eq!(page["keys"][0], serde_json::json!({ "key": "u/1" }));
+
+    let page = list(f.follower, "?prefix=u/").await;
+    assert_eq!(
+        (&page["is_leader"], &page["answered"]),
+        (&false.into(), &false.into())
+    );
+    assert!(page["leader_hint"].is_number() && names(&page).is_empty());
+
+    for bad in [
+        "?limit=0",
+        "?limit=1001",
+        "?limit=x",
+        "?prefx=u",
+        "?values=maybe",
+    ] {
+        let reply = request(f.leader, "GET", &format!("/kv{bad}"), &[], b"").await;
+        assert_eq!(reply.status, 400, "{bad}: {}", reply.text());
+        assert!(reply.text().contains("\"error\""), "{}", reply.text());
+    }
+}
+
+#[tokio::test]
+async fn a_page_of_large_values_ends_early() {
+    let f = fixture(600_000).await;
+    for key in ["a", "b", "c"] {
+        let path = format!("/kv/{key}");
+        let put = request(f.leader, "PUT", &path, &[OCTETS], &[7; 600_000]);
+        assert_eq!(put.await.status, 200);
+    }
+    let page = list(f.leader, "").await;
+    assert_eq!((names(&page), &page["next"]), (vec!["a"], &"a".into()));
+    let page = list(f.leader, "?values=false").await;
+    assert_eq!((names(&page).len(), page["next"].is_null()), (3, true));
+}
+
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as u64
+}
+
+/// Waits until no key of the cluster is left, on any node, and returns when that was.
+async fn wait_until_empty(cluster: &TestCluster) -> u64 {
+    for _ in 0..1000 {
+        let mut ids = cluster.live_ids().into_iter();
+        if ids.all(|id| cluster.snapshot(id).keys == 0) {
+            return now_ms();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("keys that should have expired are still there");
+}
+
+#[tokio::test]
+async fn a_key_with_a_time_to_live_is_removed_from_every_node() {
+    let f = fixture(1000).await;
+    let before = now_ms();
+    let ttl = ("quorum-ttl-ms", "1500");
+    let put = request(f.leader, "PUT", "/kv/lease", &[OCTETS, ttl], b"me").await;
+    assert_eq!(put.status, 200, "{}", put.text());
+    let made = transact(
+        f.leader,
+        r#"{"checks":[{"key":"lock","exists":false}],
+            "writes":[{"key":"lock","value":"me","ttl_ms":1600}]}"#,
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}", made.text());
+    let after = now_ms();
+
+    let page = list(f.leader, "?prefix=l").await;
+    assert_eq!(names(&page), ["lease", "lock"]);
+    let expires = page["keys"][0]["expires_at_ms"].as_u64().unwrap();
+    assert!(
+        (before + 1500..=after + 1500).contains(&expires),
+        "{expires}"
+    );
+
+    let gone = wait_until_empty(&f.cluster).await;
+    assert!(gone >= before + 1600, "gone too early");
+    assert_eq!(raw_value(f.leader, "lease").await, None);
+    let metrics = request(f.leader, "GET", "/metrics", &[], b"").await.text();
+    let expired = metrics
+        .lines()
+        .find(|line| line.starts_with("quorum_keys_expired_total"));
+    assert!(
+        expired.is_some_and(|line| line.ends_with(" 2")),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn writing_a_key_again_without_a_time_to_live_keeps_it() {
+    let f = fixture(1000).await;
+    let ttl = ("quorum-ttl-ms", "1000");
+    for headers in [vec![OCTETS, ttl], vec![OCTETS]] {
+        let put = request(f.leader, "PUT", "/kv/k", &headers, b"v").await;
+        assert_eq!(put.status, 200, "{}", put.text());
+    }
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(raw_value(f.leader, "k").await.unwrap(), b"v");
+}
+
+#[tokio::test]
+async fn a_time_to_live_that_makes_no_sense_is_refused() {
+    let f = fixture(1000).await;
+    for bad in ["0", "999", "-1", "soon", "", "1.5", "18446744073709551615"] {
+        let ttl = ("quorum-ttl-ms", bad);
+        let put = request(f.leader, "PUT", "/kv/k", &[OCTETS, ttl], b"v").await;
+        assert_eq!(put.status, 400, "{bad}: {}", put.text());
+    }
+    assert_eq!(raw_value(f.leader, "k").await, None);
 }

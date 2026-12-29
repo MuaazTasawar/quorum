@@ -13,6 +13,12 @@ use std::collections::HashSet;
 /// step during which the node does nothing else.
 pub const MAX_TRANSACTION_OPERATIONS: usize = 128;
 
+/// The shortest time after which a key may expire, in milliseconds. Keys that expire are removed
+/// through the log, once per heartbeat at most, so less than this would promise too much.
+pub const MIN_TTL_MS: u64 = 1000;
+/// The longest: ten years.
+pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * 60 * 1000;
+
 /// What a key must hold for a transaction to go through. APPEND-ONLY, like `Command`: the
 /// variant's position is part of the on-disk and on-wire encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +74,21 @@ pub enum TransactionError {
     /// Which of the two would win is anyone's guess, so neither does.
     #[error("the key {0:?} is written more than once")]
     WrittenTwice(String),
+}
+
+/// A key may not expire after this many milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a key may expire after {MIN_TTL_MS} ms (one second) to {MAX_TTL_MS} ms (ten years), not after {0} ms")]
+pub struct TtlError(pub u64);
+
+/// Checks how long a key is to live. The server does so for every request, and the client before
+/// sending one.
+pub fn validate_ttl_ms(ttl_ms: u64) -> Result<(), TtlError> {
+    if (MIN_TTL_MS..=MAX_TTL_MS).contains(&ttl_ms) {
+        Ok(())
+    } else {
+        Err(TtlError(ttl_ms))
+    }
 }
 
 impl Transaction {

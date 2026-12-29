@@ -403,3 +403,42 @@ async fn a_transaction_through_the_sdk_is_all_or_nothing_and_names_the_key() {
     assert_eq!(client.get("b").await.unwrap(), None);
     assert_eq!(client.get("c").await.unwrap().as_deref(), Some("2"));
 }
+
+#[tokio::test]
+async fn keys_are_listed_and_expire_through_the_sdk() {
+    let cluster = TestCluster::start(&[1, 2, 3]);
+    cluster.wait_for_leader(SETTLE).await;
+    let nodes = serve(&cluster, &[1, 2, 3], Duration::from_secs(3), 1000).await;
+    let client = QuorumClient::with_config(nodes, patient());
+    client.open_session().await.unwrap();
+    for n in 0..5 {
+        client
+            .put(&format!("job/{n}"), &n.to_string())
+            .await
+            .unwrap();
+    }
+    client.put("other", "x").await.unwrap();
+    let first = client.list_page("job/", None, 2).await.unwrap();
+    assert_eq!(first.next.as_deref(), Some("job/1"));
+    let rest = client.list_page("job/", first.next.as_deref(), 10).await;
+    let rest = rest.unwrap();
+    assert_eq!((rest.entries.len(), rest.next), (3, None));
+    let all = client.list("job/").await.unwrap();
+    assert_eq!([first.entries, rest.entries].concat(), all);
+    assert_eq!(all[4].value, b"4");
+
+    // A lock that frees itself: the second to ask gets it once the first has let it lapse.
+    let take = |who: &str| {
+        Transaction::new()
+            .if_absent("lock")
+            .put_expiring("lock", who, Duration::from_millis(1200))
+    };
+    assert_eq!(client.commit(take("a")).await.unwrap(), Committed::Yes);
+    let started = std::time::Instant::now();
+    while client.commit(take("b")).await.unwrap() != Committed::Yes {
+        assert!(started.elapsed() < Duration::from_secs(20), "never freed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started.elapsed() > Duration::from_millis(1000), "too early");
+    assert_eq!(client.get("lock").await.unwrap().as_deref(), Some("b"));
+}

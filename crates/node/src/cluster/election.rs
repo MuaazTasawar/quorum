@@ -290,6 +290,7 @@ impl Cluster {
         let noop = Command::NoOp.encode().expect("NoOp always encodes");
         let noop_index = self.log.append(self.persistent.current_term, noop);
         self.noop_index = noop_index;
+        self.expiring = None;
         self.append_to_wal(noop_index);
 
         self.broadcast_append_entries();

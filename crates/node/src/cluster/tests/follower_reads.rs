@@ -102,6 +102,35 @@ fn a_follower_answers_once_it_has_applied_what_the_leader_says_is_committed() {
 }
 
 #[test]
+fn a_follower_lists_keys_with_the_same_proof() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = follower(&dir);
+    let (respond_to, mut reply) = oneshot::channel();
+    let read = Read::Keys(storage::Listing {
+        prefix: "k".into(),
+        after: None,
+        limit: 10,
+        max_bytes: 1000,
+        values: true,
+    });
+    cluster.handle_client_query(ClientQuery { read, respond_to });
+    pass(&mut cluster);
+    let asked = questions(&mut outputs, 2);
+    answer(&mut cluster, 2, asked[0], Some(2));
+    assert!(reply.try_recv().is_err());
+    hear_of_the_new_value(&mut cluster);
+    let Ok(QueryResult::Page {
+        page,
+        from_follower: true,
+    }) = reply.try_recv()
+    else {
+        panic!("expected a page from a follower");
+    };
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].value, Some(b"new".to_vec()));
+}
+
+#[test]
 fn reads_that_arrive_while_a_question_is_open_wait_for_the_next_one() {
     let dir = TestDir::new();
     let (mut cluster, mut outputs) = follower(&dir);

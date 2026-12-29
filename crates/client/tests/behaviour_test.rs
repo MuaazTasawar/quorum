@@ -998,3 +998,99 @@ async fn a_cluster_that_knows_no_transactions_is_reported_as_such() {
         "{error}"
     );
 }
+
+// ---- listing and expiry ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_listing_asks_for_page_after_page() {
+    let n = node(vec![
+        json(
+            200,
+            r#"{"is_leader":true,"answered":true,"next":"a&b/2","leader_hint":null,
+                "keys":[{"key":"a&b/1","value":null,"value_b64":"AP8="},
+                        {"key":"a&b/2","value":"","value_b64":"","expires_at_ms":5}]}"#,
+        ),
+        busy(),
+        json(
+            200,
+            r#"{"is_leader":true,"answered":true,"next":null,"leader_hint":null,
+                "keys":[{"key":"a&b/3","value":"x","value_b64":"eA=="}]}"#,
+        ),
+    ])
+    .await;
+    let found = cluster(&[&n], fast()).list("a&b/").await.unwrap();
+    let entry = |key: &str, value: &[u8], expires_at_ms| client::KeyValue {
+        key: key.into(),
+        value: value.to_vec(),
+        expires_at_ms,
+    };
+    assert_eq!(
+        found,
+        [
+            entry("a&b/1", &[0, 255], None),
+            entry("a&b/2", b"", Some(5)),
+            entry("a&b/3", b"x", None)
+        ]
+    );
+    let paths: Vec<String> = n.requests().into_iter().map(|r| r.path).collect();
+    let first = "/kv?prefix=a%26b%2F&limit=1000";
+    let second = format!("{first}&after=a%26b%2F2");
+    assert_eq!(paths, [first, &second, &second]);
+}
+
+#[tokio::test]
+async fn a_listing_follows_a_redirect_to_the_leader() {
+    let follower = node(vec![json(
+        200,
+        r#"{"is_leader":false,"answered":false,"keys":[],"next":null,"leader_hint":2}"#,
+    )])
+    .await;
+    let leader = node(vec![json(
+        200,
+        r#"{"is_leader":true,"answered":true,"keys":[],"next":null,"leader_hint":null}"#,
+    )])
+    .await;
+    let client = cluster(&[&follower, &leader], fast());
+    for _ in 0..2 {
+        assert!(client.list("x").await.unwrap().is_empty());
+    }
+    assert!(follower.count() <= 1);
+    assert_eq!(leader.count(), 2);
+}
+
+#[tokio::test]
+async fn a_time_to_live_is_sent_in_milliseconds() {
+    let n = node(vec![ok()]).await;
+    let client = cluster(&[&n], fast());
+    let ttl = Duration::from_millis(1500);
+    client.put_expiring("k", "v", ttl).await.unwrap();
+    client.put("k", "v").await.unwrap();
+    let transaction = Transaction::new()
+        .put("a", "1")
+        .put_expiring("b", "2", ttl)
+        .delete("c");
+    client.commit(transaction).await.unwrap();
+
+    let seen = n.requests();
+    assert_eq!(seen[0].header("quorum-ttl-ms"), Some("1500"));
+    assert_eq!(seen[0].body, b"v");
+    assert_eq!(seen[1].header("quorum-ttl-ms"), None);
+    let body: serde_json::Value = serde_json::from_slice(&seen[2].body).unwrap();
+    assert_eq!(body["writes"][0].get("ttl_ms"), None);
+    assert_eq!(body["writes"][1]["ttl_ms"], 1500);
+    assert_eq!(body["writes"][2].get("ttl_ms"), None);
+}
+
+#[tokio::test]
+async fn an_impossible_time_to_live_never_reaches_the_network() {
+    let n = node(vec![ok()]).await;
+    let client = cluster(&[&n], fast());
+    for ttl in [Duration::ZERO, Duration::from_millis(999), Duration::MAX] {
+        let put = client.put_expiring("k", "v", ttl).await;
+        assert!(matches!(put, Err(ClientError::InvalidTtl(_))), "{put:?}");
+        let transaction = Transaction::new().put_expiring("k", "v", ttl);
+        let made = client.commit(transaction).await;
+        assert!(matches!(made, Err(ClientError::InvalidTtl(_))), "{made:?}");
+    }
+    assert_eq!(n.count(), 0);
+}

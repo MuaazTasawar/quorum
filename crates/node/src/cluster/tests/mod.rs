@@ -16,6 +16,7 @@ mod backup;
 mod basics;
 mod batching;
 mod elections;
+mod expiry;
 mod flow;
 mod follower_reads;
 mod handover;
@@ -285,7 +286,7 @@ fn read_query(key: &str) -> (ClientQuery, oneshot::Receiver<QueryResult>) {
     let (respond_to, receiver) = oneshot::channel();
     (
         ClientQuery {
-            key: key.into(),
+            read: Read::Key(key.into()),
             respond_to,
         },
         receiver,
