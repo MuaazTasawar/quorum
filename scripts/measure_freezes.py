@@ -73,9 +73,9 @@ class Cluster:
         finally:
             connection.close()
 
-    def check_running(self):
-        for i, process in self.processes.items():
-            if process.poll() is not None:
+    def check_running(self, but=None):
+        for i, process in list(self.processes.items()):
+            if i != but and process.poll() is not None:
                 with open(self.logs[i], errors="replace") as log:
                     sys.exit(f"node {i} exited with {process.returncode}:\n{log.read()[-3000:]}")
 

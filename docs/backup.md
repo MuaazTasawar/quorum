@@ -49,7 +49,7 @@ What to know:
 - `Quorum-Backup-Index` in the response is the position in the log the backup reaches.
 
 `node check-backup FILE` reads all of a file the way a restore does and says what is in it: keys, sessions, position. It
-ends with an error if anything is wrong. It needs as much memory as the data and no running node.
+ends with an error if anything is wrong. It needs little memory and no running node.
 
 ## Restoring
 

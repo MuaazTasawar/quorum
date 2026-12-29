@@ -933,9 +933,17 @@ async fn submit_membership_change(
     change: MembershipChange,
 ) -> Result<Json<MembershipResponse>, AppError> {
     let (respond_to, receiver) = oneshot::channel();
+    // A new node first receives all data, which takes as long as there is data. The leader ends
+    // that itself when it stops making progress (or when it no longer leads), and always answers.
+    let takes_long = matches!(change, MembershipChange::Add { .. });
     enqueue(&state.admin_tx, ClientAdmin { change, respond_to })?;
+    let result = if takes_long {
+        receiver.await.map_err(|_| AppError::StoppedMidWrite)
+    } else {
+        await_reply(receiver, state.admin_timeout, true).await
+    };
 
-    match await_reply(receiver, state.admin_timeout, true).await? {
+    match result? {
         AdminResult::Applied { members } => Ok(Json(MembershipResponse {
             is_leader: true,
             applied: true,

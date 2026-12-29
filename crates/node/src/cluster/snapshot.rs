@@ -5,7 +5,7 @@
 
 use super::jobs::{guarded, JobResult, ReceivedSnapshot};
 use super::*;
-use storage::{PartialSnapshot, PreparedSnapshot};
+use storage::{DataMode, PartialSnapshot, PreparedSnapshot};
 
 /// The most chunks of a snapshot that may be on their way to a follower at once...
 const MAX_WINDOW_CHUNKS: usize = 16;
@@ -29,6 +29,16 @@ const TRIM_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10)
 pub(super) struct Incoming {
     assembler: SnapshotAssembler,
     file: PartialSnapshot,
+}
+
+/// Part of the log that was moved out of memory.
+#[derive(Debug)]
+struct KeptLog(storage::StoredLog);
+
+impl raft_core::StoredEntries for KeptLog {
+    fn read(&self, first: u64, count: usize) -> Vec<LogEntry> {
+        persist_must(self.0.read(first, count), "reading the log")
+    }
 }
 
 /// Puts what was written to a file on the disk, away from the event loop when there is a
@@ -64,22 +74,34 @@ impl Cluster {
     /// A snapshot is optional: it only saves disk and replay time. So a failure to
     /// write one is logged and retried later, never fatal, unlike a failed write of
     /// the log itself.
+    ///
+    /// With the data on the disk it is a checkpoint that is taken, which brings the data file up
+    /// to date. That is not optional: until then everything is held in memory.
     pub(super) fn maybe_snapshot(&mut self) {
         let threshold = self.config.snapshot_threshold;
-        if threshold == 0 {
+        let on_disk = self.kv_store.is_on_disk();
+        if threshold == 0 && !on_disk {
             return;
         }
         let applied = self.volatile.last_applied;
         let last_snapshot = self.persistence.snapshot_base();
-        if applied >= last_snapshot + threshold
-            && applied >= self.snapshot_retry_after
+        let many = threshold > 0
+            && applied >= last_snapshot + threshold
+            && applied >= self.snapshot_retry_after;
+        let much_or_old = on_disk
+            && applied > last_snapshot
+            && (self.kv_store.unsaved_bytes() >= self.disk_limits.checkpoint_bytes
+                || raft_core::clock::now().duration_since(self.last_checkpoint)
+                    >= self.disk_limits.checkpoint_every);
+        if (many || much_or_old)
             && !self.taking_snapshot
-            && !self.backups.is_writing()
+            && (on_disk || !self.backups.is_writing())
             && self.installing.is_none()
         {
             self.start_snapshot(applied);
         }
         self.compact_log();
+        self.store_kept_log();
     }
 
     /// Starts writing a snapshot of the state machine as of `index`, which must be what it has
@@ -94,6 +116,17 @@ impl Cluster {
             membership: self.history.membership_at(index),
         };
         self.taking_snapshot = true;
+        if let Some(checkpoint) = self.kv_store.begin_checkpoint() {
+            self.jobs.submit(Box::new(move || {
+                let started = std::time::Instant::now();
+                JobResult::Checkpointed {
+                    index,
+                    result: guarded(move || checkpoint.write(&metadata)),
+                    took: started.elapsed(),
+                }
+            }));
+            return;
+        }
         let state = self.kv_store.freeze();
         let path = self.persistence.snapshot_path().to_path_buf();
         self.jobs.submit(Box::new(move || {
@@ -116,6 +149,14 @@ impl Cluster {
                 result,
                 took,
             } => self.snapshot_written(index, result, took),
+            JobResult::Checkpointed {
+                index,
+                result,
+                took,
+            } => self.checkpointed(index, result, took),
+            JobResult::ReadFailed(error) => {
+                persist_must(Err::<(), _>(error), "reading the data on disk")
+            }
             JobResult::Loaded(result) => self.snapshot_loaded(result),
             JobResult::Received(result) => self.snapshot_received(result),
             JobResult::LogRewritten {
@@ -123,10 +164,84 @@ impl Cluster {
                 extended,
                 result,
             } => self.log_rewritten(upto, extended, result),
+            JobResult::LogStored {
+                first,
+                last,
+                result,
+            } => self.log_stored(first, last, result),
             JobResult::BackupWritten(result) => self.backup_written(result),
             JobResult::Freed => {}
         }
         self.jobs.finished();
+    }
+
+    /// The data file is up to date with the log through `index`. If it could not be written, the
+    /// node stops, as it does when the log cannot be: everything since the last checkpoint would
+    /// have to be held in memory from now on. The file is as it was, so nothing is lost.
+    fn checkpointed(
+        &mut self,
+        index: u64,
+        result: Result<storage::Saved, String>,
+        took: std::time::Duration,
+    ) {
+        self.taking_snapshot = false;
+        let saved = persist_must(result, "checkpoint");
+        if let Some(unneeded) = self.kv_store.checkpointed(&saved) {
+            self.free(unneeded);
+        }
+        self.persistence.checkpointed(index);
+        self.last_checkpoint = raft_core::clock::now();
+        self.data_file_bytes = self.kv_store.data_file_bytes().unwrap_or(0);
+        self.snapshot_write.observe(took);
+        self.snapshots_taken += 1;
+        info!(index, took_ms = took.as_millis() as u64, "checkpoint taken");
+    }
+
+    /// The disk cannot keep up with the writes. Until the next checkpoint is done nothing more is
+    /// applied, and no entry is added to the log, which is held in memory too: a leader leaves new
+    /// writes in the queue, whose limits turn clients away, and a follower takes a message from the
+    /// leader as if it had no entries.
+    ///
+    /// While the log is being trimmed, what was saved last is still in memory with it, so less may
+    /// be added to it.
+    pub(super) fn disk_is_behind(&self) -> bool {
+        let limit = if self.trimming_log {
+            let limits = &self.disk_limits;
+            limits.checkpoint_bytes.min(limits.max_unsaved_bytes)
+        } else {
+            self.disk_limits.max_unsaved_bytes
+        };
+        self.kv_store.is_on_disk() && self.kv_store.unsaved_bytes() >= limit
+    }
+
+    /// Whether clients' writes are taken from their queue. A follower only says who leads.
+    pub(super) fn takes_writes(&self) -> bool {
+        self.volatile.role != Role::Leader || !self.disk_is_behind()
+    }
+
+    /// Drops something that takes a while to free, away from the event loop.
+    fn free(&mut self, unneeded: impl Send + 'static) {
+        let on_disk = self.kv_store.is_on_disk();
+        self.jobs.submit(Box::new(move || {
+            drop(unneeded);
+            if on_disk {
+                storage::allocator::give_back();
+            }
+            JobResult::Freed
+        }));
+    }
+
+    /// Where the log may start as far as this node itself is concerned: `snapshot_retain` entries
+    /// behind the newest snapshot. With the data on the disk also no more than a certain size, as
+    /// the log is held in memory.
+    fn wanted_log_start(&self) -> u64 {
+        let snapshot_index = self.persistence.snapshot_base();
+        let wanted = snapshot_index.saturating_sub(self.config.snapshot_retain);
+        if !self.kv_store.is_on_disk() {
+            return wanted;
+        }
+        let limit = self.disk_limits.retain_log_bytes;
+        wanted.max(self.log.start_of_last_bytes(snapshot_index, limit))
     }
 
     fn snapshot_written(
@@ -179,12 +294,22 @@ impl Cluster {
         if snapshot_index <= self.log.base_index() || self.trimming_log {
             return;
         }
-        let wanted = snapshot_index.saturating_sub(self.config.snapshot_retain);
+        // Whoever is sent the snapshot needs the log from there on, also while it is still being
+        // written. (In memory, the snapshot that is sent is always the newest.)
+        if self.kv_store.is_on_disk() && self.loading_snapshot {
+            return;
+        }
+        let wanted = self.wanted_log_start();
         let mut upto = wanted;
+        if let (true, Some((index, ..))) = (self.kv_store.is_on_disk(), &self.snapshot_cache) {
+            upto = upto.min(*index);
+        }
         if self.volatile.role == Role::Leader {
             upto = upto.min(self.slowest_peer_match());
         }
-        if upto <= self.log.base_index() {
+        // What is kept is written to the new file. That is not worth it while part of it had to be
+        // moved out of memory: the node it is kept for has a long way to go.
+        if upto <= self.log.base_index() || upto < self.log.stored_through() {
             return;
         }
         let (dropped, stay) = (upto - self.log.base_index(), self.log.last_index() - upto);
@@ -256,6 +381,56 @@ impl Cluster {
         }
     }
 
+    /// With the data on the disk: moves the oldest part of the log from memory to a file, if it
+    /// has become long because another node needs it. With much data, sending that node a snapshot
+    /// takes so long that what is written meanwhile may not fit in memory.
+    ///
+    /// Only what this node itself has no more use for: what is behind the newest checkpoint.
+    fn store_kept_log(&mut self) {
+        if !self.kv_store.is_on_disk()
+            || self.storing_log
+            || self.trimming_log
+            || self.log.memory_bytes() <= self.disk_limits.log_memory_bytes
+            || self
+                .store_retry_at
+                .is_some_and(|at| raft_core::clock::now() < at)
+        {
+            return;
+        }
+        let limit = self.disk_limits.stored_log_bytes;
+        let entries = self.log.oldest_in_memory(self.wanted_log_start(), limit);
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return;
+        };
+        let (first, last) = (first.index, last.index);
+        let dir = self.storage_dir().to_path_buf();
+        self.storing_log = true;
+        self.jobs
+            .submit_beside(Box::new(move || JobResult::LogStored {
+                first,
+                last,
+                result: guarded(move || storage::StoredLog::write(&dir, &entries)),
+            }));
+    }
+
+    fn log_stored(&mut self, first: u64, last: u64, result: Result<storage::StoredLog, String>) {
+        self.storing_log = false;
+        match result {
+            Ok(stored) => {
+                self.store_retry_at = None;
+                // Unless the log was trimmed meanwhile; the file is then deleted.
+                if let Some(entries) = self.log.store(first, last, Arc::new(KeptLog(stored))) {
+                    debug!(first, last, "moved part of the log out of memory");
+                    self.free(entries);
+                }
+            }
+            Err(error) => {
+                error!(%error, "could not move part of the log out of memory - it will be retried");
+                self.store_retry_at = Some(raft_core::clock::now() + TRIM_RETRY_AFTER);
+            }
+        }
+    }
+
     /// The log is as it was, only longer than need be. Not fatal, and not tried again at once: a
     /// full disk would have it fail with every event.
     fn trim_failed(&mut self, upto: u64, error: &str) {
@@ -266,7 +441,7 @@ impl Cluster {
     /// Whether this peer has not answered this leader for a long time. A peer that still
     /// answers, however slowly it catches up, is never silent; nor is a learner that has yet
     /// to answer for the first time (the catch-up timeout is what ends its wait).
-    fn is_silent(&self, peer_id: NodeId) -> bool {
+    pub(super) fn is_silent(&self, peer_id: NodeId) -> bool {
         let silent_after = self.election_timeout.max * SILENT_AFTER_TIMEOUTS;
         self.leader_state
             .last_ack
@@ -301,10 +476,7 @@ impl Cluster {
         if limit == 0 {
             return;
         }
-        let wanted = self
-            .persistence
-            .snapshot_base()
-            .saturating_sub(self.config.snapshot_retain);
+        let wanted = self.wanted_log_start();
         for id in silent {
             let confirmed = self.leader_state.match_index.get(&id).copied().unwrap_or(0);
             if self.log_given_up.contains(&id)
@@ -338,10 +510,7 @@ impl Cluster {
         if limit == 0 {
             return;
         }
-        let wanted = self
-            .persistence
-            .snapshot_base()
-            .saturating_sub(self.config.snapshot_retain);
+        let wanted = self.wanted_log_start();
         let peers: Vec<NodeId> = self
             .membership
             .ids()
@@ -382,10 +551,13 @@ impl Cluster {
     /// The size of the newest snapshot, if it is small enough to be transferred. If it is not,
     /// the log is the only way to bring a peer up to date and must be kept for it.
     fn sendable_snapshot_bytes(&self) -> Option<u64> {
-        let bytes = std::fs::metadata(self.persistence.snapshot_path())
-            .ok()?
-            .len();
-        (bytes <= raft_core::MAX_SNAPSHOT_BYTES).then_some(bytes)
+        let bytes = match self.kv_store.checkpoint_bytes() {
+            Some(bytes) => bytes,
+            None => std::fs::metadata(self.persistence.snapshot_path())
+                .ok()?
+                .len(),
+        };
+        (bytes <= self.disk_limits.max_snapshot_bytes).then_some(bytes)
     }
 
     /// The lowest index any other node (voter or learner) the log is kept for is known to
@@ -409,7 +581,12 @@ impl Cluster {
     /// sent.
     fn start_snapshot_send(&self) -> Option<SnapshotSender> {
         let (index, term, file) = self.snapshot_cache.as_ref()?;
-        (*index == self.persistence.snapshot_base()).then(|| {
+        // From the data on the disk a snapshot is written only to be sent. That can take longer
+        // than it takes for the next checkpoint, so an older one will do if the log goes on
+        // from there.
+        let usable = *index == self.persistence.snapshot_base()
+            || (self.kv_store.is_on_disk() && self.log.can_send_after(*index));
+        usable.then(|| {
             let source: Arc<dyn raft_core::SnapshotSource> = file.clone();
             SnapshotSender::new(*index, *term, source, self.snapshot_window())
         })
@@ -432,6 +609,14 @@ impl Cluster {
         }
         self.loading_snapshot = true;
         let path = self.persistence.snapshot_path().to_path_buf();
+        if let Some(checkpoint) = self.kv_store.last_checkpoint() {
+            self.jobs.submit_beside(Box::new(move || {
+                JobResult::Loaded(guarded(move || {
+                    storage::SnapshotFile::temporary(checkpoint.write_snapshot(&path)?)
+                }))
+            }));
+            return;
+        }
         self.jobs.submit(Box::new(move || {
             JobResult::Loaded(guarded(move || storage::SnapshotFile::open_checked(&path)))
         }));
@@ -783,11 +968,24 @@ impl Cluster {
                     from,
                     seq: req.seq,
                 });
+                let path = self.persistence.snapshot_path().to_path_buf();
+                let data = self.config.data;
                 self.jobs.submit(Box::new(move || {
                     JobResult::Received(guarded(move || {
                         // On the disk, then checked all the way through before it is decoded.
                         // Dropped on failure, which deletes it: the next transfer starts afresh.
                         let prepared = file.complete()?;
+                        if let DataMode::Disk(options) = data {
+                            // Into a new data file. Naming that is what will install it.
+                            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+                            let (metadata, state) =
+                                storage::import_snapshot_file(prepared.path(), dir, options)?;
+                            return Ok(ReceivedSnapshot {
+                                prepared: storage::name_state(&path, &state)?,
+                                metadata,
+                                state,
+                            });
+                        }
                         let (metadata, state) = storage::decode_snapshot_file(prepared.path())?;
                         Ok::<_, storage::SnapshotError>(ReceivedSnapshot {
                             prepared,
@@ -883,7 +1081,9 @@ impl Cluster {
             ));
         }
         if index <= self.volatile.commit_index {
-            return Ok(()); // covered by entries that arrived meanwhile
+            // Covered by entries that arrived meanwhile.
+            self.free(state);
+            return Ok(());
         }
 
         // Does the log already hold the snapshot's last entry? Then what follows it
@@ -894,6 +1094,9 @@ impl Cluster {
         } else {
             Vec::new()
         };
+        // Before its name is written down: a file nobody names is deleted at the next start, but
+        // one that is named must not be deleted, whatever fails.
+        state.keep_file();
         persist_must(
             self.persistence
                 .install_prepared_snapshot(prepared, index, &kept),
@@ -902,10 +1105,9 @@ impl Cluster {
 
         // Freeing millions of keys takes a while too.
         let replaced = std::mem::replace(&mut self.kv_store, state);
-        self.jobs.submit(Box::new(move || {
-            drop(replaced);
-            JobResult::Freed
-        }));
+        replaced.retire_file();
+        self.free(replaced);
+        self.data_file_bytes = self.kv_store.data_file_bytes().unwrap_or(0);
         self.log.install_snapshot_point(index, term);
         self.volatile.commit_index = index;
         self.volatile.last_applied = index;

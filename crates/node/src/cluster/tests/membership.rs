@@ -750,3 +750,67 @@ fn members_and_learners_are_published_in_the_snapshot() {
     assert_eq!(snapshot.members, vec![1, 2, 3]);
     assert_eq!(snapshot.learners, vec![4]);
 }
+
+/// Puts the deadline of the add in progress into the past, runs the check, and says whether the
+/// attempt is still on.
+fn outlives_its_deadline(cluster: &mut Cluster) -> bool {
+    if let Some(PendingAdmin {
+        stage: AdminStage::CatchingUp { deadline, .. },
+        ..
+    }) = &mut cluster.pending_admin
+    {
+        *deadline = Instant::now() - Duration::from_millis(1);
+    }
+    cluster.drive_admin();
+    cluster.pending_admin.is_some()
+}
+
+/// Copying much data takes far longer than any fixed limit.
+#[test]
+fn a_learner_has_as_long_as_it_keeps_making_progress() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs, _connections) = make_cluster_recording(dir.path(), &[2, 3]);
+    cluster.persistent.current_term = 1;
+    cluster.become_leader();
+    for i in 0..5 {
+        cluster.handle_client_commands(vec![put_command(&format!("k{i}"), "v")]);
+    }
+    let last = cluster.log.last_index();
+    ack(&mut cluster, 2, last);
+    let receiver = request_change(&mut cluster, add(4));
+
+    for matched in 1..last {
+        cluster.leader_state.match_index.insert(4, matched);
+        assert!(outlives_its_deadline(&mut cluster), "it has {matched} now");
+    }
+    assert!(!outlives_its_deadline(&mut cluster), "nothing new");
+    assert_eq!(rejected(receiver), AdminRejection::CatchUpFailed);
+}
+
+#[test]
+fn a_learner_that_installs_what_it_received_or_waits_for_the_snapshot_is_not_given_up() {
+    let dir = TestDir::new();
+    let (mut cluster, _outputs, _connections) = make_cluster_recording(dir.path(), &[2, 3]);
+    cluster.persistent.current_term = 1;
+    cluster.become_leader();
+    ack(&mut cluster, 2, 1);
+    let _receiver = request_change(&mut cluster, add(4));
+    let source: Arc<dyn raft_core::SnapshotSource> = Arc::new(vec![0u8; 100]);
+    let mut sender = SnapshotSender::new(1, 1, source, 1);
+    sender.acknowledge(40);
+    cluster.snapshot_sends.insert(4, sender);
+    let now = raft_core::clock::now();
+    cluster.leader_state.record_ack(4, now);
+    assert!(outlives_its_deadline(&mut cluster), "40 bytes are new");
+
+    let sender = cluster.snapshot_sends.get_mut(&4).unwrap();
+    sender.next_chunk(100, 1, 1, 0).unwrap();
+    sender.acknowledge(100);
+    for _ in 0..3 {
+        assert!(outlives_its_deadline(&mut cluster), "it is installing it");
+    }
+
+    // Not if nobody has heard from it.
+    cluster.leader_state.last_ack.remove(&4);
+    assert!(!outlives_its_deadline(&mut cluster));
+}

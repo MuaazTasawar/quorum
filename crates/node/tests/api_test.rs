@@ -715,11 +715,11 @@ fn now_ms() -> u64 {
     since.unwrap().as_millis() as u64
 }
 
-/// Waits until no key of the cluster is left, on any node, and returns when that was.
-async fn wait_until_empty(cluster: &TestCluster) -> u64 {
+/// Waits until every node has removed `count` keys that expired, and returns when that was.
+async fn wait_until_expired(cluster: &TestCluster, count: u64) -> u64 {
     for _ in 0..1000 {
         let mut ids = cluster.live_ids().into_iter();
-        if ids.all(|id| cluster.snapshot(id).keys == 0) {
+        if ids.all(|id| cluster.snapshot(id).keys_expired == count) {
             return now_ms();
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -751,7 +751,7 @@ async fn a_key_with_a_time_to_live_is_removed_from_every_node() {
         "{expires}"
     );
 
-    let gone = wait_until_empty(&f.cluster).await;
+    let gone = wait_until_expired(&f.cluster, 2).await;
     assert!(gone >= before + 1600, "gone too early");
     assert_eq!(raw_value(f.leader, "lease").await, None);
     let metrics = request(f.leader, "GET", "/metrics", &[], b"").await.text();

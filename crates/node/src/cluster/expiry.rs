@@ -26,11 +26,7 @@ impl Cluster {
             .as_ref()
             .is_some_and(|e| e.index > self.volatile.last_applied);
         let now_ms = raft_core::clock::wall_ms();
-        let expired = self
-            .kv_store
-            .next_expiry_ms()
-            .is_some_and(|at| at <= now_ms);
-        if !settled || waiting || !expired {
+        if !settled || waiting || !self.kv_store.has_expired(now_ms) {
             return false;
         }
         let command = Command::ExpireKeys { now_ms }
@@ -53,11 +49,7 @@ impl Cluster {
         }
         let now_ms = last.now_ms;
         self.expiring = None;
-        let left = self
-            .kv_store
-            .next_expiry_ms()
-            .is_some_and(|at| at <= now_ms);
-        if left && self.log_expired_keys() {
+        if self.kv_store.has_expired(now_ms) && self.log_expired_keys() {
             self.broadcast_append_entries();
             self.advance_leader_commit();
         }

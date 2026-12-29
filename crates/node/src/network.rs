@@ -56,7 +56,8 @@ async fn replaced(watch: &mut Replaced) {
 /// when nodes race to come up) or if the connection later drops. Returns a
 /// sender the rest of the node uses to queue outbound RpcMessages - the task
 /// owns the actual socket and handles reconnects transparently, so callers
-/// never need to know a reconnect happened.
+/// never need to know a reconnect happened. The task ends when the sender is dropped: the peer
+/// was removed from the cluster, or never joined it.
 ///
 /// The queue to the peer holds at most `capacity` messages. If the peer is down or
 /// slow and the queue fills, the node drops further messages to it rather than
@@ -81,6 +82,9 @@ pub fn spawn_outbound(
         let mut warned: Option<(String, tokio::time::Instant)> = None;
         loop {
             let (conn, mut changes) = loop {
+                if rx.is_closed() {
+                    return; // the node no longer talks to this peer
+                }
                 // Watched from before the handshake: a replacement during it is not missed.
                 let mut changes = watch_replacements(tls.as_deref());
                 let mut backoff = RETRY_UNREACHABLE;
@@ -143,7 +147,7 @@ async fn drive_outbound(
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(msg) => conn.send(&msg).await?,
-                    None => return Ok(()), // channel closed - node shutting down
+                    None => return Ok(()), // the node no longer talks to this peer
                 }
             }
             incoming = conn.recv() => {
@@ -330,6 +334,30 @@ mod tests {
             .unwrap();
         assert_eq!(from, 2);
         assert!(matches!(msg, RpcMessage::RequestVote(req) if req.candidate_id == 2));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_no_longer_needed_is_not_connected_to_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (inbox_tx, _inbox_rx) = mpsc::channel(16);
+        let outbox = spawn_outbound(1, 2, addr.clone(), inbox_tx.clone(), 16, None);
+        let (first, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("it connects")
+            .unwrap();
+        drop(outbox);
+        let again = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+        assert!(again.is_err(), "it connected again");
+        drop(first);
+
+        // Nor is one that cannot be reached dialed for ever.
+        drop(listener);
+        drop(spawn_outbound(1, 2, addr.clone(), inbox_tx, 16, None));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let listener = TcpListener::bind(&addr).await.unwrap();
+        let again = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+        assert!(again.is_err(), "it is still being dialed");
     }
 
     #[tokio::test]

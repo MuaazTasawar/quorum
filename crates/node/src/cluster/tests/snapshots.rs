@@ -45,7 +45,7 @@ pub(super) fn write_snapshot_fixture(
 }
 
 pub(super) fn value_of(cluster: &Cluster, key: &str) -> Option<Vec<u8>> {
-    cluster.kv_store.get(key).cloned()
+    cluster.kv_store.get(key)
 }
 
 #[test]
@@ -325,7 +325,7 @@ fn a_snapshot_is_taken_when_enough_has_been_applied_and_the_log_is_trimmed() {
         (metadata.last_included_index, metadata.last_included_term),
         (5, 1)
     );
-    assert_eq!(state.get("k5"), Some(&b"v5".to_vec()));
+    assert_eq!(state.get("k5"), Some(b"v5".to_vec()));
     assert_eq!(state.len(), 5);
     assert_eq!(metadata.membership.ids().collect::<Vec<_>>(), vec![1, 2, 3]);
 }
@@ -376,7 +376,7 @@ fn a_node_restarts_from_the_snapshot_it_took_and_carries_on() {
 
     cluster.handle_rpc(2, append_request_committing(1, 2, 8, 1, vec![], 8));
     settle(&mut cluster);
-    assert_eq!(cluster.kv_store.get("k8"), Some(&b"v8".to_vec()));
+    assert_eq!(cluster.kv_store.get("k8"), Some(b"v8".to_vec()));
     assert_eq!(
         cluster.kv_store.len(),
         8,
@@ -460,7 +460,7 @@ fn a_leader_keeps_the_log_its_slowest_peer_still_needs() {
 }
 
 /// Makes it long ago that `peer` last answered this leader.
-fn silence(cluster: &mut Cluster, peer: NodeId) {
+pub(super) fn silence(cluster: &mut Cluster, peer: NodeId) {
     let long_ago = std::time::Instant::now()
         .checked_sub(Duration::from_secs(60))
         .expect("the machine has been up for a minute");
@@ -556,17 +556,7 @@ fn the_log_is_kept_for_a_silent_peer_if_the_snapshot_is_too_large_to_send() {
     let dir = TestDir::new();
     let (mut cluster, _outputs) = leader_with_a_lagging_peer(&dir, 50);
     silence(&mut cluster, 3);
-    // Sparse: the length is set, nothing that large is written.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.path().join(storage::SNAPSHOT_FILE))
-        .unwrap()
-        .set_len(raft_core::MAX_SNAPSHOT_BYTES + 1)
-        .unwrap();
-    // That can take seconds on a slow disk: node 2 has answered meanwhile, or the leader
-    // would step down.
-    let now = raft_core::clock::now();
-    cluster.leader_state.record_ack(2, now);
+    cluster.disk_limits.max_snapshot_bytes = 100;
     tick(&mut cluster);
     assert_eq!(cluster.log.base_index(), 0);
 }
@@ -726,12 +716,7 @@ fn the_log_is_kept_for_a_slow_peer_if_the_snapshot_is_too_large_to_send() {
     let dir = TestDir::new();
     let (mut cluster, _outputs) = leader_with_a_slow_peer(&dir, 10);
     write_with_node_2(&mut cluster, "k", 200, 20);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.path().join(storage::SNAPSHOT_FILE))
-        .unwrap()
-        .set_len(raft_core::MAX_SNAPSHOT_BYTES + 1)
-        .unwrap();
+    cluster.disk_limits.max_snapshot_bytes = 100;
     tick_answered(&mut cluster);
     assert_eq!(cluster.log.base_index(), 2);
 }
@@ -955,7 +940,7 @@ fn the_node_carries_on_while_its_snapshot_is_written() {
             .unwrap()
             .unwrap();
         assert_eq!(state.len(), 4, "the state as of 4, and nothing after it");
-        assert_eq!(state.get("k2"), Some(&b"v2".to_vec()));
+        assert_eq!(state.get("k2"), Some(b"v2".to_vec()));
 
         // The next one, due already, follows and includes what was written meanwhile.
         settle(&mut cluster);

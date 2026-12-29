@@ -13,7 +13,7 @@ pub use election::{
     ElectionTimeoutConfig, VoteTally,
 };
 pub use flow::{ReplicationFlow, MAX_APPENDS_IN_FLIGHT};
-pub use log::{BeyondLog, Log, LogEntry, SnapshotInstall};
+pub use log::{BeyondLog, Log, LogEntry, SnapshotInstall, StoredEntries};
 pub use membership::{ConfigChange, ConfigHistory, Membership};
 pub use messages::{
     AppendEntriesRequest, AppendEntriesResponse, PreVoteRequest, PreVoteResponse, ReadIndexRequest,

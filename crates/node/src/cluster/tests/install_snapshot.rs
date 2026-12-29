@@ -416,8 +416,8 @@ fn a_snapshot_arrives_in_chunks_and_is_installed_once_complete() {
         .windows(2)
         .all(|w| w[1].next_offset > w[0].next_offset));
     assert!(last.installed);
-    assert_eq!(cluster.kv_store.get("alpha"), Some(&b"1".to_vec()));
-    assert_eq!(cluster.kv_store.get("beta"), Some(&b"2".to_vec()));
+    assert_eq!(cluster.kv_store.get("alpha"), Some(b"1".to_vec()));
+    assert_eq!(cluster.kv_store.get("beta"), Some(b"2".to_vec()));
     assert_eq!((cluster.log.base_index(), cluster.log.last_index()), (9, 9));
     assert_eq!(
         (cluster.volatile.commit_index, cluster.volatile.last_applied),
@@ -440,7 +440,7 @@ fn a_snapshot_arrives_in_chunks_and_is_installed_once_complete() {
     drop(cluster);
     let (restarted, _outputs) = make_cluster_in(dir.path(), &[2, 3]);
     assert_eq!(restarted.volatile.last_applied, 9);
-    assert_eq!(restarted.kv_store.get("alpha"), Some(&b"1".to_vec()));
+    assert_eq!(restarted.kv_store.get("alpha"), Some(b"1".to_vec()));
     assert_eq!(members(&restarted), vec![1, 2, 3, 4]);
     assert_eq!(
         std::fs::read(dir.path().join(storage::SNAPSHOT_FILE)).unwrap(),
@@ -798,7 +798,7 @@ fn a_node_answers_its_leader_while_it_installs_a_snapshot() {
         (answer.installed, answer.last_included_index, answer.seq),
         (true, 9, 44)
     );
-    assert_eq!(cluster.kv_store.get("alpha"), Some(&b"1".to_vec()));
+    assert_eq!(cluster.kv_store.get("alpha"), Some(b"1".to_vec()));
     assert_eq!(cluster.snapshots_installed, 1);
 }
 
@@ -1041,7 +1041,7 @@ fn a_node_restarted_mid_transfer_carries_on_from_what_it_stored() {
     assert!(answers.last().unwrap().installed);
     assert_eq!(
         cluster.kv_store.get("k7"),
-        Some(&"v".repeat(20).into_bytes())
+        Some("v".repeat(20).into_bytes())
     );
     assert_eq!(
         std::fs::read(dir.path().join(storage::SNAPSHOT_FILE)).unwrap(),

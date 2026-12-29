@@ -26,7 +26,7 @@ use raft_core::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use storage::{ApplyOutcome, Command, KvStore, Persistence, Recovered, RecoveredSnapshot};
+use storage::{ApplyOutcome, Command, KvStore, Persistence, Recovered};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
@@ -112,6 +112,14 @@ struct PendingAdmin {
     stage: AdminStage,
 }
 
+/// How much of the data a joining node has: the log it holds, and before that the snapshot it is
+/// being sent (which one, and how many bytes of it). Later is greater.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LearnerProgress {
+    matched: u64,
+    snapshot: (u64, u64),
+}
+
 enum AdminStage {
     /// The node being added is a learner: it receives the log, but nothing counts
     /// its acknowledgements. It is promoted once its match index reaches the
@@ -121,6 +129,8 @@ enum AdminStage {
         id: NodeId,
         addr: String,
         deadline: Instant,
+        /// How far it was when `deadline` was set; see `Cluster::learner_progress`.
+        progress: LearnerProgress,
     },
     /// The configuration entry is in the log and in effect; waiting for it to be
     /// committed and applied.
@@ -153,7 +163,48 @@ struct PreVoteRound {
     tally: VoteTally,
 }
 
+/// Sizes that matter once the data is on the disk. Fixed, except in tests.
+struct DiskLimits {
+    /// Take a checkpoint once this much is held in memory for the next one.
+    checkpoint_bytes: usize,
+    /// Or once this much time has passed since the last one, if anything changed.
+    checkpoint_every: std::time::Duration,
+    /// Apply nothing more while this much is, and a checkpoint is being written.
+    max_unsaved_bytes: usize,
+    /// Keep no more than this much of the log behind the newest checkpoint.
+    retain_log_bytes: u64,
+    /// Once the log takes more memory than this, because it is kept for another node, its oldest
+    /// entries are moved to files...
+    log_memory_bytes: u64,
+    /// ... of about this size.
+    stored_log_bytes: u64,
+    /// The largest snapshot that is sent.
+    max_snapshot_bytes: u64,
+}
+
+impl Default for DiskLimits {
+    fn default() -> Self {
+        Self {
+            checkpoint_bytes: storage::CHECKPOINT_BYTES,
+            checkpoint_every: std::time::Duration::from_secs(60),
+            max_unsaved_bytes: storage::MAX_UNSAVED_BYTES,
+            retain_log_bytes: storage::CHECKPOINT_BYTES as u64 / 2,
+            // More than what is not in a checkpoint yet and what is kept behind one.
+            log_memory_bytes: storage::CHECKPOINT_BYTES as u64 * 3,
+            stored_log_bytes: storage::CHECKPOINT_BYTES as u64,
+            max_snapshot_bytes: raft_core::MAX_SNAPSHOT_BYTES,
+        }
+    }
+}
+
 pub struct Cluster {
+    disk_limits: DiskLimits,
+    /// One more reference for each read that is waiting for the disk.
+    disk_reads: Arc<()>,
+    /// The size of the data file at the last checkpoint.
+    data_file_bytes: u64,
+    /// When that was, or when the node started.
+    last_checkpoint: std::time::Instant,
     config: NodeConfig,
     persistent: PersistentState,
     volatile: VolatileState,
@@ -212,12 +263,17 @@ pub struct Cluster {
     incoming_snapshot: Option<snapshot::Incoming>,
     /// Follower only: the snapshot that was received in full and is being made ready.
     installing: Option<snapshot::Installing>,
-    /// A snapshot of this node's own state is being written; `kv_store` is frozen meanwhile.
+    /// A snapshot of this node's own state, or a checkpoint, is being written; `kv_store` is
+    /// frozen meanwhile.
     taking_snapshot: bool,
     /// The backup being taken for a client; `kv_store` is frozen while it is written.
     backups: backup::Backups,
     /// A shorter log file is being written; the log is still appended to as usual.
     trimming_log: bool,
+    /// The oldest log entries in memory are being written to a file (see `store_kept_log`).
+    storing_log: bool,
+    /// Not before this, after a failure to do that.
+    store_retry_at: Option<std::time::Instant>,
     /// After a failure to write one, do not try again before this.
     trim_retry_at: Option<std::time::Instant>,
     /// Work in proportion to the size of the state, done away from the event loop.
@@ -264,6 +320,7 @@ impl Cluster {
         let Recovered {
             persistence,
             hard_state: persistent,
+            state: kv_store,
             snapshot,
             entries,
             ..
@@ -274,14 +331,13 @@ impl Cluster {
         // replaces the bootstrap membership from the environment, because the log
         // entries that produced it are gone. Only the entries AFTER the snapshot
         // are replayed on top.
-        let (base_index, base_term, kv_store, base_membership) = match snapshot {
-            Some(RecoveredSnapshot { metadata, state }) => (
+        let (base_index, base_term, base_membership) = match snapshot {
+            Some(metadata) => (
                 metadata.last_included_index,
                 metadata.last_included_term,
-                state,
                 metadata.membership,
             ),
-            None => (0, 0, KvStore::new(), config.base_membership()),
+            None => (0, 0, config.base_membership()),
         };
         let mut history = ConfigHistory::new(base_membership);
         for entry in &entries {
@@ -323,6 +379,10 @@ impl Cluster {
         });
 
         let mut cluster = Self {
+            disk_limits: DiskLimits::default(),
+            disk_reads: Arc::default(),
+            data_file_bytes: kv_store.data_file_bytes().unwrap_or(0),
+            last_checkpoint: raft_core::clock::now(),
             config,
             persistent,
             volatile,
@@ -364,6 +424,8 @@ impl Cluster {
             taking_snapshot: false,
             backups: backup::Backups::default(),
             trimming_log: false,
+            storing_log: false,
+            store_retry_at: None,
             trim_retry_at: None,
             jobs: jobs::Jobs::new(jobs::Runner::BlockingThreads),
             snapshot_retry_after: 0,
@@ -459,6 +521,7 @@ impl Cluster {
             let handover_sleep =
                 tokio::time::sleep_until(handover_deadline.unwrap_or_else(Instant::now));
 
+            let takes_writes = self.takes_writes();
             tokio::select! {
                 () = &mut stop, if !stopping => {
                     stopping = true;
@@ -473,7 +536,7 @@ impl Cluster {
                 Some((from, msg)) = self.inbox_rx.recv() => {
                     self.handle_rpc(from, msg);
                 }
-                Some(cmd) = self.command_rx.recv() => {
+                Some(cmd) = self.command_rx.recv(), if takes_writes => {
                     let batch = collect_batch(cmd, &mut self.command_rx, self.config.limits.max_batch);
                     self.handle_client_commands(batch);
                 }

@@ -210,7 +210,7 @@ pub struct ClusterSnapshot {
     pub client_sessions: u64,
     /// Client sessions this node's state machine closed for being idle since it started.
     pub client_sessions_expired: u64,
-    /// Keys in this node's state machine.
+    /// Keys in this node's state machine (with the data on the disk: at the last checkpoint).
     pub keys: u64,
     /// How many of them expire some day.
     pub keys_expiring: u64,
@@ -218,6 +218,12 @@ pub struct ClusterSnapshot {
     pub keys_expired: u64,
     /// Reads this node has answered while it was not the leader, since it started.
     pub follower_reads: u64,
+    /// Whether the keys and values are on the disk.
+    pub data_on_disk: bool,
+    /// The size of the data file at the last checkpoint (0 if the data is in memory).
+    pub data_file_bytes: u64,
+    /// What was written since the last checkpoint and is only in memory and in the log.
+    pub unsaved_bytes: u64,
 }
 
 /// How far one other node has got, from the leader's point of view.

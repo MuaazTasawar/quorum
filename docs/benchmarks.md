@@ -351,6 +351,37 @@ come from a laptop that was doing other work, and vary too much between runs to 
 is quicker here because the 100 keys fit in a snapshot of about 6.5 MB; with much more data than writes missed, sending
 the snapshot would be the slower way, which is why the limit is not small.
 
+## Results: more data than memory
+
+[`scripts/more_than_memory.py`](../scripts/more_than_memory.py) fills three nodes that keep their data on the disk
+(`QUORUM_DATA=disk`, a cache of 64 MB) with 3000 MB. Each node may use 1000 MB of memory, the file cache of the system
+included. All three share one AWS machine (`m7i-flex.large`: 2 vCPUs, 8 GB) and its one gp3 disk. 8 clients write
+transactions of 100 keys with 4 KB values, in no particular order, while one node after another is killed and started
+again. One run, on 29 December 2026:
+
+| | |
+|---|---:|
+| 732,421 keys written | in 1911 s, 1.6 MB/s |
+| Nodes killed meanwhile | 28 |
+| Acknowledged writes lost | **0** |
+| A killed node answers again after | at most **5.7 s** |
+| Slowest transaction of 100 keys | **98.7 s** |
+| Most memory of a node | 477 to 647 MB |
+| Data file of a node | about 6500 MB |
+| 20,000 random reads from each node | median 2.7 ms, p99 6.0 to 6.3 ms |
+| A new node in place of a lost one, during writes | complete after 805 s |
+| Slowest write of 10 keys during that | 0.4 s |
+| Backup of 3288 MB | 439 s |
+| Restore on all three nodes | 1028 s |
+
+- **Loading is slow here, and some writes wait very long.** Three nodes each write everything to the log and to the data
+  file, on one disk, and with one node down both others must keep up. A node takes no more writes while too much is
+  waiting for its disk. That this explains the 98.7 s is likely, but was not measured separately; an earlier run of the
+  same size had 101 s. With a disk for each node it should be better, which was not measured either.
+- **The data file is about twice as large as the data.** Plan the disk for that, for the log, and for one more copy while a
+  snapshot is sent or a backup is taken.
+- **The writes during the replacement were limited** to one client with a pause of 0.1 s between writes: 62,730 keys in all.
+
 ## Results: the Docker Compose cluster
 
 The 5-node cluster from [`docker-compose.yml`](../docker-compose.yml) (release image, one named volume per node), on the

@@ -72,7 +72,7 @@ A leader whose peer needs entries it has compacted away sends it the snapshot in
   codec test). Every node in a cluster must be rebuilt together. The payload is the snapshot FILE bytes (already versioned and
   checksummed), in chunks of QUORUM_SNAPSHOT_CHUNK_BYTES (default 65536).
 - raft-core snapshot_transfer.rs (pure): SnapshotSender (position, next_chunk, acknowledge: only a CHANGE of position triggers a send,
-  so duplicate answers do not multiply traffic), SnapshotAssembler (in-order reassembly, 1 GiB cap), accept_leader_term,
+  so duplicate answers do not multiply traffic), SnapshotAssembler (in-order reassembly, 256 GiB cap), accept_leader_term,
   apply_snapshot_installed.
 - Leader: stop-and-wait, next chunk on each answer, current chunk retransmitted on every heartbeat tick; the snapshot bytes are read once
   and held for the whole transfer (shared by followers); answers count as contact (check-quorum, ReadIndex seq); only voters and
@@ -665,7 +665,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - cargo audit reported 10 vulnerabilities in the locked dependencies: updated. dependencies.yml + deny.toml check them on lock
   changes and weekly. Ignored: RUSTSEC-2025-0141 (bincode 1 unmaintained), to go with the new storage format.
 - rustls marks its *ring* provider deprecated (no post-quantum key exchange): one allowed use, transport::tls::crypto_provider.
-- Minimum Rust is 1.88 (the `time` crate); the README said 1.85.
+- Minimum Rust was 1.88 (the `time` crate); 1.90 since Phase 60 (redb).
 
 ## Phase 56 (done): five real machines in three data centres (872 tests, 877 on Linux)
 - scripts/aws_machines.py (up / run / results / allow / down; state and key in target/aws-machines) + scripts/machines_trial.py,
@@ -730,6 +730,36 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Measured with a million keys: a get or put costs about 0.6 us more than with the hash map, a page of 1000 keys takes 0.09 ms,
   an entry that expires 1000 keys 0.6 ms. Mutation: all caught.
 
+## Phase 60 (done): data larger than memory (1005 tests, 1011 on Linux)
+- QUORUM_DATA=memory|disk per node, QUORUM_DISK_CACHE_BYTES, QUORUM_CHECK_DATA. Nodes may be mixed; changing it works at a restart.
+- storage/src: kv_store.rs has enum Data { memory.rs, disk.rs }. disk.rs: redb file data-<pid>-<n>.redb = the state exactly at the
+  last checkpoint; newer writes in memory layers (current, frozen ones) and in the log. snapshot.snap is then a marker (version
+  1000) that names the data file: renaming it is what makes a file count. Left-over files are deleted last in open_with,
+  after everything proved sound (a damaged marker once made it delete the node's data).
+- Checkpoint after threshold entries, 64 MiB (CHECKPOINT_BYTES) or 60 s; done on a job thread. A failed one stops the node.
+- disk_is_behind(): 128 MiB unsaved (64 while the log is being trimmed). Then nothing is applied, a leader takes no writes from the
+  queue and a follower treats AppendEntries as empty. Without that the log in memory grew until the node was killed.
+- ordered_file.rs lies under redb: collects 16 MiB of page writes, sorts and joins them, syncs every 4 MiB. redb alone writes in
+  LRU order: a 270 MB checkpoint took 78 s on a disk with 3000 operations/s.
+- raft-core/flow.rs: a follower that refuses the same place twice is only asked once per heartbeat. Before, every refusal was
+  answered with another full message: a member without its log filled the leader's queue with 1.4 GB.
+- Adding a member: QUORUM_CATCH_UP_TIMEOUT_MS now limits the time WITHOUT PROGRESS (LearnerProgress, learner_is_busy), and
+  POST /admin/members has no limit of its own. Before, whatever the setting, a node that needed more than 30 s could not join.
+- Log.entries are Arc<LogEntry>: trimming the log used to copy all that stays. storage/src/allocator.rs: glibc gives freed memory
+  back (mallopt, malloc_trim), only with the data on the disk. Together: 250-500 MB per node instead of 600-1000.
+- The log kept for a node that is sent a snapshot: beyond 192 MiB in memory (DiskLimits.log_memory_bytes) its oldest part moves
+  to files (storage/stored_log.rs, raft-core Log::store, cluster/snapshot.rs store_kept_log). Log::get finds only what is in
+  memory; everything else on Log works across both. The log file is not rewritten while a part that must stay is stored.
+  Before, replacing a node of a 3 GB cluster under load took the leader over 1000 MB and it was killed.
+- Wal::recover_after reads the log piece by piece and returns only what the snapshot does not cover.
+- network.rs: the task that connects to a peer ends when the peer is not needed any more. Before, it dialed for ever, and
+  hundreds of times a second if the peer was up (a removed member, a joining node that was given up on).
+- Snapshots to followers and backups are written from the last checkpoint beside the job queue (submit_beside).
+- keys / keys_expiring in /health are as of the last checkpoint on the disk; keys_expired is exact.
+- Tests: QUORUM_TEST_DATA=disk runs the node tests on disk; simulations give even node ids a disk and switch at restarts.
+  A "crashed" node's checkpoint thread shares the test process: common::open_storage waits until the file is free.
+- scripts/more_than_memory.py (Linux, sudo for cgroups). Measured: docs/benchmarks.md.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -755,7 +785,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 57 backup and restore (done)
 58 compare-and-set, multi-key writes (done)
 59 list by prefix, key expiry (done)
-60 data larger than memory (and off bincode) | 61 safe upgrades, version policy
+60 data larger than memory (done) | 61 safe upgrades, version policy, off bincode
 62 48-hour endurance test | 63 v1.0 release
 
 ## How we work
@@ -769,7 +799,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 ## Gotchas learned
 - CODE STYLE IS A CI GATE: run `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` before every commit
   (both were made blocking after a one-off cleanup of ~660 rustfmt diffs and 10 clippy findings; behaviour unchanged, 451 tests).
-  Clippy suggests newer std APIs (is_none_or needs Rust 1.82, is_multiple_of needs 1.90): the project needs 1.88+, so prefer the
+  Clippy suggests newer std APIs (is_none_or needs Rust 1.82, is_multiple_of needs 1.90): the project needs 1.90+, so prefer the
   portable form when a suggestion needs newer than that.
 - Files extracted from a zip keep the SANDBOX's modification times; Cargo decides what changed by mtime, so a crate can be silently
   left un-rebuilt (symptom: "cannot find function" for something that is in the source; no `Compiling <crate>` line). After
@@ -816,7 +846,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Process-local counters reset on restart; use rate()/increase(). Leader-only per-peer metrics move with leadership.
 
 ## Known limitations (roadmap)
-The state must fit in memory (snapshots up to 1 GiB);
+With QUORUM_DATA=memory the state must fit in memory, and twice while a snapshot is installed;
 a leader that is killed (not stopped) still leaves the others to wait out an election timeout.
 The storage directory is locked since Phase 37.
 Replacing entries that conflict with a new leader's (Wal::truncate_from) still reads and rewrites the log file on the event loop.

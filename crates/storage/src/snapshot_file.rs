@@ -8,14 +8,17 @@
 //! - [`decode_snapshot_file`]: checks a snapshot file all the way through, then decodes it.
 
 use crate::checksum::Crc32;
+use crate::disk::{DiskOptions, Import};
 use crate::kv_store::KvStore;
+use crate::listing::Stored;
 use crate::snapshot::{
-    decode_payload, parse_header, read_value, PreparedSnapshot, SnapshotError, SnapshotMetadata,
-    HEADER_LEN, SYNC_EVERY,
+    decode_payload, parse_header, read_state, read_value, DecodedState, PreparedSnapshot,
+    SnapshotError, SnapshotMetadata, HEADER_LEN, SYNC_EVERY,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const READ_BUFFER: usize = 1 << 20;
 
@@ -81,13 +84,72 @@ pub fn decode_snapshot_file(path: &Path) -> Result<(SnapshotMetadata, KvStore), 
     decoded
 }
 
+/// Checks the snapshot file at `path` and hands over its keys one by one.
+pub(crate) fn read_snapshot_file(
+    path: &Path,
+    put: impl FnMut(String, Stored) -> Result<(), SnapshotError>,
+) -> Result<DecodedState, SnapshotError> {
+    let mut file = File::open(path)?;
+    let (version, payload_len) = verify(&mut file)?;
+    let reader = payload_reader(&mut file, payload_len)?;
+    read_state(version, reader, payload_len, put)
+}
+
+/// Fills a new data file in `dir` from the snapshot file at `path`, without ever holding more than
+/// a small part of it. The data file is deleted with the store, unless that is told to
+/// [keep it](KvStore::keep_file).
+pub fn import_snapshot_file(
+    path: &Path,
+    dir: &Path,
+    options: DiskOptions,
+) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
+    let mut import = Import::new(dir, options)?;
+    let state = read_snapshot_file(path, |key, stored| Ok(import.put(key, stored)?))?;
+    let metadata = state.metadata;
+    let store = import.finish(Some(metadata.clone()), state.sessions, state.clock_ms)?;
+    Ok((metadata, store))
+}
+
+/// Copies the snapshot file at `from` for the snapshot file `path`, with other metadata: of the
+/// state, not a byte is changed, nor its format. `from` must have been checked.
+pub(crate) fn copy_with_metadata(
+    from: &Path,
+    path: &Path,
+    metadata: &SnapshotMetadata,
+) -> Result<PreparedSnapshot, SnapshotError> {
+    let mut file = File::open(from)?;
+    let (version, payload_len) = verify(&mut file)?;
+    let mut reader = payload_reader(&mut file, payload_len)?;
+    let _: SnapshotMetadata = read_value(&mut reader, payload_len)?;
+    PreparedSnapshot::write_payload(path, version, |mut out| {
+        bincode::serialize_into(&mut out, metadata)?;
+        std::io::copy(&mut reader, &mut out)?;
+        Ok(())
+    })
+}
+
 /// A checked snapshot file, open for reading a chunk at a time. Holding it open keeps its
 /// contents readable even after a newer snapshot has been renamed over the same path, so a
 /// transfer in progress sends one snapshot from start to end.
 #[derive(Debug)]
 pub struct SnapshotFile {
-    file: File,
+    file: Arc<File>,
     len: u64,
+    /// Deletes a file that was made only to be sent.
+    temporary: Option<PreparedSnapshot>,
+}
+
+impl Drop for SnapshotFile {
+    /// Deleting a file of many gigabytes takes a while, and this can happen in the event loop.
+    fn drop(&mut self) {
+        if let Some(temporary) = self.temporary.take() {
+            let file = self.file.clone();
+            std::thread::spawn(move || {
+                drop(temporary);
+                drop(file);
+            });
+        }
+    }
 }
 
 impl SnapshotFile {
@@ -99,7 +161,29 @@ impl SnapshotFile {
         // Every version starts the payload with the metadata.
         let metadata = read_value(payload_reader(&mut file, payload_len)?, payload_len)?;
         let len = HEADER_LEN as u64 + payload_len;
-        Ok((metadata, Self { file, len }))
+        let file = Self {
+            file: Arc::new(file),
+            len,
+            temporary: None,
+        };
+        Ok((metadata, file))
+    }
+
+    /// Opens a file this node has just written, to be sent and deleted after that. Not read
+    /// through first, as it can be very large: whoever receives it checks it.
+    pub fn temporary(
+        prepared: PreparedSnapshot,
+    ) -> Result<(SnapshotMetadata, Self), SnapshotError> {
+        let mut file = File::open(prepared.path())?;
+        let len = file.metadata()?.len();
+        let payload_len = len.saturating_sub(HEADER_LEN as u64);
+        let metadata = read_value(payload_reader(&mut file, payload_len)?, payload_len)?;
+        let file = Self {
+            file: Arc::new(file),
+            len,
+            temporary: Some(prepared),
+        };
+        Ok((metadata, file))
     }
 }
 

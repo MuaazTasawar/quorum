@@ -1,8 +1,9 @@
 use crate::checksum::crc32;
 use crate::hard_state::sync_parent_dir;
 use raft_core::LogEntry;
+use std::borrow::Borrow;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// The format this build writes. Version 1 is the original headerless format, which is
@@ -81,8 +82,10 @@ pub enum WalFormat {
 /// What `Wal::recover` found on disk.
 #[derive(Debug)]
 pub struct WalRecovery {
-    /// Every complete record, in order.
+    /// Every complete record, in order, except those that were not asked for.
     pub entries: Vec<LogEntry>,
+    /// How many of those there were (see [`Wal::recover_after`]).
+    pub skipped: u64,
     /// Bytes of an incomplete record at the very end of the file that were cut
     /// off. Non-zero means the process died in the middle of a write that was
     /// never acknowledged (see `Wal::recover`).
@@ -135,9 +138,9 @@ pub(crate) fn encode_record(entry: &LogEntry, out: &mut Vec<u8>) -> Result<(), W
 }
 
 /// The whole file in the current format: header, then every entry.
-fn encode_file(entries: &[LogEntry]) -> Result<Vec<u8>, WalError> {
+fn encode_file(entries: &[impl Borrow<LogEntry>]) -> Result<Vec<u8>, WalError> {
     let mut buffer = header().to_vec();
-    for entry in entries {
+    for entry in entries.iter().map(Borrow::borrow) {
         encode_record(entry, &mut buffer)?;
     }
     Ok(buffer)
@@ -146,9 +149,11 @@ fn encode_file(entries: &[LogEntry]) -> Result<Vec<u8>, WalError> {
 /// The records found in a file.
 struct Parsed {
     entries: Vec<LogEntry>,
+    /// How many were left out because they were not asked for.
+    skipped: u64,
     /// How many bytes the header and the complete records occupy; anything after that is
     /// an incomplete record at the end of the data (a torn write).
-    valid_len: usize,
+    valid_len: u64,
     format: WalFormat,
 }
 
@@ -160,23 +165,26 @@ fn read_u32(bytes: &[u8]) -> u32 {
 /// from one of these boundaries to the end of the file.
 const SECTOR: usize = 512;
 
-/// Whether the bytes from `start` on look like the end of a write that never reached the
+/// Whether the bytes of the file from `start` on look like the end of a write that never reached the
 /// disk: all zeros, or zeros from a sector boundary inside them to the end of the file.
 /// That is what a file system leaves when a crash comes after the file grew but before
 /// all of its data was written. A flipped bit or a bad sector in data that WAS written
 /// does not look like this.
-fn unwritten_tail(bytes: &[u8], start: usize) -> bool {
-    let zeros_from = bytes
-        .iter()
-        .rposition(|&b| b != 0)
-        .map_or(0, |last| last + 1);
-    if zeros_from <= start {
-        return true;
-    }
-    zeros_from.next_multiple_of(SECTOR) < bytes.len()
+fn unwritten_tail(file: &mut (impl Read + Seek), len: u64, start: u64) -> std::io::Result<bool> {
+    // If these are all zero, the zeros begin before the last boundary.
+    let from = len.saturating_sub(2 * SECTOR as u64).max(start);
+    let mut end = Vec::new();
+    file.seek(SeekFrom::Start(from))?;
+    file.take(len - from).read_to_end(&mut end)?;
+    Ok(match end.iter().rposition(|&b| b != 0) {
+        Some(last) => (from + last as u64 + 1).next_multiple_of(SECTOR as u64) < len,
+        None => true,
+    })
 }
 
-/// Parses as many complete records as the bytes hold, in whichever format they are in.
+/// Parses as many complete records as the file holds, in whichever format they are in. Entries
+/// with an index up to `after` are checked and counted, but not kept: a log can be much larger than
+/// what is still needed of it, and than what fits in memory.
 ///
 /// Only the end of the LAST write counts as torn: a record cut short by the end of the
 /// file, or, in the current format, a record that fails a check where the rest of the
@@ -184,76 +192,104 @@ fn unwritten_tail(bytes: &[u8], start: usize) -> bool {
 /// wrong (a checksum that does not match, an entry that does not decode) is real
 /// corruption and is returned as an error, never skipped: a damaged record may hold an
 /// entry that was acknowledged.
-fn parse_records(bytes: &[u8]) -> Result<Parsed, WalError> {
-    if bytes.is_empty() {
+fn parse_records(file: &mut (impl Read + Seek), after: u64) -> Result<Parsed, WalError> {
+    let len = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut start = vec![0; HEADER_LEN.min(len as usize)];
+    file.read_exact(&mut start)?;
+    if start.len() < HEADER_LEN && header().starts_with(&start) {
+        // Empty, or the very first write was cut off inside the header: nothing was ever stored.
         return Ok(Parsed {
             entries: Vec::new(),
+            skipped: 0,
             valid_len: 0,
             format: WalFormat::Checksummed,
         });
     }
-    if bytes.len() < HEADER_LEN && header().starts_with(bytes) {
-        // The very first write was cut off inside the header: nothing was ever stored.
-        return Ok(Parsed {
-            entries: Vec::new(),
-            valid_len: 0,
-            format: WalFormat::Checksummed,
-        });
-    }
-    if bytes.len() >= HEADER_LEN && &bytes[..4] == MAGIC {
-        let version = read_u32(&bytes[4..8]);
+    if start.len() == HEADER_LEN && &start[..4] == MAGIC {
+        let version = read_u32(&start[4..]);
         if version != WAL_FORMAT_VERSION {
             return Err(WalError::UnsupportedVersion(version));
         }
-        return parse_checksummed(bytes);
+        return parse_checksummed(file, len, after);
     }
-    parse_legacy(bytes)
+    file.read_to_end(&mut start)?;
+    let mut parsed = parse_legacy(&start)?;
+    let before = parsed.entries.len();
+    parsed.entries.retain(|e| e.index > after);
+    parsed.skipped = (before - parsed.entries.len()) as u64;
+    Ok(parsed)
 }
 
-fn parse_checksummed(bytes: &[u8]) -> Result<Parsed, WalError> {
+/// The file is positioned behind the header.
+fn parse_checksummed(
+    file: &mut (impl Read + Seek),
+    len: u64,
+    after: u64,
+) -> Result<Parsed, WalError> {
     let mut entries: Vec<LogEntry> = Vec::new();
-    let mut offset = HEADER_LEN;
+    let (mut skipped, mut after_index) = (0, None);
+    let mut offset = HEADER_LEN as u64;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut frame = [0; FRAME_LEN];
+    let mut payload = Vec::new();
 
-    while offset < bytes.len() {
-        let remaining = &bytes[offset..];
-        if remaining.len() < FRAME_LEN {
-            break; // not even a whole frame
-        }
-        let damaged = || {
-            if unwritten_tail(bytes, offset) {
-                None // the last write, cut short: never acknowledged
-            } else {
-                Some(WalError::Checksum {
-                    offset: offset as u64,
-                    after_index: entries.last().map(|e| e.index),
-                })
+    // Ends early at a last write that was cut short, which was never acknowledged.
+    while len - offset >= FRAME_LEN as u64 {
+        reader.read_exact(&mut frame)?;
+        let mut intact = crc32(&frame[..4]) == read_u32(&frame[4..]);
+        let size = u64::from(read_u32(&frame));
+        if intact {
+            if len - offset - (FRAME_LEN as u64) < size {
+                break; // a sound length, but the entry runs past the end
             }
-        };
-        if crc32(&remaining[..4]) != read_u32(&remaining[4..]) {
-            match damaged() {
-                Some(error) => return Err(error),
-                None => break,
+            payload.resize(size as usize, 0);
+            reader.read_exact(&mut payload)?;
+            intact = crc32(&payload) == read_u32(&frame[8..]);
+        }
+        if !intact {
+            if unwritten_tail(reader.get_mut(), len, offset)? {
+                break;
             }
+            return Err(WalError::Checksum {
+                offset,
+                after_index,
+            });
         }
-        let len = read_u32(remaining) as usize;
-        if remaining.len() - FRAME_LEN < len {
-            break; // a sound length, but the entry runs past the end: the last write
+        let entry: LogEntry = bincode::deserialize(&payload)?;
+        after_index = Some(entry.index);
+        if entry.index > after {
+            entries.push(entry);
+        } else {
+            skipped += 1;
         }
-        let payload = &remaining[FRAME_LEN..FRAME_LEN + len];
-        if crc32(payload) != read_u32(&remaining[8..]) {
-            match damaged() {
-                Some(error) => return Err(error),
-                None => break,
-            }
-        }
-        entries.push(bincode::deserialize(payload)?);
-        offset += FRAME_LEN + len;
+        offset += FRAME_LEN as u64 + size;
     }
     Ok(Parsed {
         entries,
+        skipped,
         valid_len: offset,
         format: WalFormat::Checksummed,
     })
+}
+
+/// The entry in the record that `bytes`, from place `offset` of some file, begin with, and the
+/// length of the record.
+pub(crate) fn read_record(bytes: &[u8], offset: u64) -> Result<(LogEntry, usize), WalError> {
+    let damaged = WalError::Checksum {
+        offset,
+        after_index: None,
+    };
+    if bytes.len() < FRAME_LEN || crc32(&bytes[..4]) != read_u32(&bytes[4..]) {
+        return Err(damaged);
+    }
+    let end = FRAME_LEN + read_u32(bytes) as usize;
+    match bytes.get(FRAME_LEN..end) {
+        Some(payload) if crc32(payload) == read_u32(&bytes[8..]) => {
+            Ok((bincode::deserialize(payload)?, end))
+        }
+        _ => Err(damaged),
+    }
 }
 
 /// No record of the legacy format was longer: entries had to fit in one message between nodes.
@@ -283,7 +319,8 @@ fn parse_legacy(bytes: &[u8]) -> Result<Parsed, WalError> {
     }
     Ok(Parsed {
         entries,
-        valid_len: offset,
+        skipped: 0,
+        valid_len: offset as u64,
         format: WalFormat::Legacy,
     })
 }
@@ -291,7 +328,10 @@ fn parse_legacy(bytes: &[u8]) -> Result<Parsed, WalError> {
 /// Writes a complete file in the current format next to `path`, durably, to be renamed over
 /// it. The rename is atomic on the same file system, so a crash leaves either the old file or
 /// the new one, never a half-written WAL.
-fn write_replacement(path: &Path, entries: &[LogEntry]) -> Result<(File, PathBuf), WalError> {
+fn write_replacement(
+    path: &Path,
+    entries: &[impl Borrow<LogEntry>],
+) -> Result<(File, PathBuf), WalError> {
     let tmp_path = path.with_extension("wal.tmp");
     match std::fs::remove_file(&tmp_path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -374,7 +414,7 @@ impl Wal {
     /// acknowledged until this returns, and by then all of it is on disk. If the
     /// process dies part-way through, the unfinished tail is dropped on recovery
     /// (see `recover`), which is safe because none of it was ever acknowledged.
-    pub fn append_batch(&mut self, entries: &[LogEntry]) -> Result<(), WalError> {
+    pub fn append_batch(&mut self, entries: &[impl Borrow<LogEntry>]) -> Result<(), WalError> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -382,7 +422,7 @@ impl Wal {
         if self.needs_header {
             buffer.extend_from_slice(&header());
         }
-        for entry in entries {
+        for entry in entries.iter().map(Borrow::borrow) {
             encode_record(entry, &mut buffer)?;
         }
         self.file.write_all(&buffer)?;
@@ -405,9 +445,9 @@ impl Wal {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let bytes = std::fs::read(path)?;
-        let parsed = parse_records(&bytes)?;
-        if parsed.valid_len < bytes.len() {
+        let mut file = File::open(path)?;
+        let parsed = parse_records(&mut file, 0)?;
+        if parsed.valid_len < file.metadata()?.len() {
             return Err(WalError::Truncated);
         }
         Ok(parsed.entries)
@@ -427,29 +467,39 @@ impl Wal {
     /// complete record whose checksum does not match, or that fails to decode, is
     /// corruption: recovery fails and the file is left untouched.
     pub fn recover(path: impl AsRef<Path>) -> Result<WalRecovery, WalError> {
+        Self::recover_after(path, 0)
+    }
+
+    /// The same, but returns only the entries after index `after`. The others are checked all the
+    /// same, but never all in memory.
+    pub fn recover_after(path: impl AsRef<Path>, after: u64) -> Result<WalRecovery, WalError> {
         let path = path.as_ref();
         if !path.exists() {
             return Ok(WalRecovery {
                 entries: Vec::new(),
+                skipped: 0,
                 discarded_bytes: 0,
                 format: WalFormat::Checksummed,
             });
         }
-        let bytes = std::fs::read(path)?;
+        let mut file = File::open(path)?;
         let Parsed {
             entries,
+            skipped,
             valid_len,
             format,
-        } = parse_records(&bytes)?;
-        let discarded_bytes = (bytes.len() - valid_len) as u64;
+        } = parse_records(&mut file, after)?;
+        let discarded_bytes = file.metadata()?.len() - valid_len;
+        drop(file);
 
         if discarded_bytes > 0 {
             let file = OpenOptions::new().write(true).open(path)?;
-            file.set_len(valid_len as u64)?;
+            file.set_len(valid_len)?;
             file.sync_all()?;
         }
         Ok(WalRecovery {
             entries,
+            skipped,
             discarded_bytes,
             format,
         })
@@ -485,7 +535,7 @@ impl Wal {
 
     /// Atomically replaces everything in the log by `entries`. Costs in proportion to those, not
     /// to what the file holds now, which is never read.
-    pub fn replace_with(&mut self, entries: &[LogEntry]) -> Result<(), WalError> {
+    pub fn replace_with(&mut self, entries: &[impl Borrow<LogEntry>]) -> Result<(), WalError> {
         let (file, tmp_path) = write_replacement(&self.path, entries)?;
         self.swap_in(file, &tmp_path)
     }
@@ -604,6 +654,58 @@ mod tests {
     }
 
     #[test]
+    fn entries_that_are_not_needed_are_checked_and_counted_but_not_returned() {
+        let dir = TestDir::new();
+        Wal::open(dir.wal())
+            .unwrap()
+            .append_batch(&entries(10))
+            .unwrap();
+        let recovery = Wal::recover_after(dir.wal(), 7).unwrap();
+        assert_eq!(recovery.skipped, 7);
+        assert_eq!(recovery.entries, entries(10)[7..]);
+        std::fs::write(dir.0.join("old"), legacy_file(&entries(10))).unwrap();
+        let recovery = Wal::recover_after(dir.0.join("old"), 7).unwrap();
+        assert_eq!((recovery.skipped, recovery.entries.len()), (7, 3));
+
+        let mut bytes = std::fs::read(dir.wal()).unwrap();
+        let place = record_offsets(&bytes)[2] + FRAME_LEN + 3;
+        bytes[place] ^= 1;
+        std::fs::write(dir.wal(), bytes).unwrap();
+        assert!(matches!(
+            Wal::recover_after(dir.wal(), 7),
+            Err(WalError::Checksum {
+                after_index: Some(2),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_long_end_that_was_never_written_is_told_from_damage() {
+        let dir = TestDir::new();
+        let large = LogEntry {
+            command: vec![1; 300_000],
+            ..entry(1, 3, "")
+        };
+        let mut wal = Wal::open(dir.wal()).unwrap();
+        wal.append_batch(&entries(2)).unwrap();
+        wal.append(&large).unwrap();
+        drop(wal);
+        let whole = std::fs::read(dir.wal()).unwrap();
+        for zeros_from in [1024, 100_096, 299_008] {
+            let mut bytes = whole.clone();
+            bytes[zeros_from..].fill(0);
+            std::fs::write(dir.wal(), &bytes).unwrap();
+            assert_eq!(Wal::recover(dir.wal()).unwrap().entries.len(), 2);
+
+            // With anything after the zeros it is no write that was cut short.
+            *bytes.last_mut().unwrap() = 1;
+            std::fs::write(dir.wal(), &bytes).unwrap();
+            assert!(Wal::recover(dir.wal()).is_err());
+        }
+    }
+
+    #[test]
     fn a_batch_costs_one_sync_however_many_entries_it_holds() {
         let dir = TestDir::new();
         let mut wal = Wal::open(dir.wal()).unwrap();
@@ -625,7 +727,7 @@ mod tests {
     fn an_empty_batch_writes_and_syncs_nothing() {
         let dir = TestDir::new();
         let mut wal = Wal::open(dir.wal()).unwrap();
-        wal.append_batch(&[]).unwrap();
+        wal.append_batch(crate::persistence::NO_ENTRIES).unwrap();
         assert_eq!(wal.sync_count(), 0);
         assert!(Wal::replay(dir.wal()).unwrap().is_empty());
     }

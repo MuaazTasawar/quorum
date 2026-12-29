@@ -153,8 +153,9 @@ impl Cluster {
                 self.config.id,
                 &self.membership,
             );
-        // The state can be frozen for one purpose at a time.
-        if !ready || self.taking_snapshot {
+        // In memory, the state can be frozen for one purpose at a time.
+        let on_disk = self.kv_store.is_on_disk();
+        if !ready || (self.taking_snapshot && !on_disk) {
             return;
         }
         let index = self.volatile.last_applied;
@@ -176,7 +177,7 @@ impl Cluster {
         let slot = self.backups.slot.clone();
         let path = self.storage_dir().join(BACKUP_FILE);
         let state = self.kv_store.freeze();
-        self.jobs.submit(Box::new(move || {
+        let job: jobs::Job = Box::new(move || {
             JobResult::BackupWritten(guarded(move || {
                 let on_disk = PreparedSnapshot::write(&path, &metadata, &state)?;
                 drop(state);
@@ -189,7 +190,12 @@ impl Cluster {
                     _slot: slot,
                 })
             }))
-        }));
+        });
+        if on_disk {
+            self.jobs.submit_beside(job);
+        } else {
+            self.jobs.submit(job);
+        }
     }
 
     pub(super) fn backup_written(&mut self, result: Result<BackupFile, String>) {

@@ -188,7 +188,7 @@ def create(state, options):
         data = STATE / "user-data"
         script = USER_DATA.format(until=until, more=BUILD_TOOLS if name == "driver" else "")
         data.write_text(script, newline="\n")
-        disk = {"VolumeSize": 20, "VolumeType": "gp3", "DeleteOnTermination": True}
+        disk = {"VolumeSize": options.disk, "VolumeType": "gp3", "DeleteOnTermination": True}
         made = aws(
             state, "run-instances", "--image-id", image["ImageId"], "--instance-type", kind,
             "--key-name", NAME, "--security-group-ids", group, "--subnet-id", subnet["SubnetId"],
@@ -277,6 +277,7 @@ def main():
     p.add_argument("--profile", default="")
     p.add_argument("--nodes", type=int, default=5)
     p.add_argument("--hours", type=float, default=3, help="every machine deletes itself after this")
+    p.add_argument("--disk", type=int, default=20, help="gigabytes for every machine")
     p.add_argument("--node-type", default="c7i-flex.large")
     p.add_argument("--driver-type", default="m7i-flex.large")
     p.set_defaults(action=up)

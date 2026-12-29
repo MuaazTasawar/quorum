@@ -32,14 +32,19 @@ async fn main() -> anyhow::Result<()> {
         "starting quorum node"
     );
 
+    if matches!(config.data, storage::DataMode::Disk(_)) {
+        storage::allocator::prefer_little_memory();
+    }
+
     // Recovers the log AND the hard state (current_term / voted_for) from disk.
     // A node that restarts without its vote could vote twice in one term, so a
     // corrupt hard-state file stops startup here instead of silently resetting.
-    let recovered = Persistence::open(&config.storage_dir)?;
+    let recovered = Persistence::open_with(&config.storage_dir, config.data)?;
     tracing::info!(
         term = recovered.hard_state.current_term,
         voted_for = ?recovered.hard_state.voted_for,
         recovered_entries = recovered.entries.len(),
+        data_on_disk = recovered.state.is_on_disk(),
         "recovered state from disk"
     );
     if recovered.discarded_wal_bytes > 0 {

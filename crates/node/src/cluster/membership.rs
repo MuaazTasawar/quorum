@@ -76,6 +76,7 @@ impl Cluster {
                         id,
                         addr,
                         deadline: Instant::now() + self.config.catch_up_timeout,
+                        progress: LearnerProgress::default(),
                     },
                 });
                 self.broadcast_append_entries();
@@ -113,9 +114,19 @@ impl Cluster {
         let PendingAdmin { respond_to, stage } = pending;
 
         match stage {
-            AdminStage::CatchingUp { id, addr, deadline } => {
+            AdminStage::CatchingUp {
+                id,
+                addr,
+                mut deadline,
+                mut progress,
+            } => {
+                let now_at = self.learner_progress(id);
+                if now_at > progress || self.learner_is_busy(id) {
+                    deadline = Instant::now() + self.config.catch_up_timeout;
+                    progress = progress.max(now_at);
+                }
                 if respond_to.is_closed() || Instant::now() >= deadline {
-                    // The caller gave up, or the node is not catching up. Nothing was
+                    // The caller gave up, or the node has stopped catching up. Nothing was
                     // logged, so there is nothing to undo but the learner itself.
                     warn!(id, "new node did not catch up in time - abandoning the add");
                     self.drop_learner(id);
@@ -141,7 +152,12 @@ impl Cluster {
                 } else {
                     self.pending_admin = Some(PendingAdmin {
                         respond_to,
-                        stage: AdminStage::CatchingUp { id, addr, deadline },
+                        stage: AdminStage::CatchingUp {
+                            id,
+                            addr,
+                            deadline,
+                            progress,
+                        },
                     });
                 }
             }
@@ -170,6 +186,28 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    /// How much a learner has so far. With much data that takes hours, so what ends an attempt is
+    /// not the time it takes, but time without any progress.
+    fn learner_progress(&self, id: NodeId) -> LearnerProgress {
+        LearnerProgress {
+            matched: self.leader_state.match_index.get(&id).copied().unwrap_or(0),
+            snapshot: self.snapshot_sends.get(&id).map_or((0, 0), |sender| {
+                (sender.last_included_index(), sender.offset())
+            }),
+        }
+    }
+
+    /// Whether a learner that answers is waiting for something that shows no progress but takes
+    /// longer the more data there is: this node writing the snapshot for it, or the learner itself
+    /// checking and installing one it has received.
+    fn learner_is_busy(&self, id: NodeId) -> bool {
+        let answers = self.leader_state.last_ack.contains_key(&id) && !self.is_silent(id);
+        let installing = |sender: &SnapshotSender| sender.offset() == sender.total_len();
+        answers
+            && (self.needs_snapshot(id) && self.loading_snapshot
+                || self.snapshot_sends.get(&id).is_some_and(installing))
     }
 
     /// Appends a configuration entry to this leader's log, makes it durable, and

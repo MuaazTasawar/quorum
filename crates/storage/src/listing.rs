@@ -1,6 +1,6 @@
 //! Reading the keys that start with a prefix, in order, a page at a time.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::ops::Bound;
 
 /// Which keys to list. A page is read in one step, between two writes, so it is one moment of
@@ -45,59 +45,79 @@ pub(crate) struct Stored {
     pub expires_at_ms: u64,
 }
 
-/// Reads one page from `data` with `changes` (written: `Some`, deleted: `None`) on top of it.
-pub(crate) fn list(
-    data: &BTreeMap<String, Stored>,
-    changes: Option<&BTreeMap<String, Option<Stored>>>,
-    listing: &Listing,
-) -> Page {
-    let from = match listing.after.as_deref() {
-        Some(after) if after >= listing.prefix.as_str() => Bound::Excluded(after),
-        _ => Bound::Included(listing.prefix.as_str()),
-    };
-    let range = (from, Bound::Unbounded);
-    let mut data = data.range::<str, _>(range).peekable();
-    let mut changes = changes
-        .into_iter()
-        .flat_map(|changes| changes.range::<str, _>(range))
-        .peekable();
+impl Listing {
+    /// The keys to look at: from the first that can be in the page. There are others after the
+    /// last with the prefix.
+    pub(crate) fn range(&self) -> (Bound<&str>, Bound<&str>) {
+        let from = match self.after.as_deref() {
+            Some(after) if after >= self.prefix.as_str() => Bound::Excluded(after),
+            _ => Bound::Included(self.prefix.as_str()),
+        };
+        (from, Bound::Unbounded)
+    }
+}
 
-    let mut page = Page::default();
-    let mut bytes = 0;
-    loop {
+pub(crate) type Entry<'a> = (Cow<'a, str>, Cow<'a, Stored>);
+
+/// `data` with `changes` (written: `Some`, deleted: `None`) on top of it. Both must be in key
+/// order, and so is the result.
+pub(crate) fn merged<'a, E>(
+    data: impl Iterator<Item = Result<Entry<'a>, E>>,
+    changes: impl Iterator<Item = (&'a str, Option<&'a Stored>)>,
+) -> impl Iterator<Item = Result<Entry<'a>, E>> {
+    let mut data = data.peekable();
+    let mut changes = changes.peekable();
+    std::iter::from_fn(move || loop {
         // The lower key of the two comes next; of the same key, what changed counts.
         let changed = match (data.peek(), changes.peek()) {
-            (None, None) => break,
-            (Some((old, _)), Some((new, _))) => new <= old,
+            (Some(Err(_)), _) => false,
+            (Some(Ok((old, _))), Some((new, _))) => **new <= **old,
             (_, new) => new.is_some(),
         };
-        let next = if changed {
-            let next = changes.next().map(|(key, stored)| (key, stored.as_ref()));
-            data.next_if(|(old, _)| next.is_some_and(|(new, _)| new == *old));
-            next
-        } else {
-            data.next().map(|(key, stored)| (key, Some(stored)))
-        };
-        let Some((key, stored)) = next.filter(|(key, _)| key.starts_with(&listing.prefix)) else {
+        if !changed {
+            return data.next();
+        }
+        let (key, stored) = changes.next()?;
+        data.next_if(|old| matches!(old, Ok((old, _)) if *old == key));
+        if let Some(stored) = stored {
+            return Some(Ok((Cow::Borrowed(key), Cow::Borrowed(stored))));
+        }
+        // Deleted meanwhile: on to the next.
+    })
+}
+
+/// Fills one page from `entries`, which must begin at [`Listing::range`].
+pub(crate) fn page<'a, E>(
+    entries: impl Iterator<Item = Result<Entry<'a>, E>>,
+    listing: &Listing,
+) -> Result<Page, E> {
+    let mut page = Page::default();
+    let mut bytes = 0;
+    for entry in entries {
+        let (key, stored) = entry?;
+        if !key.starts_with(&listing.prefix) {
             break;
-        };
-        let Some(stored) = stored else {
-            continue; // deleted meanwhile
-        };
-        let value = listing.values.then_some(&stored.value);
-        bytes += key.len() + value.map_or(0, Vec::len);
+        }
+        bytes += key.len();
+        if listing.values {
+            bytes += stored.value.len();
+        }
         let full = !page.entries.is_empty() && bytes > listing.max_bytes;
         if full || page.entries.len() >= listing.limit {
             page.more = true;
             break;
         }
+        let expires_at_ms = (stored.expires_at_ms > 0).then_some(stored.expires_at_ms);
         page.entries.push(ListedKey {
-            key: key.clone(),
-            value: value.cloned(),
-            expires_at_ms: (stored.expires_at_ms > 0).then_some(stored.expires_at_ms),
+            key: key.into_owned(),
+            value: listing.values.then(|| match stored {
+                Cow::Borrowed(stored) => stored.value.clone(),
+                Cow::Owned(stored) => stored.value,
+            }),
+            expires_at_ms,
         });
     }
-    page
+    Ok(page)
 }
 
 #[cfg(test)]

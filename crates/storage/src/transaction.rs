@@ -33,11 +33,11 @@ pub enum Expected {
 
 impl Expected {
     /// Whether a key holding `current` (`None`: it does not exist) is as expected.
-    pub fn holds(&self, current: Option<&Vec<u8>>) -> bool {
+    pub fn holds(&self, current: Option<&[u8]>) -> bool {
         match self {
             Expected::Absent => current.is_none(),
             Expected::Present => current.is_some(),
-            Expected::Value(value) => current == Some(value),
+            Expected::Value(value) => current == Some(value.as_slice()),
         }
     }
 }

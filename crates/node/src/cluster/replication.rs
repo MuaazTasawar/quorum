@@ -122,6 +122,10 @@ impl Cluster {
 
     pub(super) fn apply_committed_entries(&mut self) {
         while self.volatile.last_applied < self.volatile.commit_index {
+            // Wait for the checkpoint that is under way, or about to be.
+            if self.disk_is_behind() {
+                break;
+            }
             let next_index = self.volatile.last_applied + 1;
             let Some(entry) = self.log.get(next_index) else {
                 break;

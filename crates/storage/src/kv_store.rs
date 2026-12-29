@@ -1,7 +1,13 @@
-use crate::listing::{self, Listing, Page, Stored};
+use crate::disk::{
+    Checkpoint, DiskData, DiskError, Everything, FrozenData, LastCheckpoint, Reading, Saved,
+};
+use crate::listing::{Listing, Page, Stored};
+use crate::memory::MemoryData;
 use crate::transaction::Transaction;
 use raft_core::{ConfigChange, NodeId};
+use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -182,21 +188,19 @@ impl Command {
 /// must be decided identically on every node, survive a change of leader, and travel in
 /// snapshots.
 ///
+/// The keys and values are in memory, or in a file on the disk with only the newest writes in
+/// memory ([`crate::disk`]). Which it is makes no difference to what a command does.
+///
 /// The store can be **frozen** ([`freeze`](Self::freeze)): the state at that moment is handed
 /// out to be written to disk by another thread while this one carries on applying entries.
-/// Freezing copies no data. The map is shared as it is and left untouched; what changes
-/// meanwhile is kept aside in `changes`, and [`thaw`](Self::thaw) folds it back in. So what a
+/// Freezing copies no data. In memory, the map is shared as it is and left untouched; what
+/// changes meanwhile is kept aside, and [`thaw`](Self::thaw) folds it back in. So what a
 /// snapshot costs the node is proportional to what is written while it is taken, not to the
 /// size of the state.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(from = "StateOwned")]
 pub struct KvStore {
-    /// In key order, so that keys can be listed by prefix.
-    data: Arc<BTreeMap<String, Stored>>,
-    /// While frozen: the keys written (`Some`) or deleted (`None`) since.
-    changes: Option<BTreeMap<String, Option<Stored>>>,
-    /// Every key that expires, soonest first. Follows from the data, so it is not in snapshots.
-    expiring: BTreeSet<(u64, String)>,
+    data: Data,
     /// Each behind its own `Arc`, so freezing copies pointers; at most `MAX_SESSIONS` of them.
     sessions: BTreeMap<u64, Arc<ClientSession>>,
     /// The latest time any `Timed` entry carried (milliseconds since the Unix epoch), 0 before
@@ -208,13 +212,53 @@ pub struct KvStore {
     keys_expired: u64,
 }
 
+#[derive(Debug)]
+enum Data {
+    Memory(MemoryData),
+    Disk(Box<DiskData>),
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Data::Memory(MemoryData::default())
+    }
+}
+
+/// The disk could not be read, or what is on it is damaged. The node cannot know what the state is
+/// and must stop: going on would make its data differ from the other nodes'.
+#[track_caller]
+fn readable<T>(result: Result<T, DiskError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read the data on disk - halting node");
+            panic!("fatal: cannot read the data on disk: {e}");
+        }
+    }
+}
+
 /// The state machine as it was when [`KvStore::freeze`] was called. Does not change, and can be
 /// sent to another thread. Encodes to exactly the bytes the store itself would have.
 #[derive(Debug, Serialize)]
 pub struct FrozenState {
-    data: Arc<BTreeMap<String, Stored>>,
+    data: FrozenKeys,
     sessions: BTreeMap<u64, Arc<ClientSession>>,
     clock_ms: u64,
+}
+
+#[derive(Debug)]
+enum FrozenKeys {
+    Memory(Arc<BTreeMap<String, Stored>>),
+    Disk(Box<FrozenData>),
+}
+
+impl Serialize for FrozenKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            FrozenKeys::Memory(data) => data.serialize(serializer),
+            FrozenKeys::Disk(data) => data.everything().serialize(serializer),
+        }
+    }
 }
 
 /// What a store is decoded from: the same fields, in the same order, as `FrozenState`.
@@ -227,32 +271,37 @@ struct StateOwned {
 
 impl From<StateOwned> for KvStore {
     fn from(state: StateOwned) -> Self {
-        let expiring = state
-            .data
-            .iter()
-            .filter(|(_, stored)| stored.expires_at_ms > 0)
-            .map(|(key, stored)| (stored.expires_at_ms, key.clone()))
-            .collect();
-        Self {
-            data: Arc::new(state.data),
-            expiring,
-            sessions: state.sessions,
-            clock_ms: state.clock_ms,
-            ..Self::default()
-        }
+        Self::from_parts(state.data, state.sessions, state.clock_ms)
     }
 }
 
 impl Serialize for KvStore {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut whole = self.clone();
-        whole.thaw();
-        FrozenState {
-            data: whole.data,
-            sessions: whole.sessions,
-            clock_ms: whole.clock_ms,
+        #[derive(Serialize)]
+        struct State<'a, D> {
+            data: &'a D,
+            sessions: &'a BTreeMap<u64, Arc<ClientSession>>,
+            clock_ms: u64,
         }
-        .serialize(serializer)
+        let (sessions, clock_ms) = (&self.sessions, self.clock_ms);
+        match &self.data {
+            Data::Memory(data) => State {
+                data: &data.whole(),
+                sessions,
+                clock_ms,
+            }
+            .serialize(serializer),
+            Data::Disk(data) => data
+                .with_everything(|data: &Everything| {
+                    State {
+                        data,
+                        sessions,
+                        clock_ms,
+                    }
+                    .serialize(serializer)
+                })
+                .map_err(S::Error::custom)?,
+        }
     }
 }
 
@@ -261,39 +310,70 @@ impl KvStore {
         Self::default()
     }
 
-    /// A store holding `data` and no sessions: what a snapshot from before sessions existed
-    /// decodes to.
-    pub(crate) fn from_data(data: BTreeMap<String, Vec<u8>>) -> Self {
-        Self::from_parts(data, BTreeMap::new(), 0)
-    }
-
-    /// A store from a snapshot written before keys could expire. `clock_ms` is 0 if it was
-    /// written before `Timed` existed.
+    /// A store in memory. `sessions` is empty and `clock_ms` is 0 in a snapshot written before
+    /// there were any.
     pub(crate) fn from_parts(
-        data: BTreeMap<String, Vec<u8>>,
+        data: BTreeMap<String, Stored>,
         sessions: BTreeMap<u64, Arc<ClientSession>>,
         clock_ms: u64,
     ) -> Self {
-        let stored = |value| Stored {
-            value,
-            expires_at_ms: 0,
-        };
-        let data = data.into_iter().map(|(key, value)| (key, stored(value)));
         Self {
-            data: Arc::new(data.collect()),
+            data: Data::Memory(MemoryData::new(data)),
             sessions,
             clock_ms,
             ..Self::default()
         }
     }
 
+    pub(crate) fn on_disk(
+        data: DiskData,
+        sessions: BTreeMap<u64, Arc<ClientSession>>,
+        clock_ms: u64,
+    ) -> Self {
+        Self {
+            data: Data::Disk(Box::new(data)),
+            sessions,
+            clock_ms,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn disk(&self) -> Option<&DiskData> {
+        match &self.data {
+            Data::Memory(_) => None,
+            Data::Disk(data) => Some(data),
+        }
+    }
+
+    /// Whether the keys and values are on the disk.
+    pub fn is_on_disk(&self) -> bool {
+        self.disk().is_some()
+    }
+
+    /// The store is this node's state from now on: its data file, if it has one, stays when the
+    /// store is dropped.
+    pub fn keep_file(&self) {
+        if let Some(data) = self.disk() {
+            data.file().keep();
+        }
+    }
+
+    /// The store has been replaced: its data file is deleted once nobody reads it any more.
+    pub fn retire_file(&self) {
+        if let Some(data) = self.disk() {
+            data.file().retire();
+        }
+    }
+
     /// Hands out the state as it is now, for another thread to write to disk, and keeps later
     /// changes aside until [`thaw`](Self::thaw). Freezing again starts a new frozen state.
     pub fn freeze(&mut self) -> FrozenState {
-        self.thaw();
-        self.changes = Some(BTreeMap::new());
+        let data = match &mut self.data {
+            Data::Memory(data) => FrozenKeys::Memory(data.freeze()),
+            Data::Disk(data) => FrozenKeys::Disk(Box::new(readable(data.freeze()))),
+        };
         FrozenState {
-            data: self.data.clone(),
+            data,
             sessions: self.sessions.clone(),
             clock_ms: self.clock_ms,
         }
@@ -301,80 +381,109 @@ impl KvStore {
 
     /// Folds what changed since [`freeze`](Self::freeze) back into the state. Drop the
     /// `FrozenState` first: while it is alive the whole map has to be copied to change it.
-    /// Does nothing if the store is not frozen.
+    /// Does nothing if the store is not frozen, or on the disk: there a
+    /// [checkpoint](Self::checkpointed) takes care of that.
     pub fn thaw(&mut self) {
-        let Some(changes) = self.changes.take() else {
-            return;
-        };
-        if changes.is_empty() {
-            return;
-        }
-        let data = Arc::make_mut(&mut self.data);
-        for (key, value) in changes {
-            match value {
-                Some(value) => data.insert(key, value),
-                None => data.remove(&key),
-            };
+        if let Data::Memory(data) = &mut self.data {
+            data.thaw();
         }
     }
 
     /// Whether changes are being kept aside, between `freeze` and `thaw`.
     pub fn is_frozen(&self) -> bool {
-        self.changes.is_some()
+        matches!(&self.data, Data::Memory(data) if data.is_frozen())
     }
 
-    /// Sets (`Some`) or deletes (`None`) a key and returns the value it held before.
+    /// Freezes the state to bring the data file up to it. `None` for a store in memory.
+    pub fn begin_checkpoint(&mut self) -> Option<Checkpoint> {
+        let Data::Disk(data) = &mut self.data else {
+            return None;
+        };
+        Some(Checkpoint {
+            data: readable(data.freeze()),
+            file: data.file().clone(),
+            sessions: self.sessions.clone(),
+            clock_ms: self.clock_ms,
+        })
+    }
+
+    /// A checkpoint of this store is on the disk. Returns what is no longer needed in memory:
+    /// freeing it takes a while.
+    pub fn checkpointed(&mut self, saved: &Saved) -> Option<impl Send + 'static> {
+        match &mut self.data {
+            Data::Memory(_) => None,
+            Data::Disk(data) => Some(data.checkpointed(saved)),
+        }
+    }
+
+    /// The last checkpoint, to be sent to another node. `None` for a store in memory.
+    pub fn last_checkpoint(&self) -> Option<LastCheckpoint> {
+        self.disk().map(|data| LastCheckpoint(data.file().clone()))
+    }
+
+    /// How much was written since the last checkpoint and is held in memory until the next, in
+    /// bytes. 0 for a store in memory.
+    pub fn unsaved_bytes(&self) -> usize {
+        self.disk().map_or(0, DiskData::unsaved_bytes)
+    }
+
+    /// About how large a snapshot of the last checkpoint is. `None` for a store in memory.
+    pub fn checkpoint_bytes(&self) -> Option<u64> {
+        self.disk().map(|data| data.totals().data_bytes)
+    }
+
+    /// The size of the data file. `None` for a store in memory.
+    pub fn data_file_bytes(&self) -> Option<u64> {
+        self.disk().map(DiskData::file_bytes)
+    }
+
+    /// Sets (`Some`) or deletes (`None`) a key. Returns the value it held before, but only if the
+    /// data is in memory: on the disk that would cost a read for every write.
     fn write(&mut self, key: &str, value: Option<Vec<u8>>) -> Option<Vec<u8>> {
         self.write_expiring(key, value, 0)
     }
 
     /// The same, for a value that expires at `expires_at_ms` (0: never). Whatever is written
-    /// replaces the key's earlier expiry too.
+    /// replaces the key's earlier expiry too, and a key that is deleted has none.
     fn write_expiring(
         &mut self,
         key: &str,
         value: Option<Vec<u8>>,
         expires_at_ms: u64,
     ) -> Option<Vec<u8>> {
-        // A key that is deleted has nothing left to expire.
-        let expires_at_ms = if value.is_some() { expires_at_ms } else { 0 };
         let written = value.map(|value| Stored {
             value,
             expires_at_ms,
         });
-        if expires_at_ms > 0 {
-            self.expiring.insert((expires_at_ms, key.to_string()));
-        }
-        let previous = if let Some(changes) = &mut self.changes {
-            match changes.insert(key.to_string(), written) {
-                Some(previous) => previous,
-                None => self.data.get(key).cloned(),
+        match &mut self.data {
+            Data::Memory(data) => data.write(key, written),
+            Data::Disk(data) => {
+                data.write(key, written);
+                None
             }
-        } else {
-            let data = Arc::make_mut(&mut self.data);
-            match written {
-                Some(written) => data.insert(key.to_string(), written),
-                None => data.remove(key),
-            }
-        };
-        let previous = previous?;
-        if previous.expires_at_ms > 0 && previous.expires_at_ms != expires_at_ms {
-            self.expiring
-                .remove(&(previous.expires_at_ms, key.to_string()));
         }
-        Some(previous.value)
+    }
+
+    fn first_expired(&mut self, now_ms: u64) -> Option<String> {
+        match &mut self.data {
+            Data::Memory(data) => data.first_expired(now_ms),
+            Data::Disk(data) => readable(data.first_expired(now_ms)),
+        }
+    }
+
+    /// Whether a key expired by `now_ms` and is still there.
+    pub fn has_expired(&mut self, now_ms: u64) -> bool {
+        self.first_expired(now_ms).is_some()
     }
 
     /// Removes what expired by `now_ms`, as [`Command::ExpireKeys`] says.
     fn expire_keys(&mut self, now_ms: u64) {
         for _ in 0..MAX_EXPIRED_PER_ENTRY {
-            if self.next_expiry_ms().is_none_or(|at| at > now_ms) {
+            let Some(key) = self.first_expired(now_ms) else {
                 return;
-            }
-            if let Some((_, key)) = self.expiring.pop_first() {
-                self.write(&key, None);
-                self.keys_expired += 1;
-            }
+            };
+            self.write(&key, None);
+            self.keys_expired += 1;
         }
     }
 
@@ -447,7 +556,7 @@ impl KvStore {
         let failed = transaction
             .checks
             .iter()
-            .position(|check| !check.expected.holds(self.get(&check.key)));
+            .position(|check| !check.expected.holds(self.value(&check.key).as_deref()));
         if let Some(position) = failed {
             return ApplyOutcome::Conflict(position as u32);
         }
@@ -587,27 +696,45 @@ impl KvStore {
         self.sessions.get(&client_id).map(Arc::as_ref)
     }
 
-    pub fn get(&self, key: &str) -> Option<&Vec<u8>> {
-        let stored = match self.changes.as_ref().and_then(|c| c.get(key)) {
-            Some(changed) => changed.as_ref(),
-            None => self.data.get(key),
-        };
-        stored.map(|stored| &stored.value)
+    fn value(&self, key: &str) -> Option<Cow<'_, [u8]>> {
+        match &self.data {
+            Data::Memory(data) => data.get(key).map(|value| Cow::Borrowed(value.as_slice())),
+            Data::Disk(data) => readable(data.get(key)).map(Cow::Owned),
+        }
     }
 
-    /// One page of the keys that start with a prefix.
+    /// The value of a key. Waits for the disk if it has to: see [`begin_get`](Self::begin_get).
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.value(key).map(Cow::into_owned)
+    }
+
+    /// The value of a key as it is now, or what is left to do to get it from the disk.
+    pub fn begin_get(&self, key: &str) -> Reading<Option<Vec<u8>>> {
+        match &self.data {
+            Data::Memory(data) => Reading::Done(data.get(key).cloned()),
+            Data::Disk(data) => readable(data.begin_get(key)),
+        }
+    }
+
+    /// One page of the keys that start with a prefix. Waits for the disk if it has to.
     pub fn list(&self, listing: &Listing) -> Page {
-        listing::list(&self.data, self.changes.as_ref(), listing)
+        readable(self.begin_list(listing).finish())
     }
 
-    /// When the next key expires (milliseconds since the Unix epoch), if any does.
-    pub fn next_expiry_ms(&self) -> Option<u64> {
-        self.expiring.first().map(|(at, _)| *at)
+    /// The same page as it is now, or what is left to do to get it from the disk.
+    pub fn begin_list(&self, listing: &Listing) -> Reading<Page> {
+        match &self.data {
+            Data::Memory(data) => Reading::Done(data.list(listing)),
+            Data::Disk(data) => readable(data.begin_list(listing)),
+        }
     }
 
-    /// How many keys expire some day.
+    /// How many keys expire some day. On the disk: as of the last checkpoint.
     pub fn expiring_count(&self) -> usize {
-        self.expiring.len()
+        match &self.data {
+            Data::Memory(data) => data.expiring_count(),
+            Data::Disk(data) => data.totals().expiring as usize,
+        }
     }
 
     /// Keys removed for having expired since this process started.
@@ -615,16 +742,13 @@ impl KvStore {
         self.keys_expired
     }
 
+    /// How many keys there are. On the disk: as of the last checkpoint, because finding out
+    /// whether a write added a key would cost a read.
     pub fn len(&self) -> usize {
-        let mut len = self.data.len();
-        for (key, value) in self.changes.iter().flatten() {
-            match (self.data.contains_key(key), value.is_some()) {
-                (false, true) => len += 1,
-                (true, false) => len -= 1,
-                _ => {}
-            }
+        match &self.data {
+            Data::Memory(data) => data.len(),
+            Data::Disk(data) => data.totals().keys as usize,
         }
-        len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -655,7 +779,7 @@ mod tests {
         let result = store.apply(&Command::NoOp);
         assert!(result.is_none());
         assert_eq!(store.len(), 1); // untouched
-        assert_eq!(store.get("k"), Some(&b"v".to_vec()));
+        assert_eq!(store.get("k"), Some(b"v".to_vec()));
     }
 
     #[test]
@@ -790,7 +914,7 @@ mod tests {
         assert_eq!(store.apply_entry(4, &first), ApplyOutcome::Duplicate);
         assert_eq!(
             store.get("k"),
-            Some(&b"b".to_vec()),
+            Some(b"b".to_vec()),
             "the retry must not undo b"
         );
     }
@@ -813,7 +937,7 @@ mod tests {
             store.apply_entry(4, &in_session(1, 2, 1, put("b", "x"))),
             ApplyOutcome::Duplicate
         );
-        assert_eq!(store.get("b"), Some(&b"2".to_vec()));
+        assert_eq!(store.get("b"), Some(b"2".to_vec()));
     }
 
     #[test]
@@ -833,7 +957,7 @@ mod tests {
             store.apply_entry(6, &in_session(1, 2, 2, put("k", "stale"))),
             ApplyOutcome::Duplicate
         );
-        assert_eq!(store.get("k"), Some(&b"4".to_vec()));
+        assert_eq!(store.get("k"), Some(b"4".to_vec()));
         // The floor never moves back.
         store.apply_entry(7, &in_session(1, 5, 2, put("k", "5")));
         assert_eq!(store.session(1).unwrap().floor, 4);
@@ -877,7 +1001,7 @@ mod tests {
             store.apply_entry(max + 2, &in_session(1, max + 1, 1, put("k", "over"))),
             ApplyOutcome::SessionFull
         );
-        assert_eq!(store.get("k"), Some(&b"v".to_vec()));
+        assert_eq!(store.get("k"), Some(b"v".to_vec()));
         // Acknowledging frees room.
         assert!(matches!(
             store.apply_entry(max + 3, &in_session(1, max + 1, max + 1, put("k", "ok"))),
@@ -988,10 +1112,10 @@ mod tests {
         assert_eq!(set(&mut store, "added", "x"), None);
         assert_eq!(delete(&mut store, "never-there"), None);
         let check = |store: &KvStore| {
-            assert_eq!(store.get("kept"), Some(&b"old".to_vec()));
-            assert_eq!(store.get("changed"), Some(&b"newer".to_vec()));
+            assert_eq!(store.get("kept"), Some(b"old".to_vec()));
+            assert_eq!(store.get("changed"), Some(b"newer".to_vec()));
             assert_eq!(store.get("deleted"), None);
-            assert_eq!(store.get("added"), Some(&b"x".to_vec()));
+            assert_eq!(store.get("added"), Some(b"x".to_vec()));
             assert_eq!(store.len(), 3);
         };
         check(&store);
@@ -999,8 +1123,8 @@ mod tests {
         // The frozen state holds none of it.
         let then = decoded(&frozen);
         assert_eq!(then.len(), 3);
-        assert_eq!(then.get("changed"), Some(&b"old".to_vec()));
-        assert_eq!(then.get("deleted"), Some(&b"old".to_vec()));
+        assert_eq!(then.get("changed"), Some(b"old".to_vec()));
+        assert_eq!(then.get("deleted"), Some(b"old".to_vec()));
         assert_eq!(then.get("added"), None);
 
         // Encoding the store itself mid-freeze includes everything.
@@ -1014,18 +1138,28 @@ mod tests {
         check(&store);
     }
 
+    fn map_of(store: &KvStore) -> *const BTreeMap<String, Stored> {
+        match &store.data {
+            Data::Memory(data) => Arc::as_ptr(&data.data),
+            Data::Disk(_) => unreachable!(),
+        }
+    }
+
     #[test]
     fn freezing_and_thawing_copy_no_data() {
         let mut store = KvStore::new();
         set(&mut store, "a", "1");
-        let map = Arc::as_ptr(&store.data);
+        let map = map_of(&store);
         let frozen = store.freeze();
-        assert_eq!(Arc::as_ptr(&frozen.data), map, "shared, not copied");
+        assert!(
+            matches!(&frozen.data, FrozenKeys::Memory(data) if Arc::as_ptr(data) == map),
+            "shared, not copied"
+        );
         set(&mut store, "b", "2");
-        assert_eq!(Arc::as_ptr(&store.data), map, "nor copied by a write");
+        assert_eq!(map_of(&store), map, "nor copied by a write");
         drop(frozen);
         store.thaw();
-        assert_eq!(Arc::as_ptr(&store.data), map);
+        assert_eq!(map_of(&store), map);
         assert_eq!(store.len(), 2);
     }
 
@@ -1067,8 +1201,8 @@ mod tests {
         let frozen = store.freeze();
         set(&mut store, "a", "2");
         store.thaw();
-        assert_eq!(store.get("a"), Some(&b"2".to_vec()));
-        assert_eq!(decoded(&frozen).get("a"), Some(&b"1".to_vec()));
+        assert_eq!(store.get("a"), Some(b"2".to_vec()));
+        assert_eq!(decoded(&frozen).get("a"), Some(b"1".to_vec()));
     }
 
     // ---- transactions --------------------------------------------------------------
@@ -1099,9 +1233,7 @@ mod tests {
     }
 
     fn text(store: &KvStore, key: &str) -> Option<String> {
-        store
-            .get(key)
-            .map(|v| String::from_utf8(v.clone()).unwrap())
+        store.get(key).map(|v| String::from_utf8(v).unwrap())
     }
 
     /// In both states a store can be in: as it is, and frozen for a snapshot.
@@ -1223,7 +1355,7 @@ mod tests {
         store.apply(&lease("a", 5_000));
         store.apply(&lease("b", 6_000));
         store.apply(&put("c", "stays"));
-        assert_eq!(store.next_expiry_ms(), Some(5_000));
+        assert!(!store.has_expired(4_999) && store.has_expired(5_000));
         store.apply(&expire(4_999));
         assert_eq!(store.len(), 3);
         store.apply(&expire(5_000));
@@ -1231,7 +1363,7 @@ mod tests {
         store.apply(&expire(u64::MAX));
         assert_eq!(text(&store, "c").as_deref(), Some("stays"));
         assert_eq!((store.len(), store.keys_expired()), (1, 2));
-        assert_eq!(store.next_expiry_ms(), None);
+        assert!(!store.has_expired(u64::MAX));
     }
 
     /// While the store is frozen, and while it is not.

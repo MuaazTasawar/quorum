@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use storage::{Command, Persistence};
+use storage::{Command, DataMode, DiskOptions, Persistence};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -124,6 +124,28 @@ fn spawn_link(
     tx
 }
 
+/// With `QUORUM_TEST_DATA=disk`, every node of every test keeps its data on the disk.
+fn data_on_disk_everywhere() -> bool {
+    std::env::var("QUORUM_TEST_DATA").is_ok_and(|mode| mode == "disk")
+}
+
+/// Opens a node's storage. A node that a test crashes shares its process with the others: a thread
+/// that was writing a checkpoint for it goes on, and has the data file open, until that is done.
+/// With a real process that ends too.
+fn open_storage(dir: &std::path::Path, data: DataMode) -> storage::Recovered {
+    let mut waited = Duration::ZERO;
+    loop {
+        match Persistence::open_with(dir, data) {
+            Ok(recovered) => return recovered,
+            Err(e) if e.to_string().contains("already open") && waited.as_secs() < 20 => {
+                std::thread::sleep(Duration::from_millis(10));
+                waited += Duration::from_millis(10);
+            }
+            Err(e) => panic!("storage should open: {e}"),
+        }
+    }
+}
+
 struct TestNode {
     handle: ClusterHandle,
     join: JoinHandle<()>,
@@ -137,6 +159,8 @@ pub struct TestCluster {
     ids: Vec<NodeId>,
     /// Nodes started with `QUORUM_JOIN`: they wait to be admitted instead of voting.
     joiners: HashSet<NodeId>,
+    /// Nodes that keep their keys and values on the disk.
+    on_disk: HashSet<NodeId>,
     catch_up_timeout: Duration,
     /// Snapshot after this many applied entries (0 = never) and keep this many
     /// entries behind it. Applies to nodes launched afterwards.
@@ -298,6 +322,12 @@ impl TestCluster {
         let mut cluster = Self {
             ids: ids.to_vec(),
             joiners: HashSet::new(),
+            // A simulated cluster is a mixed one.
+            on_disk: ids
+                .iter()
+                .copied()
+                .filter(|id| job_time.is_some() && id % 2 == 0)
+                .collect(),
             catch_up_timeout: DEFAULT_CATCH_UP_TIMEOUT,
             snapshot_threshold,
             snapshot_retain,
@@ -350,6 +380,11 @@ impl TestCluster {
             }
         }
 
+        let data = if self.on_disk.contains(&id) || data_on_disk_everywhere() {
+            DataMode::Disk(DiskOptions::default())
+        } else {
+            DataMode::Memory
+        };
         let config = NodeConfig {
             id,
             listen_addr: "127.0.0.1:0".to_string(),
@@ -367,6 +402,7 @@ impl TestCluster {
             snapshot_threshold: self.snapshot_threshold,
             snapshot_chunk_bytes: self.snapshot_chunk_bytes,
             snapshot_retain: self.snapshot_retain,
+            data,
         };
 
         // How this node dials a member it learns about from the log (a node that
@@ -377,7 +413,7 @@ impl TestCluster {
             Box::new(move |peer, _addr| spawn_link(network.clone(), id, peer, capacity))
         };
 
-        let recovered = Persistence::open(self.node_dir(id)).expect("storage should open");
+        let recovered = open_storage(&self.node_dir(id), data);
         let (mut cluster, handle) =
             Cluster::new(config, recovered, peer_outboxes, inbox_rx, connector);
         if let Some(time) = self.job_time {
@@ -403,6 +439,16 @@ impl TestCluster {
     pub fn set_snapshots(&mut self, threshold: u64, retain: u64) {
         self.snapshot_threshold = threshold;
         self.snapshot_retain = retain;
+    }
+
+    /// Makes a node keep its keys and values on the disk, or in memory again, from the next time it
+    /// is launched.
+    pub fn set_on_disk(&mut self, id: NodeId, on_disk: bool) {
+        if on_disk {
+            self.on_disk.insert(id);
+        } else {
+            self.on_disk.remove(&id);
+        }
     }
 
     /// How long a node being added gets to catch up before the leader abandons it.

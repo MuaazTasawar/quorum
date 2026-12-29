@@ -25,6 +25,14 @@ pub(super) enum JobResult {
         result: Result<PreparedSnapshot, String>,
         took: std::time::Duration,
     },
+    /// This node's data file holds everything through `index`.
+    Checkpointed {
+        index: u64,
+        result: Result<storage::Saved, String>,
+        took: std::time::Duration,
+    },
+    /// A read could not be answered because of what is on the disk.
+    ReadFailed(String),
     /// The snapshot file was read (and checked) to send it to followers.
     Loaded(Result<(SnapshotMetadata, storage::SnapshotFile), String>),
     /// A snapshot from the leader was checked, decoded and written under a temporary name.
@@ -35,6 +43,12 @@ pub(super) enum JobResult {
         /// How many times it has been extended by what was appended meanwhile.
         extended: u32,
         result: Result<storage::RewrittenLog, String>,
+    },
+    /// The log entries from `first` through `last` are in a file.
+    LogStored {
+        first: u64,
+        last: u64,
+        result: Result<storage::StoredLog, String>,
     },
     /// A backup for a client is on disk, under a temporary name.
     BackupWritten(Result<BackupFile, String>),
@@ -55,8 +69,29 @@ pub(super) struct Jobs {
     running: bool,
     /// For simulations: how long a job takes on their clock, which stands still while it runs.
     pub(super) simulated_time: Option<std::time::Duration>,
-    done_tx: mpsc::UnboundedSender<JobResult>,
-    done_rx: mpsc::UnboundedReceiver<JobResult>,
+    /// The result being dealt with is that of a job in the queue, not of one beside it.
+    from_queue: bool,
+    done_tx: mpsc::UnboundedSender<Done>,
+    done_rx: mpsc::UnboundedReceiver<Done>,
+}
+
+struct Done {
+    result: JobResult,
+    from_queue: bool,
+}
+
+/// For work that is not a job to tell the event loop something.
+#[derive(Clone)]
+pub(super) struct Reporter(mpsc::UnboundedSender<Done>);
+
+impl Reporter {
+    pub(super) fn report(&self, result: JobResult) {
+        // Fails only if the node has stopped meanwhile.
+        let _ = self.0.send(Done {
+            result,
+            from_queue: false,
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +112,7 @@ impl Jobs {
             queue: VecDeque::new(),
             running: false,
             simulated_time: None,
+            from_queue: false,
             done_tx,
             done_rx,
         }
@@ -93,16 +129,39 @@ impl Jobs {
         self.start_next();
     }
 
+    /// Runs a job beside the queue: for one that reads the data file, which any number may do while
+    /// it is written to, and that can take so long that checkpoints must not wait for it.
+    pub(super) fn submit_beside(&mut self, job: Job) {
+        match self.runner {
+            Runner::BlockingThreads => {
+                Self::spawn(job, self.simulated_time, self.reporter(), false)
+            }
+            #[cfg(test)]
+            Runner::ByHand => self.queue.push_back(job),
+        }
+    }
+
+    pub(super) fn is_simulated(&self) -> bool {
+        self.simulated_time.is_some()
+    }
+
+    pub(super) fn reporter(&self) -> Reporter {
+        Reporter(self.done_tx.clone())
+    }
+
     /// The next result. Deal with it, then call [`finished`](Self::finished).
     pub(super) async fn done(&mut self) -> JobResult {
-        self.done_rx
-            .recv()
-            .await
-            .expect("this struct holds a sender, so the channel stays open")
+        let done = self.done_rx.recv().await;
+        let done = done.expect("this struct holds a sender, so the channel stays open");
+        self.from_queue = done.from_queue;
+        done.result
     }
 
     /// The result of the last job has been dealt with: the next may start.
     pub(super) fn finished(&mut self) {
+        if !std::mem::take(&mut self.from_queue) {
+            return;
+        }
         self.running = false;
         self.start_next();
     }
@@ -117,24 +176,34 @@ impl Jobs {
                     return;
                 };
                 self.running = true;
-                let done = self.done_tx.clone();
-                // Sending fails only if the node has stopped meanwhile.
-                let Some(time) = self.simulated_time else {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = done.send(job());
-                    });
-                    return;
-                };
-                tokio::spawn(async move {
-                    if let Ok(result) = tokio::task::spawn_blocking(job).await {
-                        tokio::time::sleep(time).await;
-                        let _ = done.send(result);
-                    }
-                });
+                Self::spawn(job, self.simulated_time, self.reporter(), true);
             }
             #[cfg(test)]
             Runner::ByHand => {}
         }
+    }
+
+    fn spawn(
+        job: Job,
+        simulated_time: Option<std::time::Duration>,
+        done: Reporter,
+        from_queue: bool,
+    ) {
+        // Sending fails only if the node has stopped meanwhile.
+        let done = done.0;
+        let Some(time) = simulated_time else {
+            tokio::task::spawn_blocking(move || {
+                let result = job();
+                let _ = done.send(Done { result, from_queue });
+            });
+            return;
+        };
+        tokio::spawn(async move {
+            if let Ok(result) = tokio::task::spawn_blocking(job).await {
+                tokio::time::sleep(time).await;
+                let _ = done.send(Done { result, from_queue });
+            }
+        });
     }
 
     /// Runs the oldest waiting job now, on this thread.

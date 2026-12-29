@@ -22,9 +22,10 @@ impl SnapshotSource for Vec<u8> {
     }
 }
 
-/// The largest snapshot a node will agree to receive. A transfer that announces more
-/// is refused, so a bug or a hostile peer cannot make a node allocate without limit.
-pub const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
+/// The largest snapshot a node will agree to receive (256 GiB). It is stored in a file as it
+/// arrives, so what this guards is the disk. Builds that could only hold the state in memory
+/// accept 1 GiB at most.
+pub const MAX_SNAPSHOT_BYTES: u64 = 256 << 30;
 
 /// How many heartbeats in a row may pass with nothing confirmed before what was sent is taken for
 /// lost. More than one, so that a link whose round trip is longer than a heartbeat can still keep
@@ -313,7 +314,7 @@ pub fn apply_snapshot_installed(
         .flow
         .entry(follower_id)
         .or_default()
-        .refused(new_match + 1);
+        .restart(new_match + 1);
 }
 
 #[cfg(test)]

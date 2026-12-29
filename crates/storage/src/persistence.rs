@@ -1,13 +1,18 @@
-use crate::hard_state::{load_hard_state, save_hard_state, HardStateError};
+use crate::disk::{
+    load_into_memory, open_file, remove_other_files, DiskError, DiskOptions, Import,
+};
+use crate::hard_state::{load_hard_state, save_hard_state, sync_parent_dir, HardStateError};
 use crate::kv_store::KvStore;
 use crate::lock::{DirLock, LockError};
 use crate::log_rewrite::{LogRewrite, RewrittenLog};
 use crate::snapshot::{
-    load_snapshot, remove_leftovers, save_snapshot, PreparedSnapshot, SnapshotError,
-    SnapshotMetadata, SNAPSHOT_FILE,
+    data_file_name, load_snapshot, name_data_file, remove_leftovers, save_snapshot,
+    PreparedSnapshot, SnapshotError, SnapshotMetadata, SNAPSHOT_FILE,
 };
+use crate::snapshot_file::{import_snapshot_file, SnapshotFile};
 use crate::wal::{Wal, WalError, WalRecovery};
 use raft_core::{LogEntry, NodeId, PersistentState, Term};
+use std::borrow::Borrow;
 use std::path::{Path, PathBuf};
 
 /// File names inside a node's storage directory.
@@ -22,6 +27,8 @@ pub enum PersistenceError {
     HardState(#[from] HardStateError),
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
+    #[error(transparent)]
+    Disk(#[from] DiskError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     /// Another running node holds this directory (or it could not be locked).
@@ -51,12 +58,15 @@ impl PersistenceError {
     }
 }
 
+/// The type has to be said: the functions here take entries and shared entries alike.
+pub(crate) const NO_ENTRIES: &[LogEntry] = &[];
+
 /// Refuses a log that does not continue right after `index`: it would not be readable again.
 pub(crate) fn check_continues_after(
     index: u64,
-    entries: &[LogEntry],
+    entries: &[impl Borrow<LogEntry>],
 ) -> Result<(), PersistenceError> {
-    for (expected, entry) in (index + 1..).zip(entries) {
+    for (expected, entry) in (index + 1..).zip(entries.iter().map(Borrow::borrow)) {
         if entry.index != expected {
             return Err(PersistenceError::LogGap {
                 expected,
@@ -67,10 +77,14 @@ pub(crate) fn check_continues_after(
     Ok(())
 }
 
-/// A snapshot found on disk at startup.
-pub struct RecoveredSnapshot {
-    pub metadata: SnapshotMetadata,
-    pub state: KvStore,
+/// Where a node keeps its keys and values. Its log is on the disk either way, and so are its
+/// snapshots; nodes of one cluster may differ, and a node may change at any restart.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DataMode {
+    #[default]
+    Memory,
+    /// In a file, for more data than fits in memory.
+    Disk(DiskOptions),
 }
 
 /// Everything a node needs to resume after a restart: the open storage handle
@@ -78,9 +92,11 @@ pub struct RecoveredSnapshot {
 pub struct Recovered {
     pub persistence: Persistence,
     pub hard_state: PersistentState,
-    /// The snapshot the node starts from, if it has one. `entries` then holds only
+    /// The state the node starts from: that of its newest snapshot, or an empty one.
+    pub state: KvStore,
+    /// What `state` covers, if there is a snapshot. `entries` then holds only
     /// the entries AFTER it (index > `last_included_index`).
-    pub snapshot: Option<RecoveredSnapshot>,
+    pub snapshot: Option<SnapshotMetadata>,
     pub entries: Vec<LogEntry>,
     /// Bytes of an unfinished write cut off the end of the WAL during recovery.
     /// Non-zero means the previous run died mid-append; nothing that write held
@@ -116,39 +132,40 @@ impl Persistence {
     /// the previous run was interrupted in (snapshot saved, WAL not yet trimmed).
     /// The entries that remain must continue exactly where the snapshot ends.
     pub fn open(dir: impl AsRef<Path>) -> Result<Recovered, PersistenceError> {
+        Self::open_with(dir, DataMode::Memory)
+    }
+
+    /// The same, for a node that keeps its keys and values as `mode` says. If they were kept the
+    /// other way before, they are moved first.
+    pub fn open_with(dir: impl AsRef<Path>, mode: DataMode) -> Result<Recovered, PersistenceError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         // Before reading anything: another node writing here would make it all meaningless.
         let lock = DirLock::acquire(&dir)?;
         remove_leftovers(&dir);
         crate::log_rewrite::remove_leftovers(&dir);
+        crate::stored_log::remove_leftovers(&dir);
 
         let wal_path = dir.join(WAL_FILE);
         let hard_state_path = dir.join(HARD_STATE_FILE);
         let snapshot_path = dir.join(SNAPSHOT_FILE);
 
-        let snapshot = load_snapshot(&snapshot_path)?
-            .map(|(metadata, state)| RecoveredSnapshot { metadata, state });
-        let (base_index, base_term) = snapshot.as_ref().map_or((0, 0), |s| {
-            (
-                s.metadata.last_included_index,
-                s.metadata.last_included_term,
-            )
+        let (snapshot, state) = open_state(&dir, &snapshot_path, mode)?;
+        let (base_index, base_term) = snapshot.as_ref().map_or((0, 0), |metadata| {
+            (metadata.last_included_index, metadata.last_included_term)
         });
         // A snapshot that was being received and is no newer than this one is of no use.
         crate::snapshot_file::remove_partials_through(&dir, base_index);
 
+        // The file may be much larger than what is needed of it: a leader keeps its log for a
+        // node that is being sent a snapshot.
         let WalRecovery {
-            mut entries,
+            entries,
+            skipped,
             discarded_bytes,
             ..
-        } = Wal::recover(&wal_path)?;
+        } = Wal::recover_after(&wal_path, base_index)?;
         let mut wal = Wal::open(&wal_path)?;
-        let before = entries.len();
-        entries.retain(|e| e.index > base_index);
-        if entries.len() != before {
-            wal.compact_through(base_index)?;
-        }
         for (expected, entry) in (base_index + 1..).zip(&entries) {
             if entry.index != expected {
                 return Err(PersistenceError::LogGap {
@@ -156,6 +173,10 @@ impl Persistence {
                     found: entry.index,
                 });
             }
+        }
+
+        if skipped > 0 {
+            wal.replace_with(&entries)?;
         }
 
         let mut hard_state = load_hard_state(&hard_state_path)?;
@@ -175,6 +196,11 @@ impl Persistence {
             hard_state.voted_for = None;
         }
 
+        // Not before everything has turned out to be sound: with a damaged snapshot file, nobody
+        // knows which data file is the node's.
+        let current = state.disk().map(|data| data.file().name());
+        remove_other_files(&dir, current.as_deref());
+
         Ok(Recovered {
             persistence: Persistence {
                 dir,
@@ -186,6 +212,7 @@ impl Persistence {
                 _lock: lock,
             },
             hard_state,
+            state,
             snapshot,
             entries,
             discarded_wal_bytes: discarded_bytes,
@@ -247,10 +274,10 @@ impl Persistence {
     pub fn compact_log_through(
         &mut self,
         index: u64,
-        kept: &[LogEntry],
+        kept: &[impl Borrow<LogEntry>],
     ) -> Result<(), PersistenceError> {
         let rewritten = self.begin_log_rewrite(index)?.write(kept)?;
-        self.adopt_rewritten_log(rewritten, &[])
+        self.adopt_rewritten_log(rewritten, NO_ENTRIES)
     }
 
     /// The first step of discarding the entries through `index`, which the snapshot on disk
@@ -284,7 +311,7 @@ impl Persistence {
     pub fn adopt_rewritten_log(
         &mut self,
         mut rewritten: RewrittenLog,
-        since: &[LogEntry],
+        since: &[impl Borrow<LogEntry>],
     ) -> Result<(), PersistenceError> {
         if !self.is_current(&rewritten) {
             return Err(PersistenceError::StaleLogRewrite);
@@ -295,7 +322,11 @@ impl Persistence {
     }
 
     /// Rewrites the log as `kept`, which must continue right after `index`.
-    fn keep_only(&mut self, index: u64, kept: &[LogEntry]) -> Result<(), PersistenceError> {
+    fn keep_only(
+        &mut self,
+        index: u64,
+        kept: &[impl Borrow<LogEntry>],
+    ) -> Result<(), PersistenceError> {
         check_continues_after(index, kept)?;
         self.wal.replace_with(kept)?;
         Ok(())
@@ -322,8 +353,16 @@ impl Persistence {
             });
         }
         prepared.adopt(&self.snapshot_path)?;
+        // The log it covers is trimmed next, and a data file it replaces is deleted.
+        sync_parent_dir(&self.snapshot_path)?;
         self.snapshot_base = index;
         Ok(())
+    }
+
+    /// The data file has been brought up to `index` (see [`crate::Checkpoint`]): the log through
+    /// there is no longer needed to recover. That is what a snapshot is for a node in memory.
+    pub fn checkpointed(&mut self, index: u64) {
+        self.snapshot_base = self.snapshot_base.max(index);
     }
 
     /// The bytes of the snapshot file, for sending to a follower that needs it.
@@ -350,7 +389,7 @@ impl Persistence {
         &mut self,
         bytes: &[u8],
         metadata: &SnapshotMetadata,
-        kept: &[LogEntry],
+        kept: &[impl Borrow<LogEntry>],
     ) -> Result<(), PersistenceError> {
         let prepared = PreparedSnapshot::write_bytes(&self.snapshot_path, bytes)?;
         self.install_prepared_snapshot(prepared, metadata.last_included_index, kept)
@@ -361,7 +400,7 @@ impl Persistence {
         &mut self,
         prepared: PreparedSnapshot,
         index: u64,
-        kept: &[LogEntry],
+        kept: &[impl Borrow<LogEntry>],
     ) -> Result<(), PersistenceError> {
         check_continues_after(index, kept)?;
         self.adopt_snapshot(prepared, index)?;
@@ -382,7 +421,10 @@ impl Persistence {
     /// Appends several entries with a single fsync (group commit). Entries that
     /// arrive together share one disk sync instead of paying for one each; none of
     /// them may be acknowledged until this returns.
-    pub fn append_batch(&mut self, entries: &[LogEntry]) -> Result<(), PersistenceError> {
+    pub fn append_batch(
+        &mut self,
+        entries: &[impl Borrow<LogEntry>],
+    ) -> Result<(), PersistenceError> {
         self.wal.append_batch(entries)?;
         Ok(())
     }
@@ -419,6 +461,60 @@ impl Persistence {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+}
+
+/// Finds the state the node had, wherever it is, and brings it to where `mode` wants it.
+///
+/// The snapshot file is the one place that says which state counts: it holds the state, or the
+/// name of the data file that does. It is replaced in a single step, by a new file that is
+/// already complete. So a move that is interrupted has either happened or not, and all that can be
+/// left of it is a file nobody points to.
+fn open_state(
+    dir: &Path,
+    snapshot_path: &Path,
+    mode: DataMode,
+) -> Result<(Option<SnapshotMetadata>, KvStore), PersistenceError> {
+    match (mode, data_file_name(snapshot_path)?) {
+        (DataMode::Memory, None) => Ok(match load_snapshot(snapshot_path)? {
+            Some((metadata, state)) => (Some(metadata), state),
+            None => (None, KvStore::new()),
+        }),
+        (DataMode::Disk(options), Some(name)) => Ok(open_file(dir, &name, options)?),
+        (DataMode::Disk(options), None) => {
+            let (metadata, state) = if snapshot_path.exists() {
+                tracing::info!("moving the keys and values from memory to a data file");
+                // Sound, so no data file counts: an earlier try may have filled the disk with one.
+                SnapshotFile::open_checked(snapshot_path)?;
+                remove_other_files(dir, None);
+                let (metadata, state) = import_snapshot_file(snapshot_path, dir, options)?;
+                (Some(metadata), state)
+            } else {
+                let import = Import::new(dir, options)?;
+                (None, import.finish(None, Default::default(), 0)?)
+            };
+            // Before its name is written down: one that is named must not be deleted any more.
+            state.keep_file();
+            name_state(snapshot_path, &state)?.adopt(snapshot_path)?;
+            sync_parent_dir(snapshot_path)?;
+            Ok((metadata, state))
+        }
+        (DataMode::Memory, Some(name)) => {
+            tracing::info!("moving the keys and values from the data file to memory");
+            let (metadata, state) = load_into_memory(dir, &name, DiskOptions::default())?;
+            match &metadata {
+                Some(metadata) => save_snapshot(snapshot_path, metadata.clone(), &state)?,
+                None => std::fs::remove_file(snapshot_path)?,
+            }
+            sync_parent_dir(snapshot_path)?;
+            Ok((metadata, state))
+        }
+    }
+}
+
+/// The snapshot file for a state in a data file: once adopted, that is the node's state.
+pub fn name_state(path: &Path, state: &KvStore) -> Result<PreparedSnapshot, SnapshotError> {
+    let data = state.disk().expect("only a state in a data file is named");
+    name_data_file(path, &data.file().name())
 }
 
 #[cfg(test)]
@@ -705,8 +801,8 @@ mod tests {
         }
         let recovered = Persistence::open(&dir.0).unwrap();
         let snapshot = recovered.snapshot.as_ref().expect("snapshot recovered");
-        assert_eq!(snapshot.metadata.last_included_index, 5);
-        assert_eq!(snapshot.state.get("k"), Some(&b"v5".to_vec()));
+        assert_eq!(snapshot.last_included_index, 5);
+        assert_eq!(recovered.state.get("k"), Some(b"v5".to_vec()));
         assert_eq!(
             indices(&recovered),
             vec![6, 7, 8],
@@ -770,7 +866,7 @@ mod tests {
         save_snapshot(dir.0.join(SNAPSHOT_FILE), meta(10, 3), &KvStore::new()).unwrap();
         let recovered = Persistence::open(&dir.0).unwrap();
         assert!(recovered.entries.is_empty());
-        assert_eq!(recovered.snapshot.unwrap().metadata.last_included_index, 10);
+        assert_eq!(recovered.snapshot.unwrap().last_included_index, 10);
     }
 
     #[test]
@@ -899,7 +995,7 @@ mod tests {
         // On restart the snapshot makes 5 and 6 redundant: the log continues after it.
         let recovered = Persistence::open(&dir.0).unwrap();
         assert_eq!(indices(&recovered), vec![7, 8]);
-        assert_eq!(recovered.snapshot.unwrap().metadata.last_included_index, 6);
+        assert_eq!(recovered.snapshot.unwrap().last_included_index, 6);
     }
 
     #[test]
@@ -909,7 +1005,7 @@ mod tests {
         p.append_batch(&(1..=8).map(|i| entry(1, i, "x")).collect::<Vec<_>>())
             .unwrap();
         assert!(matches!(
-            p.compact_log_through(1, &[]),
+            p.compact_log_through(1, crate::persistence::NO_ENTRIES),
             Err(PersistenceError::CompactBeyondSnapshot {
                 requested: 1,
                 snapshot: 0
@@ -917,7 +1013,7 @@ mod tests {
         ));
         p.save_snapshot_only(meta(5, 1), &KvStore::new()).unwrap();
         assert!(matches!(
-            p.compact_log_through(6, &[]),
+            p.compact_log_through(6, crate::persistence::NO_ENTRIES),
             Err(PersistenceError::CompactBeyondSnapshot {
                 requested: 6,
                 snapshot: 5
@@ -963,7 +1059,7 @@ mod tests {
         drop(p);
         let recovered = Persistence::open(&dir.0).unwrap();
         assert_eq!(indices(&recovered), vec![6, 7, 8], "nothing was lost");
-        let state = recovered.snapshot.unwrap().state;
+        let state = recovered.state;
         assert!(state.get("from-leader").is_none(), "nor replaced");
     }
 
@@ -977,7 +1073,7 @@ mod tests {
         let bytes = p.read_snapshot_bytes().unwrap().expect("a snapshot exists");
         let (decoded, state) = crate::snapshot::decode_snapshot(&bytes).unwrap();
         assert_eq!(decoded.last_included_index, 4);
-        assert_eq!(state.get("k"), Some(&b"v".to_vec()));
+        assert_eq!(state.get("k"), Some(b"v".to_vec()));
     }
 
     fn encoded(index: u64, key: &str) -> (SnapshotMetadata, Vec<u8>) {
@@ -1001,8 +1097,8 @@ mod tests {
         let recovered = Persistence::open(&dir.0).unwrap();
         assert_eq!(indices(&recovered), vec![7, 8, 9]);
         let snapshot = recovered.snapshot.unwrap();
-        assert_eq!(snapshot.metadata.last_included_index, 6);
-        assert!(snapshot.state.get("from-leader").is_some());
+        assert_eq!(snapshot.last_included_index, 6);
+        assert!(recovered.state.get("from-leader").is_some());
     }
 
     #[test]
@@ -1012,7 +1108,8 @@ mod tests {
         p.append_batch(&(1..=9).map(|i| entry(1, i, "x")).collect::<Vec<_>>())
             .unwrap();
         let (metadata, bytes) = encoded(4, "from-leader");
-        p.install_snapshot_bytes(&bytes, &metadata, &[]).unwrap();
+        p.install_snapshot_bytes(&bytes, &metadata, crate::persistence::NO_ENTRIES)
+            .unwrap();
         assert!(
             Wal::replay(dir.0.join(WAL_FILE)).unwrap().is_empty(),
             "nothing is left"
@@ -1028,7 +1125,7 @@ mod tests {
         p.save_snapshot_only(meta(8, 1), &KvStore::new()).unwrap();
         let (metadata, bytes) = encoded(5, "old");
         assert!(matches!(
-            p.install_snapshot_bytes(&bytes, &metadata, &[]),
+            p.install_snapshot_bytes(&bytes, &metadata, crate::persistence::NO_ENTRIES),
             Err(PersistenceError::StaleSnapshot {
                 requested: 5,
                 current: 8

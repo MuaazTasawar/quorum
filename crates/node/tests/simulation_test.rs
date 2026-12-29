@@ -537,8 +537,11 @@ async fn nemesis(seed: u64, cluster: Shared, ids: Vec<NodeId>, end: Instant) -> 
             _ => {
                 if !crashed.is_empty() {
                     let id = crashed.remove(rng.gen_range(0..crashed.len()));
+                    let on_disk = rng.gen_bool(0.5);
+                    c.set_on_disk(id, on_disk);
                     c.restart(id).await;
-                    stamp(&mut log, format!("restart node {id}"));
+                    let data = if on_disk { "on the disk" } else { "in memory" };
+                    stamp(&mut log, format!("restart node {id} with its data {data}"));
                 }
             }
         }
@@ -1049,7 +1052,8 @@ async fn run_leases(seed: u64, plan: Plan) -> (Leases, Vec<u64>) {
     for client in clients {
         client.await.unwrap();
     }
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // Nodes on the disk count their keys at a checkpoint, once a minute.
+    tokio::time::sleep(Duration::from_secs(75)).await;
     let cluster = cluster.lock().await;
     let left = ids.iter().map(|&id| cluster.snapshot(id).keys).collect();
     let leases = std::mem::take(&mut *leases.lock().unwrap());

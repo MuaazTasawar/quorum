@@ -304,7 +304,7 @@ pub fn render(
     );
     e.gauge(
         "quorum_keys",
-        "Keys in this node's state machine.",
+        "Keys in this node's state machine (with QUORUM_DATA=disk: at the last checkpoint).",
         snapshot.keys,
     );
     e.gauge(
@@ -316,6 +316,16 @@ pub fn render(
         "quorum_keys_expired_total",
         "Keys removed for having expired since this process started.",
         snapshot.keys_expired,
+    );
+    e.gauge(
+        "quorum_data_file_bytes",
+        "Size of the file with the keys and values (QUORUM_DATA=disk), 0 if they are in memory.",
+        snapshot.data_file_bytes,
+    );
+    e.gauge(
+        "quorum_unsaved_bytes",
+        "Written since the last checkpoint and held in memory until the next (QUORUM_DATA=disk).",
+        snapshot.unsaved_bytes,
     );
     e.counter(
         "quorum_follower_reads_total",

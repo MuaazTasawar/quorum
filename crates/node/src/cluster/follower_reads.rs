@@ -116,15 +116,7 @@ impl Cluster {
         let mut waiting = Vec::new();
         for (read_index, read) in std::mem::take(&mut self.follower_reads.confirmed) {
             if last_applied >= read_index {
-                let answer = match self.read_state(&read.read) {
-                    QueryResult::Value(value) => QueryResult::FollowerValue(value),
-                    QueryResult::Page { page, .. } => QueryResult::Page {
-                        page,
-                        from_follower: true,
-                    },
-                    other => other,
-                };
-                let _ = read.respond_to.send(answer);
+                self.answer_read(&read.read, read.respond_to, true);
                 self.follower_reads.answered += 1;
             } else {
                 waiting.push((read_index, read));

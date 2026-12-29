@@ -10,11 +10,12 @@ use raft_core::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use storage::{Wal, WAL_FILE};
+use storage::{DataMode, Wal, WAL_FILE};
 
 mod backup;
 mod basics;
 mod batching;
+mod disk;
 mod elections;
 mod expiry;
 mod flow;
@@ -25,6 +26,11 @@ mod log_trimming;
 mod membership;
 mod reads;
 mod snapshots;
+
+thread_local! {
+    /// Where the nodes this test starts from now on keep their data.
+    static DATA_MODE: std::cell::Cell<DataMode> = const { std::cell::Cell::new(DataMode::Memory) };
+}
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -134,6 +140,7 @@ fn make_cluster_with_handle(
     election_timeout: ElectionTimeoutConfig,
 ) -> (Cluster, ClusterHandle, Outputs) {
     let peers = peer_ids.iter().map(|&id| (id, String::new())).collect();
+    let data = DATA_MODE.get();
     let config = NodeConfig {
         id: 1,
         listen_addr: "127.0.0.1:0".to_string(),
@@ -148,6 +155,7 @@ fn make_cluster_with_handle(
         snapshot_threshold: 0,
         snapshot_chunk_bytes: crate::config::DEFAULT_SNAPSHOT_CHUNK_BYTES as usize,
         snapshot_retain: 0,
+        data,
     };
     let mut outboxes = HashMap::new();
     let mut outputs = HashMap::new();
@@ -157,7 +165,7 @@ fn make_cluster_with_handle(
         outputs.insert(id, rx);
     }
     let (_inbox_tx, inbox_rx) = mpsc::channel(limits.channel_capacity);
-    let recovered = Persistence::open(dir).expect("storage should open");
+    let recovered = Persistence::open_with(dir, data).expect("storage should open");
     let (mut cluster, handle) = Cluster::new(config, recovered, outboxes, inbox_rx, connector);
     cluster.jobs = jobs::Jobs::new(jobs::Runner::ByHand);
     (cluster, handle, outputs)

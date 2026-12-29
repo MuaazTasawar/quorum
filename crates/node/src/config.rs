@@ -3,6 +3,7 @@ use raft_core::{ElectionTimeoutConfig, Membership, NodeId};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
+use storage::{DataMode, DiskOptions};
 
 /// How long an HTTP request may wait for the cluster before the API gives up and
 /// answers with a 504. Deliberately shorter than the client SDK's own 5 s
@@ -143,6 +144,8 @@ pub struct NodeConfig {
     pub snapshot_chunk_bytes: usize,
     /// How many entries to keep in the log behind the newest snapshot.
     pub snapshot_retain: u64,
+    /// Whether the keys and values are kept in memory or on the disk.
+    pub data: DataMode,
 }
 
 impl NodeConfig {
@@ -175,8 +178,8 @@ impl NodeConfig {
     ///   QUORUM_MAX_BATCH=128             (optional; most requests per disk sync)
     ///   QUORUM_JOIN=true                 (optional; this node is being added to an
     ///                                     existing cluster, PEERS lists its members)
-    ///   QUORUM_CATCH_UP_TIMEOUT_MS=20000 (optional; how long a joining node gets
-    ///                                     to catch up with the leader)
+    ///   QUORUM_CATCH_UP_TIMEOUT_MS=20000 (optional; how long a joining node may
+    ///                                     make no progress before it is given up)
     ///   QUORUM_ELECTION_TIMEOUT_MS=1000  (optional; 50..=60000. A follower waits this long
     ///                                     (to twice this) for its leader before electing;
     ///                                     heartbeats are sent at a quarter of it. Keep it well
@@ -189,6 +192,12 @@ impl NodeConfig {
     ///   QUORUM_SNAPSHOT_CHUNK_BYTES=65536 (optional; size of each piece of a snapshot
     ///                                     sent to a follower that needs it)
     ///   QUORUM_SNAPSHOT_RETAIN=1000      (optional; log entries kept behind a snapshot)
+    ///   QUORUM_DATA=memory               (optional; `disk` keeps the keys and values in a file,
+    ///                                     for more data than fits in memory)
+    ///   QUORUM_DISK_CACHE_BYTES=268435456 (optional; with QUORUM_DATA=disk: the most memory used
+    ///                                     to hold parts of that file)
+    ///   QUORUM_CHECK_DATA=false          (optional; with QUORUM_DATA=disk: read the whole file
+    ///                                     at startup and compare it with its checksums)
     pub fn from_env() -> anyhow::Result<Self> {
         let id: NodeId = std::env::var("QUORUM_NODE_ID")
             .map_err(|_| anyhow::anyhow!("QUORUM_NODE_ID not set"))?
@@ -261,6 +270,11 @@ impl NodeConfig {
             snapshot_threshold,
             snapshot_chunk_bytes: snapshot_chunk_bytes as usize,
             snapshot_retain,
+            data: parse_data_mode(
+                std::env::var("QUORUM_DATA").ok().as_deref(),
+                std::env::var("QUORUM_DISK_CACHE_BYTES").ok().as_deref(),
+                std::env::var("QUORUM_CHECK_DATA").ok().as_deref(),
+            )?,
         })
     }
 }
@@ -352,16 +366,55 @@ pub fn parse_read_mode(local: Option<&str>, follower: Option<&str>) -> anyhow::R
 /// error: guessing wrong here would let a node that should wait to be admitted
 /// start electing itself instead.
 pub fn parse_join(raw: Option<&str>) -> anyhow::Result<bool> {
+    parse_switch("QUORUM_JOIN", raw)
+}
+
+fn parse_switch(name: &str, raw: Option<&str>) -> anyhow::Result<bool> {
     match raw.map(|s| s.trim().to_ascii_lowercase()) {
         None => Ok(false),
         Some(value) => match value.as_str() {
             "true" | "1" => Ok(true),
             "false" | "0" => Ok(false),
             _ => anyhow::bail!(
-                "QUORUM_JOIN must be true, false, 1 or 0, got {:?}",
+                "{name} must be true, false, 1 or 0, got {:?}",
                 raw.unwrap_or("")
             ),
         },
+    }
+}
+
+/// The least memory for parts of the data file. With less, every read would go to the disk
+/// several times.
+pub const MIN_DISK_CACHE_BYTES: usize = 8 << 20;
+
+/// Parses `QUORUM_DATA`, `QUORUM_DISK_CACHE_BYTES` and `QUORUM_CHECK_DATA`. The last two are
+/// checked even if they have no effect, so that a mistake shows before the data is on the disk.
+pub fn parse_data_mode(
+    data: Option<&str>,
+    cache_bytes: Option<&str>,
+    check: Option<&str>,
+) -> anyhow::Result<DataMode> {
+    let cache_bytes = parse_limit(
+        "QUORUM_DISK_CACHE_BYTES",
+        cache_bytes,
+        storage::DEFAULT_CACHE_BYTES,
+    )?;
+    if cache_bytes < MIN_DISK_CACHE_BYTES {
+        anyhow::bail!(
+            "QUORUM_DISK_CACHE_BYTES must be at least {MIN_DISK_CACHE_BYTES} (8 MiB), got {cache_bytes}"
+        );
+    }
+    let check_on_open = parse_switch("QUORUM_CHECK_DATA", check)?;
+    match data.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("memory") => Ok(DataMode::Memory),
+        Some("disk") => Ok(DataMode::Disk(DiskOptions {
+            cache_bytes,
+            check_on_open,
+        })),
+        Some(_) => anyhow::bail!(
+            "QUORUM_DATA must be memory or disk, got {:?}",
+            data.unwrap_or("")
+        ),
     }
 }
 
@@ -1057,6 +1110,7 @@ mod tests {
             snapshot_threshold: 0,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES as usize,
             snapshot_retain: DEFAULT_SNAPSHOT_RETAIN,
+            data: DataMode::Memory,
         }
     }
 
@@ -1117,5 +1171,34 @@ mod tests {
             parse_max_value_bytes(Some("16777216")).unwrap(),
             16 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn the_data_is_in_memory_unless_the_disk_is_asked_for() {
+        assert_eq!(parse_data_mode(None, None, None).unwrap(), DataMode::Memory);
+        let memory = parse_data_mode(Some("Memory"), None, None).unwrap();
+        assert_eq!(memory, DataMode::Memory);
+        let disk = parse_data_mode(Some(" disk "), None, None).unwrap();
+        assert_eq!(disk, DataMode::Disk(DiskOptions::default()));
+        let disk = parse_data_mode(Some("disk"), Some("16777216"), Some("true")).unwrap();
+        let expected = DiskOptions {
+            cache_bytes: 16 << 20,
+            check_on_open: true,
+        };
+        assert_eq!(disk, DataMode::Disk(expected));
+    }
+
+    #[test]
+    fn mistakes_in_the_data_settings_are_refused() {
+        for (data, cache, check, name) in [
+            (Some("disc"), None, None, "QUORUM_DATA"),
+            (Some(""), None, None, "QUORUM_DATA"),
+            (None, Some("1000"), None, "QUORUM_DISK_CACHE_BYTES"),
+            (None, Some("64MB"), None, "QUORUM_DISK_CACHE_BYTES"),
+            (Some("disk"), None, Some("maybe"), "QUORUM_CHECK_DATA"),
+        ] {
+            let error = parse_data_mode(data, cache, check).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+        }
     }
 }

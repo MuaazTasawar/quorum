@@ -1,5 +1,7 @@
 use crate::state::Term;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// A single entry in the replicated log. `command` is opaque bytes at this layer -
 /// raft-core doesn't know or care that it's a KV Put/Delete; that's the storage
@@ -39,6 +41,32 @@ pub struct BeyondLog {
 /// What an entry costs in a message besides its command: index, term, length prefix.
 pub const ENTRY_OVERHEAD_BYTES: usize = 24;
 
+fn size_of(entry: &LogEntry) -> u64 {
+    (entry.command.len() + ENTRY_OVERHEAD_BYTES) as u64
+}
+
+/// Entries of the log that were moved from memory to a file.
+pub trait StoredEntries: std::fmt::Debug + Send + Sync {
+    /// The `count` entries from index `first` on, all of which it was given. It must not return
+    /// anything else, so if they cannot be read it has to stop the node.
+    fn read(&self, first: u64, count: usize) -> Vec<LogEntry>;
+}
+
+/// What the log still knows of entries that are in a file.
+#[derive(Debug)]
+struct Stored {
+    first: u64,
+    /// Of each entry the term, and its size as `size_of` counts it.
+    entries: Vec<(Term, u64)>,
+    source: Arc<dyn StoredEntries>,
+}
+
+impl Stored {
+    fn last(&self) -> u64 {
+        self.first + self.entries.len() as u64 - 1
+    }
+}
+
 /// In-memory view of the replicated log. The storage crate is responsible for
 /// durability (WAL); this type is the logical structure raft-core's election
 /// and replication logic reasons about.
@@ -53,8 +81,14 @@ pub struct Log {
     base_index: u64,
     /// Term of that entry.
     base_term: Term,
-    /// Entries with index `base_index + 1` onward, contiguous.
-    entries: Vec<LogEntry>,
+    /// The oldest entries, if they were moved to files (see [`store`](Self::store)). The first of
+    /// these may begin before `base_index`.
+    stored: VecDeque<Stored>,
+    /// The entries after those, contiguous. Shared, so that a thread that writes them to a file
+    /// need not have a copy of them all.
+    entries: Vec<Arc<LogEntry>>,
+    /// What `entries` take.
+    memory_bytes: u64,
 }
 
 impl Log {
@@ -81,7 +115,9 @@ impl Log {
         Self {
             base_index,
             base_term,
-            entries,
+            stored: VecDeque::new(),
+            memory_bytes: entries.iter().map(size_of).sum(),
+            entries: entries.into_iter().map(Arc::new).collect(),
         }
     }
 
@@ -100,37 +136,95 @@ impl Log {
         self.base_index + 1
     }
 
-    /// How many entries are held in memory (not the same as `last_index` once the
-    /// log has been compacted).
+    /// How many entries are held (not the same as `last_index` once the log has been compacted).
     pub fn len(&self) -> usize {
-        self.entries.len()
+        (self.last_index() - self.base_index) as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
+    }
+
+    /// How much memory the entries take that are not stored in a file.
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
+    /// The entries through here are stored in files; those after it are in memory.
+    pub fn stored_through(&self) -> u64 {
+        self.stored.back().map_or(self.base_index, Stored::last)
+    }
+
+    /// The oldest entries that are in memory, none after `through` and no more than fit in about
+    /// `max_bytes`: to be written to a file for [`store`](Self::store).
+    pub fn oldest_in_memory(&self, through: u64, max_bytes: u64) -> Vec<Arc<LogEntry>> {
+        let mut size = 0;
+        let entries = self.entries.iter().take_while(|entry| {
+            size += size_of(entry);
+            entry.index <= through && size <= max_bytes
+        });
+        entries.cloned().collect()
+    }
+
+    /// The entries from `first` through `last` have been written to a file: they are read from
+    /// `source` from now on. They must be committed and applied, as [`get`](Self::get) no longer
+    /// finds them. Returns them, because freeing them takes a while, or `None` if the log does
+    /// not have `first` as its oldest entry in memory any more: then nothing has changed.
+    pub fn store(
+        &mut self,
+        first: u64,
+        last: u64,
+        source: Arc<dyn StoredEntries>,
+    ) -> Option<Vec<Arc<LogEntry>>> {
+        if first != self.stored_through() + 1 || last < first || last > self.last_index() {
+            return None;
+        }
+        let entries = self.take_from_memory(last);
+        self.stored.push_back(Stored {
+            first,
+            entries: entries.iter().map(|e| (e.term, size_of(e))).collect(),
+            source,
+        });
+        Some(entries)
+    }
+
+    /// Removes the entries through `index` from memory.
+    fn take_from_memory(&mut self, index: u64) -> Vec<Arc<LogEntry>> {
+        let count = self.entries.partition_point(|e| e.index <= index);
+        let taken: Vec<_> = self.entries.drain(..count).collect();
+        self.memory_bytes -= taken.iter().map(|e| size_of(e)).sum::<u64>();
+        taken
+    }
+
+    /// The index and size of every entry.
+    fn sizes(&self) -> impl DoubleEndedIterator<Item = (u64, u64)> + '_ {
+        let stored = self.stored.iter().flat_map(|part| {
+            let entries = part.entries.iter().enumerate();
+            entries.map(|(i, (_, size))| (part.first + i as u64, *size))
+        });
+        stored
+            .filter(|(index, _)| *index > self.base_index)
+            .chain(self.entries.iter().map(|e| (e.index, size_of(e))))
     }
 
     pub fn last_index(&self) -> u64 {
         self.entries
             .last()
             .map(|e| e.index)
-            .unwrap_or(self.base_index)
+            .unwrap_or(self.stored_through())
     }
 
     pub fn last_term(&self) -> Term {
-        self.entries
-            .last()
-            .map(|e| e.term)
-            .unwrap_or(self.base_term)
+        self.term_at(self.last_index()).unwrap_or(self.base_term)
     }
 
-    /// The entry at `index`, if it is still held. Entries at or below `base_index`
-    /// have been compacted away and are not available.
+    /// The entry at `index`, if it is still held in memory. Entries at or below `base_index`
+    /// have been compacted away and are not available, nor are those stored in a file.
     pub fn get(&self, index: u64) -> Option<&LogEntry> {
-        if index <= self.base_index {
-            return None;
-        }
-        self.entries.get((index - self.base_index - 1) as usize)
+        let first = self.stored_through() + 1;
+        self.entries
+            .get(index.checked_sub(first)? as usize)
+            .map(Arc::as_ref)
     }
 
     /// The term of the entry at `index`. Also answers for the snapshot's last entry,
@@ -142,17 +236,23 @@ impl Log {
         if index == self.base_index {
             return Some(self.base_term);
         }
+        if index > self.base_index && index <= self.stored_through() {
+            let part = self.stored.iter().find(|part| index <= part.last())?;
+            return Some(part.entries[(index - part.first) as usize].0);
+        }
         self.get(index).map(|e| e.term)
     }
 
     /// Appends a new entry created locally by this node as leader.
     pub fn append(&mut self, term: Term, command: Vec<u8>) -> u64 {
         let index = self.last_index() + 1;
-        self.entries.push(LogEntry {
+        let entry = LogEntry {
             term,
             index,
             command,
-        });
+        };
+        self.memory_bytes += size_of(&entry);
+        self.entries.push(Arc::new(entry));
         index
     }
 
@@ -162,23 +262,34 @@ impl Log {
     /// callers must ensure `from_index > commit_index` before calling this. That
     /// also keeps it above the snapshot point, which is always committed.
     pub fn truncate_and_append(&mut self, from_index: u64, new_entries: Vec<LogEntry>) {
-        debug_assert!(
-            from_index > self.base_index,
-            "cannot truncate into a snapshot"
+        assert!(
+            from_index > self.stored_through(),
+            "cannot truncate into a snapshot, nor what is committed"
         );
-        let keep = from_index.saturating_sub(1).saturating_sub(self.base_index) as usize;
+        let keep = (from_index - 1 - self.stored_through()) as usize;
         self.entries.truncate(keep);
-        self.entries.extend(new_entries);
+        self.entries.extend(new_entries.into_iter().map(Arc::new));
+        self.memory_bytes = self.entries.iter().map(|e| size_of(e)).sum();
     }
 
     /// Entries from `first` on, as many as fit in about `max_bytes` (counting each entry's
     /// command and a fixed allowance for the rest), but at least one if there is one, so that an
-    /// entry larger than the limit still goes. A `max_bytes` of 0 gives none.
+    /// entry larger than the limit still goes. A `max_bytes` of 0 gives none. Of entries that are
+    /// stored in files, no more than those in one file.
     pub fn entries_from(&self, first: u64, max_bytes: usize) -> Vec<LogEntry> {
         if max_bytes == 0 || first <= self.base_index {
             return Vec::new();
         }
-        let start = (first - self.base_index - 1) as usize;
+        if let Some(part) = self.stored.iter().find(|part| first <= part.last()) {
+            let mut size = 0;
+            let rest = &part.entries[(first - part.first) as usize..];
+            let fits = rest.iter().take_while(|(_, bytes)| {
+                size += bytes;
+                size <= max_bytes as u64
+            });
+            return part.source.read(first, fits.count().max(1));
+        }
+        let start = (first - self.stored_through() - 1) as usize;
         let Some(rest) = self.entries.get(start..) else {
             return Vec::new();
         };
@@ -192,35 +303,51 @@ impl Log {
             .count()
             .max(1)
             .min(rest.len());
-        rest[..count].to_vec()
+        rest[..count].iter().map(|e| LogEntry::clone(e)).collect()
     }
 
     /// Whether the entries after `after` up to and including `through` that are still held
     /// take more than `max_bytes` (counted as in [`entries_from`](Self::entries_from)). Stops
     /// counting as soon as they do.
     pub fn holds_more_than(&self, after: u64, through: u64, max_bytes: u64) -> bool {
-        let skip = after.saturating_sub(self.base_index) as usize;
-        let mut size = 0u64;
-        self.entries
-            .iter()
-            .skip(skip)
-            .take_while(|entry| entry.index <= through)
-            .any(|entry| {
-                size += (entry.command.len() + ENTRY_OVERHEAD_BYTES) as u64;
-                size > max_bytes
+        let mut total = 0u64;
+        self.sizes()
+            .skip_while(|(index, _)| *index <= after)
+            .take_while(|(index, _)| *index <= through)
+            .any(|(_, size)| {
+                total += size;
+                total > max_bytes
             })
+    }
+
+    /// Where the log would have to start for its entries through `through` to take no more than
+    /// `max_bytes`: the index of the last entry that does not fit.
+    pub fn start_of_last_bytes(&self, through: u64, max_bytes: u64) -> u64 {
+        let mut total = 0u64;
+        self.sizes()
+            .rev()
+            .skip_while(|(index, _)| *index > through)
+            .find(|(_, size)| {
+                total += size;
+                total > max_bytes
+            })
+            .map_or(self.base_index, |(index, _)| index)
     }
 
     /// Entries strictly after `after_index`, used by the leader to figure out
     /// what to send a follower whose `next_index` is behind. If `after_index` is
     /// below the snapshot point the entries in between are gone and the result has
-    /// a gap; check `can_send_after` first.
-    pub fn entries_after(&self, after_index: u64) -> Vec<LogEntry> {
-        self.entries
-            .iter()
-            .filter(|e| e.index > after_index)
-            .cloned()
-            .collect()
+    /// a gap; check `can_send_after` first. Entries stored in files are read into memory.
+    pub fn entries_after(&self, after_index: u64) -> Vec<Arc<LogEntry>> {
+        let after = after_index.max(self.base_index);
+        let mut found = Vec::new();
+        for part in self.stored.iter().filter(|part| part.last() > after) {
+            let first = part.first.max(after + 1);
+            let entries = part.source.read(first, (part.last() + 1 - first) as usize);
+            found.extend(entries.into_iter().map(Arc::new));
+        }
+        found.extend(self.entries.iter().filter(|e| e.index > after).cloned());
+        found
     }
 
     /// True if the leader still holds every entry after `after_index`, so it can
@@ -255,8 +382,8 @@ impl Log {
                 last_index: self.last_index(),
             });
         };
-        let drop_count = (index - self.base_index) as usize;
-        self.entries.drain(..drop_count);
+        self.take_from_memory(index);
+        self.stored.retain(|part| part.last() > index);
         self.base_index = index;
         self.base_term = term;
         Ok(())
@@ -275,7 +402,9 @@ impl Log {
                 .expect("the entry was just found in the log");
             return SnapshotInstall::KeptSuffix;
         }
+        self.stored.clear();
         self.entries.clear();
+        self.memory_bytes = 0;
         self.base_index = index;
         self.base_term = term;
         SnapshotInstall::ReplacedLog
@@ -300,6 +429,112 @@ mod tests {
         log.compact_through(3).unwrap();
         assert!(log.holds_more_than(1, 5, 199));
         assert!(!log.holds_more_than(1, 5, 200), "only 4 and 5 are left");
+    }
+
+    /// Entries kept for a test as if they were in a file.
+    #[derive(Debug)]
+    struct Kept(Vec<LogEntry>);
+
+    impl StoredEntries for Kept {
+        fn read(&self, first: u64, count: usize) -> Vec<LogEntry> {
+            let start = (first - self.0[0].index) as usize;
+            self.0[start..start + count].to_vec()
+        }
+    }
+
+    fn store(log: &mut Log, through: u64) {
+        let entries = log.oldest_in_memory(through, u64::MAX);
+        let (first, last) = (entries[0].index, entries.last().unwrap().index);
+        let kept = Kept(entries.iter().map(|e| LogEntry::clone(e)).collect());
+        let gone = log.store(first, last, Arc::new(kept)).unwrap();
+        assert_eq!(gone, entries);
+    }
+
+    #[test]
+    fn a_log_that_is_partly_stored_answers_as_one_in_memory_does() {
+        // Of different sizes and terms, stored in two parts, for every place it may start.
+        let make = || {
+            let mut log = Log::new();
+            for i in 1..=12u64 {
+                log.append(1 + i / 4, vec![i as u8; (i % 5) as usize * 10]);
+            }
+            log
+        };
+        for base in 0..=12 {
+            let (mut plain, mut stored) = (make(), make());
+            store(&mut stored, 4);
+            store(&mut stored, 9);
+            plain.compact_through(base).unwrap();
+            stored.compact_through(base).unwrap();
+            assert_eq!(stored.stored_through(), base.max(9));
+            assert_eq!(
+                stored.memory_bytes(),
+                stored.entries.iter().map(|e| size_of(e)).sum::<u64>()
+            );
+            for change in 0..2 {
+                if change == 1 {
+                    for log in [&mut plain, &mut stored] {
+                        let from = log.last_index().max(base + 1).max(10);
+                        let new = |index| LogEntry {
+                            term: 9,
+                            index,
+                            command: vec![7; 30],
+                        };
+                        log.truncate_and_append(from, vec![new(from), new(from + 1)]);
+                        log.append(9, vec![8]);
+                    }
+                }
+                assert_eq!(plain.len(), stored.len());
+                assert_eq!(plain.is_empty(), stored.is_empty());
+                assert_eq!(plain.last_index(), stored.last_index());
+                assert_eq!(plain.last_term(), stored.last_term());
+                for i in 0..=16 {
+                    assert_eq!(plain.term_at(i), stored.term_at(i), "{base} {i}");
+                    assert_eq!(plain.entries_after(i), stored.entries_after(i));
+                    let in_memory = plain.get(i).filter(|_| i > 9);
+                    assert_eq!(stored.get(i), in_memory);
+                    for bytes in [0, 1, 60, 150, 1000] {
+                        assert_eq!(
+                            plain.start_of_last_bytes(i, bytes),
+                            stored.start_of_last_bytes(i, bytes)
+                        );
+                        for through in 0..=16 {
+                            assert_eq!(
+                                plain.holds_more_than(i, through, bytes),
+                                stored.holds_more_than(i, through, bytes)
+                            );
+                        }
+                        // Up to the end of a part, it is the same.
+                        let mut expected = plain.entries_from(i, bytes as usize);
+                        let part_ends = [4, 9].into_iter().find(|end| i <= *end);
+                        expected.retain(|e| part_ends.is_none_or(|end| e.index <= end));
+                        assert_eq!(stored.entries_from(i, bytes as usize), expected);
+                    }
+                }
+            }
+            assert_eq!(
+                plain.install_snapshot_point(20, 9),
+                stored.install_snapshot_point(20, 9)
+            );
+            assert!(stored.is_empty() && stored.memory_bytes() == 0);
+            assert_eq!(stored.append(9, vec![]), 21);
+        }
+    }
+
+    #[test]
+    fn only_what_is_oldest_in_memory_can_be_stored() {
+        let mut log = log_of(6);
+        let source = || Arc::new(Kept(Vec::new()));
+        assert!(log.store(2, 3, source()).is_none(), "not the oldest");
+        assert!(log.store(1, 7, source()).is_none(), "not all there");
+        assert!(log.store(1, 0, source()).is_none(), "nothing");
+        log.compact_through(2).unwrap();
+        assert!(log.store(1, 3, source()).is_none(), "compacted meanwhile");
+        assert_eq!(log.len(), 4);
+        assert_eq!(log.oldest_in_memory(5, u64::MAX).len(), 3);
+        let one = (2 + ENTRY_OVERHEAD_BYTES) as u64;
+        assert_eq!(log.oldest_in_memory(6, 2 * one).len(), 2);
+        assert_eq!(log.memory_bytes(), 4 * one);
     }
 
     fn log_of(n: u64) -> Log {

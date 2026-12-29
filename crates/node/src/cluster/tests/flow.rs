@@ -178,3 +178,28 @@ fn a_new_leader_starts_with_nothing_in_flight() {
         .values()
         .all(|f| f.in_flight() <= 1));
 }
+
+/// Like a member that came back without its log, or whose disk cannot keep up. Every refusal used
+/// to be answered with another full message, until the queue to it held a gigabyte.
+#[test]
+fn a_follower_that_only_refuses_is_sent_entries_once_and_then_asked_with_each_heartbeat() {
+    let dir = TestDir::new();
+    let (mut cluster, mut outputs) = leader_with_small_messages(&dir);
+    write_batch(&mut cluster, 6);
+    drain(&mut outputs, 2);
+    for _ in 0..50 {
+        answer(&mut cluster, 2, false, 0, 0);
+    }
+    assert_eq!(carried(&drain(&mut outputs, 2)), vec![vec![2, 3]], "once");
+    for _ in 0..3 {
+        cluster.heartbeat_tick();
+        answer(&mut cluster, 2, false, 0, 0);
+        assert_eq!(carried(&drain(&mut outputs, 2)), vec![Vec::<u64>::new()]);
+    }
+
+    // As soon as it accepts one, it is sent the rest.
+    cluster.heartbeat_tick();
+    answer(&mut cluster, 2, true, 1, 0);
+    let sent = carried(&drain(&mut outputs, 2));
+    assert_eq!(sent, vec![vec![], vec![2, 3]]);
+}

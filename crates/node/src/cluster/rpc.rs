@@ -192,7 +192,11 @@ impl Cluster {
                 }
             }
 
-            RpcMessage::AppendEntries(req) => {
+            RpcMessage::AppendEntries(mut req) => {
+                if self.disk_is_behind() {
+                    // To the leader it looks as if they were lost: it sends them again.
+                    req.entries.clear();
+                }
                 let term_before = self.persistent.current_term;
                 let is_new_term = req.term > term_before;
                 let leader_id = req.leader_id;

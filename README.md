@@ -4,9 +4,9 @@
 
 **An embeddable, strongly-consistent key-value store built on a from-scratch implementation of the Raft consensus algorithm, written in Rust.**
 
-![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
+![Rust](https://img.shields.io/badge/rust-1.90%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-956_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-1005_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -67,12 +67,13 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Membership changes** through the log: single-server add/remove, with new nodes catching up as non-voting **learners** before they count toward a majority.
 - **Log compaction**: automatic snapshots, log trimming, and streamed **InstallSnapshot** transfer to followers that fall behind the compacted prefix, all of it done off the event loop so the node keeps answering.
 - **Durable by construction**: write-ahead log with **group commit** (one `fsync` for a batch of writes), a checksum on every record, torn-tail recovery, `current_term`/`voted_for` persisted before any vote or acknowledgement, versioned and checksummed snapshot files.
+- **More data than memory**: a node can keep its keys and values in a file on the disk, with only the newest writes and a cache in memory. Same guarantees, same snapshots; nodes of both kinds can be in one cluster.
 - **Backup and restore**: one request downloads everything acknowledged so far while the cluster keeps running; one command per node starts a new cluster from it. Damaged files and directories with data in them are refused. See [docs/backup.md](docs/backup.md).
 - **Pure core**: `raft-core` performs zero I/O. No sockets, no timers, no disk. Its logic is deterministic functions over plain data, unit-tested in isolation.
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **956 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **1005 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -97,6 +98,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | Membership changes | ✅ | Single-server add/remove through the log, learner catch-up, self-removal |
 | Snapshots + log compaction | ✅ | Every 10 000 applied entries by default |
 | `InstallSnapshot` RPC | ✅ | Streamed in chunks (sliding window) from and to files, checksummed, resumed after a restart |
+| Keys and values on the disk | ✅ | `QUORUM_DATA=disk`, for more data than fits in memory; per node, may be changed at a restart |
 | Backup and restore | ✅ | `GET /admin/backup`, `node check-backup`, `node restore`; [guide](docs/backup.md) |
 | Binary-safe values | ✅ | Raw `application/octet-stream` or JSON with `value_b64` |
 | API authentication | ✅ | Bearer tokens, read < write < admin, fails closed |
@@ -196,6 +198,12 @@ quorum/
 │   │       ├── log_rewrite.rs  #   writes a trimmed log file while the node goes on
 │   │       ├── persistence.rs  #   facade: open / recover / snapshot / compact
 │   │       ├── kv_store.rs     #   Command {Put, Delete, Transaction, sessions, membership} + KvStore
+│   │       ├── memory.rs       #   the keys and values in memory
+│   │       ├── disk.rs         #   the same in a file (redb), with the newest writes on top of it
+│   │       ├── ordered_file.rs #   what the database writes, sorted, joined and synced in steps
+│   │       ├── stored_log.rs   #   log entries kept only for another node, in files instead of memory
+│   │       ├── allocator.rs    #   freed memory goes back to the system
+│   │       ├── disk_tests.rs   #   a store on the disk against one in memory, crashes, damage
 │   │       ├── listing.rs      #   one page of the keys with a prefix
 │   │       ├── transaction.rs  #   checks and writes that take effect together
 │   │       ├── keys.rs         #   key validation shared by server and SDK
@@ -262,6 +270,7 @@ quorum/
     ├── machines_trial.py       # measures such a cluster, breaks its machines, checks every write
     ├── backup_drill.py         # backup under load, everything deleted, restore, every write checked
     ├── full_disk.py            # one node runs out of disk: nothing acknowledged is lost (Linux)
+    ├── more_than_memory.py     # more data than memory, nodes killed, a lost one replaced, a restore (Linux)
     └── measure_freezes.py      # how long nodes stop answering under write load, for any builds
 ```
 
@@ -554,7 +563,7 @@ Everything that takes time in proportion to the size of the state runs on a sepa
 - **Receiving** stores each chunk in `snapshot.<index>-<term>-<size>.part` as it arrives, so the follower does not hold the snapshot in memory either. The file outlives a restart: a node that is stopped or crashes part way through carries on from what it has, and a new transfer of the same snapshot (after the leader restarts, or from a new leader) carries on from it too, if its first chunk matches the stored header, which holds the payload's checksum. Anything else starts over. Every case is safe, because the whole file is checked against its checksum before it is used.
 - **Installing** checks the file all the way through, then decodes it from disk, on the separate thread; the checked file is renamed into place. Loading the snapshot at startup reads the file the same way. The follower answers "all of it is here, not installed yet" until the event loop has put it in place, then tells the leader at once. If the log overtook the snapshot meanwhile, or the node was elected leader, the snapshot is dropped.
 
-**A dead member does not make the log grow for ever.** Once a member has not answered for five maximum election timeouts (10 s by default) and more than `QUORUM_MAX_LAG_BYTES` of log (64 MiB by default) is being kept only for it, the leader logs a warning and trims the log anyway. When the member comes back it is sent the snapshot, then the entries after it. A short outage costs no snapshot. The log is also kept if the snapshot is over the 1 GiB transfer limit. No snapshot is read into memory for a member that is not answering. `quorum_peer_log_given_up{peer}` shows it in `/metrics`.
+**A dead member does not make the log grow for ever.** Once a member has not answered for five maximum election timeouts (10 s by default) and more than `QUORUM_MAX_LAG_BYTES` of log (64 MiB by default) is being kept only for it, the leader logs a warning and trims the log anyway. When the member comes back it is sent the snapshot, then the entries after it. A short outage costs no snapshot. The log is also kept if the snapshot is over the 256 GiB transfer limit. No snapshot is read into memory for a member that is not answering. `quorum_peer_log_given_up{peer}` shows it in `/metrics`.
 
 **Nor does a slow one.** A member that answers, but cannot keep up with the writes, is sent a snapshot instead of the log once the log kept for it is over `QUORUM_MAX_LAG_BYTES` **and larger than the snapshot**: from there on the snapshot is the shorter way, so the switch never costs the member time. A transfer that has begun is always finished, and the log after that snapshot is kept meanwhile, so the log is limited to that size plus what is written during one transfer. `quorum_peer_outrun_total{peer}` counts how often it happens; a member for which it keeps rising is too slow for the cluster's writes. While a member holds the log back, the log file is rewritten only when at least half as many entries can go as stay, so its answers do not slow the writes down: see [docs/benchmarks.md](docs/benchmarks.md#results-a-member-on-a-slow-link).
 
@@ -633,10 +642,41 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 - **Truncation and compaction** rewrite through a temp file + `fsync` + atomic rename + `fsync` of the directory (Unix), so a crash leaves either the old or the new file, never a hybrid, and nothing acknowledged after the rename can be lost with it.
 - **Gaps are errors:** recovery refuses a log that does not start right after the snapshot or has holes.
 
+### Keys and values on the disk
+
+By default a node holds all keys and values in memory. With `QUORUM_DATA=disk` it holds them in a file, `data-*.redb`, a
+B-tree written by [redb](https://github.com/cberner/redb), and needs memory only for a cache and for what was written
+last.
+
+- **The file is always the state at one entry of the log**, the last **checkpoint**, with the sessions, the clock and the
+  membership at that entry. What was written since is in memory, and in the log.
+- **A checkpoint** takes the place of a snapshot: after `QUORUM_SNAPSHOT_THRESHOLD` entries, 64 MiB of writes or a
+  minute, another thread writes the changes to the file in one transaction, which a crash cannot cut in half. Only then is the log before
+  it trimmed. If the disk cannot keep up and 128 MiB are waiting, the node takes no more writes until there is room.
+- **Memory:** the cache and up to about 600 MB for what was written last (it is in the log and in the state) and for
+  messages, however much data there is. Give a node 1 GB or more. Measured with 3 GB of data and nodes limited to 1 GB:
+  [docs/benchmarks.md](docs/benchmarks.md#results-more-data-than-memory).
+- **Disk:** the file was about twice as large as the data in that test. Keys written in no particular order touch pages all over the file, so a checkpoint writes several times what
+  it saves, and the smaller the values the more. What limits steady writing is the number of operations the disk can do.
+- **A start reads no data**, only the log since the last checkpoint. That does not depend on how much data there is.
+- **Reads** look at the newest writes first and then at the file, on another thread. A read sees the state as it was when
+  it began, whatever a checkpoint does meanwhile.
+- **A follower that is too far behind** is sent an ordinary snapshot, written from the last checkpoint while later ones go
+  on. It fills a new file from it and then changes over in one step.
+- **While a node is being sent a snapshot** the leader keeps its log for it, and with much data that takes long. Once the
+  log takes more than 192 MiB of memory, its oldest part is read from files (`stored-*.entries`) instead. So what is
+  written meanwhile takes room on the disk, not in memory.
+- **Which file counts** is written in the snapshot file, in place of a state. So the change from memory to the disk or back
+  happens at a restart with the other setting, and either happens or does not. A build that does not know the setting
+  refuses to start on such a directory.
+- **Damage:** every value has a CRC-32 that is checked when it is read; a mismatch stops the node. Damage to the structure
+  of the file or to a key is not always noticed by a read. `QUORUM_CHECK_DATA=true` compares the whole file with its
+  checksums at startup, which takes as long as reading all of it.
+
 ### Snapshot file format
 
 ```text
- "QSNP" magic │ format version (4) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
+ "QSNP" magic │ format version (5) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
                                                                          last_included_term, membership }, state }
 ```
 
@@ -910,9 +950,12 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_MAX_BATCH` | `128` | Most requests per WAL `fsync` |
 | `QUORUM_MAX_APPEND_BYTES` | `1048576` | About how many bytes of entries one `AppendEntries` carries (max 32 MiB) |
 | `QUORUM_MAX_VALUE_BYTES` | `1048576` | Largest value accepted (max 16 MiB) |
-| `QUORUM_CATCH_UP_TIMEOUT_MS` | `20000` | How long a joining learner gets to catch up |
+| `QUORUM_CATCH_UP_TIMEOUT_MS` | `20000` | How long a joining learner may make no progress before the attempt is given up |
 | `QUORUM_SNAPSHOT_THRESHOLD` | `10000` | Snapshot after this many applied entries (`0` disables) |
 | `QUORUM_SNAPSHOT_RETAIN` | `1000` | Log entries kept behind a snapshot |
+| `QUORUM_DATA` | `memory` | `disk` keeps the keys and values in a file, for more data than fits in memory. May differ from node to node and change at a restart |
+| `QUORUM_DISK_CACHE_BYTES` | `268435456` | With `QUORUM_DATA=disk`: the most memory used to hold parts of that file (at least 8 MiB) |
+| `QUORUM_CHECK_DATA` | `false` | With `QUORUM_DATA=disk`: `true` = compare the whole file with its checksums at startup |
 | `QUORUM_MAX_LAG_BYTES` | `67108864` | Most log a leader keeps for a member that has stopped answering, or that answers but is too slow (then at least the size of the snapshot), before trimming it anyway (`0` = no limit) |
 | `QUORUM_SNAPSHOT_CHUNK_BYTES` | `65536` | Size of each InstallSnapshot chunk |
 | `QUORUM_SESSION_TIMEOUT_SECS` | `0` (off) | Close client sessions unused for this long (60 s to 30 days); every node must run this version first |
@@ -937,7 +980,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 
 ### Prerequisites
 
-- **Rust 1.88 or newer** (stable)
+- **Rust 1.90 or newer** (stable)
 - On Windows, the MSVC build tools (the `ring` crate used by TLS needs a C compiler)
 - On Linux, `pkg-config` and the OpenSSL headers (`sudo apt install pkg-config libssl-dev`), for the HTTP client the SDK and the tools use. The node itself does not need them
 - **Docker + Docker Compose**, only for the 5-node demo
@@ -948,7 +991,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **956 tests** (5 more on Linux, 4 on macOS). [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **1005 tests** (6 more on Linux, 4 on macOS). `QUORUM_TEST_DATA=disk cargo test -p node --tests` runs the cluster tests with every node's data on the disk. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1306,7 +1349,7 @@ cargo test -p node --test cluster_integration_test        # the crash-survival t
 node crates/node/tests/dashboard_logic.js                 # dashboard checks
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locked`, runs every test binary, the dashboard checks, `cargo fmt --check` and `cargo clippy -D warnings`, fills one node's disk while the cluster is written to ([`scripts/full_disk.py`](scripts/full_disk.py)), rehearses a restore ([`scripts/backup_drill.py`](scripts/backup_drill.py)), and builds the Docker image. [`dependencies.yml`](.github/workflows/dependencies.yml) checks the dependencies for known vulnerabilities, every week and whenever they change.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locked`, runs every test binary, the dashboard checks, `cargo fmt --check` and `cargo clippy -D warnings`, fills one node's disk while the cluster is written to ([`scripts/full_disk.py`](scripts/full_disk.py)), rehearses a restore ([`scripts/backup_drill.py`](scripts/backup_drill.py)), runs the cluster tests again with every node's data on the disk (`QUORUM_TEST_DATA=disk`), and builds the Docker image. [`dependencies.yml`](.github/workflows/dependencies.yml) checks the dependencies for known vulnerabilities, every week and whenever they change.
 
 ---
 
@@ -1379,7 +1422,10 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - **The current snapshot format (5) is not read by older builds**: upgrade every node before snapshots are sent between them.
 - **Transactions compare values, not versions**, and several keys are read at one instant only if they fit in one page of a listing.
 - **Expiry follows the leader's clock.** A leader whose clock is ahead removes keys that much too early.
-- **The state must fit in memory**, and a node installing a snapshot holds the old and the new state for a moment. Snapshot files are sent and received through the disk, but at most 1 GiB is accepted, a limit older builds also apply.
+- **Data in memory must fit there twice** (`QUORUM_DATA=memory`): a node installing a snapshot holds the old and the new state for a moment. With `QUORUM_DATA=disk` the disk must have room for that instead, and for one more copy on a leader that sends a snapshot or takes a backup.
+- **The data file never shrinks.** Room that deleted keys leave is used again, but not given back to the system.
+- **Snapshots over 1 GiB are refused by older builds**: with that much data, upgrade every node first. The limit is 256 GiB now.
+- **Adding a node takes as long as copying the data.** The request stays open until then; ending it ends the attempt, and the next one starts from the beginning if the snapshot has been replaced by a newer one meanwhile.
 - **A member on a slow link needs matching timing.** Heartbeats queue behind the log entries sent to it: if one message of `QUORUM_MAX_APPEND_BYTES` takes longer than the election timeout to arrive, the member starts elections. Lower the message size or raise `QUORUM_ELECTION_TIMEOUT_MS`.
 - **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
 - **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
@@ -1429,6 +1475,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Backup of a running cluster and restore into a new one
 - [x] Compare-and-set and transactions over several keys
 - [x] Keys listed by prefix, and keys that expire
+- [x] Keys and values on the disk, for more data than fits in memory
 - [x] Every file tested against damage, a full disk tried in CI, dependencies checked for known vulnerabilities
 - [x] A slow member no longer holds back the leader's log, nor slows down writes
 
@@ -1460,7 +1507,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **956** |
+| Tests | **1005** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

@@ -2,6 +2,7 @@
 //! (ReadIndex) or local reads.
 
 use super::*;
+use storage::Reading;
 
 impl Cluster {
     /// Most unfinished writes (and, separately, most waiting reads) this node will
@@ -83,14 +84,65 @@ impl Cluster {
         self.handle_client_queries(vec![query]);
     }
 
-    /// Answers a read from this node's state as it is now.
-    pub(super) fn read_state(&self, read: &Read) -> QueryResult {
-        match read {
-            Read::Key(key) => QueryResult::Value(self.kv_store.get(key).cloned()),
-            Read::Keys(listing) => QueryResult::Page {
-                page: self.kv_store.list(listing),
-                from_follower: false,
-            },
+    /// Answers a read from this node's state as it is now. If the disk has to be read for it, that
+    /// is done by another thread, and the answer is still what the state is now.
+    pub(super) fn answer_read(
+        &self,
+        read: &Read,
+        respond_to: oneshot::Sender<QueryResult>,
+        from_follower: bool,
+    ) {
+        let reading = match read {
+            Read::Key(key) => self.kv_store.begin_get(key).map(move |value| {
+                if from_follower {
+                    QueryResult::FollowerValue(value)
+                } else {
+                    QueryResult::Value(value)
+                }
+            }),
+            Read::Keys(listing) => {
+                let page = self.kv_store.begin_list(listing);
+                page.map(move |page| QueryResult::Page {
+                    page,
+                    from_follower,
+                })
+            }
+        };
+        let read = match reading {
+            Reading::Done(answer) => {
+                let _ = respond_to.send(answer);
+                return;
+            }
+            Reading::OnDisk(read) => read,
+        };
+        if Arc::strong_count(&self.disk_reads) > self.max_pending() {
+            let _ = respond_to.send(QueryResult::Overloaded);
+            return;
+        }
+        if self.jobs.is_simulated() {
+            // Another thread would make a run depend on more than its seed.
+            let answer = persist_must(read(), "reading the data on disk");
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                let _ = respond_to.send(answer);
+            });
+            return;
+        }
+        let (slot, reporter) = (self.disk_reads.clone(), self.jobs.reporter());
+        let work = move || {
+            match jobs::guarded(read) {
+                Ok(answer) => {
+                    let _ = respond_to.send(answer);
+                }
+                Err(error) => reporter.report(jobs::JobResult::ReadFailed(error)),
+            }
+            drop(slot);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(work);
+            }
+            Err(_) => work(), // a test without a runtime
         }
     }
 
@@ -126,7 +178,7 @@ impl Cluster {
 
         if self.config.read_mode == ReadMode::Local {
             for query in queries {
-                let _ = query.respond_to.send(self.read_state(&query.read));
+                self.answer_read(&query.read, query.respond_to, false);
             }
             return;
         }
@@ -218,7 +270,7 @@ impl Cluster {
                 &self.membership,
             );
             if leadership_proven && last_applied >= read.read_index {
-                let _ = read.respond_to.send(self.read_state(&read.read));
+                self.answer_read(&read.read, read.respond_to, false);
             } else {
                 still_waiting.push(read);
             }

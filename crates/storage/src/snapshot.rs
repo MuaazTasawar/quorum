@@ -1,10 +1,12 @@
 use crate::checksum::{crc32, Crc32};
+use crate::disk::DiskError;
 use crate::kv_store::{ClientSession, FrozenState, KvStore};
+use crate::listing::Stored;
 use raft_core::Membership;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -62,37 +64,7 @@ struct SnapshotPayloadRef<'a, S> {
     state: &'a S,
 }
 
-#[derive(Deserialize)]
-struct SnapshotPayload {
-    metadata: SnapshotMetadata,
-    state: KvStore,
-}
-
-/// A version 1 payload: the state was only the key-value data.
-#[derive(Deserialize)]
-struct SnapshotPayloadV1 {
-    metadata: SnapshotMetadata,
-    state: KvStoreV1,
-}
-
-#[derive(Deserialize)]
-struct KvStoreV1 {
-    data: BTreeMap<String, Vec<u8>>,
-}
-
-/// A version 2 payload: sessions without times, no clock.
-#[derive(Deserialize)]
-struct SnapshotPayloadV2 {
-    metadata: SnapshotMetadata,
-    state: KvStoreV2,
-}
-
-#[derive(Deserialize)]
-struct KvStoreV2 {
-    data: BTreeMap<String, Vec<u8>>,
-    sessions: BTreeMap<u64, ClientSessionV2>,
-}
-
+/// A session in a version 2 file: no times.
 #[derive(Deserialize)]
 struct ClientSessionV2 {
     floor: u64,
@@ -100,40 +72,13 @@ struct ClientSessionV2 {
     last_used: u64,
 }
 
-/// A version 3 payload: sessions without refused transactions.
-#[derive(Deserialize)]
-struct SnapshotPayloadV3 {
-    metadata: SnapshotMetadata,
-    state: KvStoreV3,
-}
-
-#[derive(Deserialize)]
-struct KvStoreV3 {
-    data: BTreeMap<String, Vec<u8>>,
-    sessions: BTreeMap<u64, ClientSessionV3>,
-    clock_ms: u64,
-}
-
+/// A session in a version 3 file: no refused transactions.
 #[derive(Deserialize)]
 struct ClientSessionV3 {
     floor: u64,
     applied: BTreeSet<u64>,
     last_used: u64,
     last_active_ms: Option<u64>,
-}
-
-/// A version 4 payload: values without an expiry.
-#[derive(Deserialize)]
-struct SnapshotPayloadV4 {
-    metadata: SnapshotMetadata,
-    state: KvStoreV4,
-}
-
-#[derive(Deserialize)]
-struct KvStoreV4 {
-    data: BTreeMap<String, Vec<u8>>,
-    sessions: BTreeMap<u64, Arc<ClientSession>>,
-    clock_ms: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -155,6 +100,8 @@ pub enum SnapshotError {
     ChecksumMismatch,
     #[error("snapshot file is corrupt: it holds more than format version {version} describes")]
     TrailingBytes { version: u32 },
+    #[error(transparent)]
+    Disk(#[from] DiskError),
 }
 
 /// Encodes a snapshot into the bytes of a snapshot file: a magic number, a format
@@ -167,15 +114,19 @@ pub fn encode_snapshot(
 ) -> Result<Vec<u8>, SnapshotError> {
     let payload = bincode::serialize(&SnapshotPayloadRef { metadata, state })?;
     let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
-    encoded.extend_from_slice(&header(payload.len() as u64, crc32(&payload)));
+    encoded.extend_from_slice(&header(
+        SNAPSHOT_FORMAT_VERSION,
+        payload.len() as u64,
+        crc32(&payload),
+    ));
     encoded.extend_from_slice(&payload);
     Ok(encoded)
 }
 
-fn header(payload_len: u64, payload_crc: u32) -> [u8; HEADER_LEN] {
+fn header(version: u32, payload_len: u64, payload_crc: u32) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
     header[..4].copy_from_slice(&MAGIC);
-    header[4..8].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    header[4..8].copy_from_slice(&version.to_le_bytes());
     header[8..16].copy_from_slice(&payload_len.to_le_bytes());
     header[16..].copy_from_slice(&payload_crc.to_le_bytes());
     header
@@ -216,6 +167,28 @@ impl PreparedSnapshot {
         metadata: &SnapshotMetadata,
         state: &FrozenState,
     ) -> Result<Self, SnapshotError> {
+        Self::write_state(path, metadata, state)
+    }
+
+    pub(crate) fn write_state(
+        path: &Path,
+        metadata: &SnapshotMetadata,
+        state: &impl Serialize,
+    ) -> Result<Self, SnapshotError> {
+        Self::write_payload(path, SNAPSHOT_FORMAT_VERSION, |out| {
+            Ok(bincode::serialize_into(
+                out,
+                &SnapshotPayloadRef { metadata, state },
+            )?)
+        })
+    }
+
+    /// Writes a snapshot file of the given format version whose payload is what `fill` writes.
+    pub(crate) fn write_payload(
+        path: &Path,
+        version: u32,
+        fill: impl FnOnce(&mut dyn Write) -> Result<(), SnapshotError>,
+    ) -> Result<Self, SnapshotError> {
         Self::create(path, |file| {
             // The length and checksum are known only at the end: leave room, then come back.
             file.write_all(&[0; HEADER_LEN])?;
@@ -227,9 +200,9 @@ impl PreparedSnapshot {
                     len: 0,
                 },
             );
-            bincode::serialize_into(&mut out, &SnapshotPayloadRef { metadata, state })?;
+            fill(&mut out)?;
             let payload = out.into_inner().map_err(|e| e.into_error())?;
-            let header = header(payload.len, payload.crc.finish());
+            let header = header(version, payload.len, payload.crc.finish());
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&header)?;
             Ok(())
@@ -436,93 +409,141 @@ pub(crate) fn read_value<T: serde::de::DeserializeOwned>(
         .deserialize_from(reader)
 }
 
-/// Decodes a payload of the given format version from `reader`, which must already have been
-/// checked against the header's checksum: nothing else stands between damage and the decoder.
+/// The part of a state that is not keys and values.
+pub(crate) struct DecodedState {
+    pub metadata: SnapshotMetadata,
+    pub sessions: BTreeMap<u64, Arc<ClientSession>>,
+    pub clock_ms: u64,
+}
+
+/// Decodes a payload of the given format version from `reader` into memory. It must already have
+/// been checked against the header's checksum: nothing else stands between damage and the decoder.
 pub(crate) fn decode_payload(
+    version: u32,
+    reader: impl std::io::Read,
+    len: u64,
+) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
+    let mut data = Vec::new();
+    let decoded = read_state(version, reader, len, |key, stored| {
+        data.push((key, stored));
+        Ok(())
+    })?;
+    let data = data.into_iter().collect();
+    let store = KvStore::from_parts(data, decoded.sessions, decoded.clock_ms);
+    Ok((decoded.metadata, store))
+}
+
+/// The same, but hands over the keys one by one, in key order, instead of holding them all.
+///
+/// The payload is read a piece at a time: the metadata, the number of keys, each key with its
+/// value, the sessions, the clock. The encoding has nothing between two pieces, so this is the
+/// same as reading the whole of it at once.
+pub(crate) fn read_state(
     version: u32,
     mut reader: impl std::io::Read,
     len: u64,
-) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
-    let decoded = decode_state(version, &mut reader, len)?;
+    mut put: impl FnMut(String, Stored) -> Result<(), SnapshotError>,
+) -> Result<DecodedState, SnapshotError> {
+    let reader = &mut reader;
+    let metadata = read_value(&mut *reader, len)?;
+    let keys: u64 = read_value(&mut *reader, len)?;
+    for _ in 0..keys {
+        // Values did not expire before version 5.
+        let (key, stored) = if version >= 5 {
+            read_value(&mut *reader, len)?
+        } else {
+            let (key, value) = read_value(&mut *reader, len)?;
+            let expires_at_ms = 0;
+            (
+                key,
+                Stored {
+                    value,
+                    expires_at_ms,
+                },
+            )
+        };
+        put(key, stored)?;
+    }
+    let sessions = match version {
+        1 => BTreeMap::new(),
+        2 => {
+            let sessions: BTreeMap<u64, ClientSessionV2> = read_value(&mut *reader, len)?;
+            let session = |s: ClientSessionV2| ClientSession {
+                floor: s.floor,
+                applied: s.applied,
+                last_used: s.last_used,
+                last_active_ms: None,
+                refused: BTreeMap::new(),
+            };
+            let sessions = sessions.into_iter();
+            sessions.map(|(id, s)| (id, Arc::new(session(s)))).collect()
+        }
+        3 => {
+            let sessions: BTreeMap<u64, ClientSessionV3> = read_value(&mut *reader, len)?;
+            let session = |s: ClientSessionV3| ClientSession {
+                floor: s.floor,
+                applied: s.applied,
+                last_used: s.last_used,
+                last_active_ms: s.last_active_ms,
+                refused: BTreeMap::new(),
+            };
+            let sessions = sessions.into_iter();
+            sessions.map(|(id, s)| (id, Arc::new(session(s)))).collect()
+        }
+        _ => read_value(&mut *reader, len)?,
+    };
+    let clock_ms = if version >= 3 {
+        read_value(&mut *reader, len)?
+    } else {
+        0
+    };
     // The checksum does not cover the header. A damaged version number that names another
     // readable format shows here: each format has fields that the one before it lacks.
     if reader.read(&mut [0u8; 1])? != 0 {
         return Err(SnapshotError::TrailingBytes { version });
     }
-    Ok(decoded)
+    Ok(DecodedState {
+        metadata,
+        sessions,
+        clock_ms,
+    })
 }
 
-fn decode_state(
-    version: u32,
-    reader: impl std::io::Read,
-    len: u64,
-) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
-    match version {
-        1 => {
-            let decoded: SnapshotPayloadV1 = read_value(reader, len)?;
-            Ok((decoded.metadata, KvStore::from_data(decoded.state.data)))
-        }
-        2 => {
-            let decoded: SnapshotPayloadV2 = read_value(reader, len)?;
-            let sessions = decoded
-                .state
-                .sessions
-                .into_iter()
-                .map(|(id, s)| {
-                    let session = ClientSession {
-                        floor: s.floor,
-                        applied: s.applied,
-                        last_used: s.last_used,
-                        last_active_ms: None,
-                        refused: BTreeMap::new(),
-                    };
-                    (id, Arc::new(session))
-                })
-                .collect();
-            Ok((
-                decoded.metadata,
-                KvStore::from_parts(decoded.state.data, sessions, 0),
-            ))
-        }
-        3 => {
-            let decoded: SnapshotPayloadV3 = read_value(reader, len)?;
-            let sessions = decoded
-                .state
-                .sessions
-                .into_iter()
-                .map(|(id, s)| {
-                    let session = ClientSession {
-                        floor: s.floor,
-                        applied: s.applied,
-                        last_used: s.last_used,
-                        last_active_ms: s.last_active_ms,
-                        refused: BTreeMap::new(),
-                    };
-                    (id, Arc::new(session))
-                })
-                .collect();
-            Ok((
-                decoded.metadata,
-                KvStore::from_parts(decoded.state.data, sessions, decoded.state.clock_ms),
-            ))
-        }
-        4 => {
-            let decoded: SnapshotPayloadV4 = read_value(reader, len)?;
-            let KvStoreV4 {
-                data,
-                sessions,
-                clock_ms,
-            } = decoded.state;
-            Ok((
-                decoded.metadata,
-                KvStore::from_parts(data, sessions, clock_ms),
-            ))
-        }
-        _ => {
-            let decoded: SnapshotPayload = read_value(reader, len)?;
-            Ok((decoded.metadata, decoded.state))
-        }
+/// The format version of a snapshot file that holds no state but the name of the database file
+/// that does (see [`crate::disk`]). Far from the numbers of the real formats, and unknown to
+/// builds that cannot read such a database: they refuse to start instead of starting empty.
+const DATA_FILE_VERSION: u32 = 1000;
+
+/// A snapshot file that says: the state is in the database file `name`, beside this one.
+pub(crate) fn name_data_file(path: &Path, name: &str) -> Result<PreparedSnapshot, SnapshotError> {
+    PreparedSnapshot::write_payload(path, DATA_FILE_VERSION, |out| {
+        Ok(bincode::serialize_into(out, name)?)
+    })
+}
+
+/// The name of the database file that the snapshot file at `path` points to; `None` if it holds
+/// a state itself, or does not exist.
+pub(crate) fn data_file_name(path: &Path) -> Result<Option<String>, SnapshotError> {
+    let mut head = Vec::new();
+    match File::open(path) {
+        Ok(file) => file.take(4096).read_to_end(&mut head)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let is_one =
+        head.get(..4) == Some(&MAGIC) && head.get(4..8) == Some(&DATA_FILE_VERSION.to_le_bytes());
+    if !is_one {
+        return Ok(None);
     }
+    let (header, payload) = head
+        .split_at_checked(HEADER_LEN)
+        .ok_or(SnapshotError::BadMagic)?;
+    if payload.len() as u64 != u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"))
+        || header[16..] != crc32(payload).to_le_bytes()
+    {
+        return Err(SnapshotError::ChecksumMismatch);
+    }
+    Ok(Some(bincode::deserialize(payload)?))
 }
 
 /// Reads just the position and membership out of snapshot file bytes, after the same
@@ -638,7 +659,7 @@ mod tests {
         assert_eq!(files_in(&dir), vec![SNAPSHOT_FILE]);
         let (loaded, store) = load_snapshot(dir.path()).unwrap().unwrap();
         assert_eq!(loaded, metadata(42, 3));
-        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.get("alpha"), Some(b"1".to_vec()));
         assert!(store.session(7).is_some());
     }
 
@@ -699,8 +720,8 @@ mod tests {
             .expect("a snapshot exists");
         assert_eq!(loaded, metadata(42, 3));
         assert_eq!(store.len(), 2);
-        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
-        assert_eq!(store.get("bin"), Some(&vec![0, 159, 146, 150, 255]));
+        assert_eq!(store.get("alpha"), Some(b"1".to_vec()));
+        assert_eq!(store.get("bin"), Some(vec![0, 159, 146, 150, 255]));
     }
 
     #[test]
@@ -819,7 +840,7 @@ mod tests {
         assert_eq!(peek_snapshot_metadata(&bytes).unwrap(), metadata(5, 2));
         let (loaded, store) = decode_snapshot(&bytes).unwrap();
         assert_eq!(loaded, metadata(5, 2));
-        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.get("alpha"), Some(b"1".to_vec()));
         assert_eq!(store.session_count(), 0);
     }
 
@@ -847,7 +868,7 @@ mod tests {
 
         let (loaded, mut store) = decode_snapshot(&bytes).unwrap();
         assert_eq!(loaded, metadata(9, 3));
-        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.get("alpha"), Some(b"1".to_vec()));
         assert_eq!(store.clock_ms(), 0);
         let session = store.session(4).unwrap();
         assert_eq!((session.floor, session.last_used), (2, 8));
@@ -902,7 +923,7 @@ mod tests {
 
         let (loaded, store) = decode_snapshot(&bytes).unwrap();
         assert_eq!(loaded, metadata(9, 3));
-        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
+        assert_eq!(store.get("alpha"), Some(b"1".to_vec()));
         assert_eq!(store.clock_ms(), 2_000);
         assert_eq!(
             store.session(4),
@@ -951,8 +972,8 @@ mod tests {
 
         let (loaded, store) = decode_snapshot(&bytes).unwrap();
         assert_eq!(loaded, metadata(9, 3));
-        assert_eq!(store.get("alpha"), Some(&b"1".to_vec()));
-        assert_eq!(store.get("beta"), Some(&b"2".to_vec()));
+        assert_eq!(store.get("alpha"), Some(b"1".to_vec()));
+        assert_eq!(store.get("beta"), Some(b"2".to_vec()));
         assert_eq!((store.clock_ms(), store.expiring_count()), (2_000, 0));
         assert_eq!(store.session(4).unwrap().refused, refused);
     }
@@ -979,7 +1000,7 @@ mod tests {
             .adopt(&dir.path())
             .unwrap();
         let (_, mut loaded) = load_snapshot(dir.path()).unwrap().unwrap();
-        assert_eq!(loaded.next_expiry_ms(), Some(5_000));
+        assert!(!loaded.has_expired(4_999) && loaded.has_expired(5_000));
         assert_eq!(loaded.expiring_count(), 1);
         loaded.apply(&Command::ExpireKeys { now_ms: 5_000 });
         assert_eq!(loaded.get("lease"), None);

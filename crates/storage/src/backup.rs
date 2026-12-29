@@ -12,13 +12,10 @@
 //!   [`INDEX_GAP`] and [`TERM_GAP`].
 
 use crate::hard_state::sync_parent_dir;
-use crate::kv_store::KvStore;
 use crate::lock::{DirLock, LockError};
 use crate::persistence::{HARD_STATE_FILE, WAL_FILE};
-use crate::snapshot::{
-    remove_leftovers, PreparedSnapshot, SnapshotError, SnapshotMetadata, SNAPSHOT_FILE,
-};
-use crate::snapshot_file::decode_snapshot_file;
+use crate::snapshot::{remove_leftovers, SnapshotError, SnapshotMetadata, SNAPSHOT_FILE};
+use crate::snapshot_file::{copy_with_metadata, read_snapshot_file};
 use raft_core::Membership;
 use std::path::{Path, PathBuf};
 
@@ -50,11 +47,17 @@ pub struct BackupContents {
 }
 
 impl BackupContents {
-    fn of(path: &Path, metadata: SnapshotMetadata, state: &KvStore) -> std::io::Result<Self> {
+    /// Reads the backup through without holding more than one key of it.
+    fn read(path: &Path) -> Result<Self, SnapshotError> {
+        let mut keys = 0;
+        let state = read_snapshot_file(path, |_, _| {
+            keys += 1;
+            Ok(())
+        })?;
         Ok(Self {
-            metadata,
-            keys: state.len(),
-            sessions: state.session_count(),
+            metadata: state.metadata,
+            keys,
+            sessions: state.sessions.len(),
             file_bytes: std::fs::metadata(path)?.len(),
         })
     }
@@ -79,8 +82,7 @@ pub enum RestoreError {
 
 /// Checks a backup the way a restore does, decoding all of it, and says what is in it.
 pub fn inspect_backup(path: &Path) -> Result<BackupContents, SnapshotError> {
-    let (metadata, state) = decode_snapshot_file(path)?;
-    Ok(BackupContents::of(path, metadata, &state)?)
+    BackupContents::read(path)
 }
 
 /// Fills the storage directory `dir` of a new node from the backup at `path`. `members` are the
@@ -95,8 +97,7 @@ pub fn restore_backup(
     members: Membership,
 ) -> Result<BackupContents, RestoreError> {
     // First, so that nothing is created for a backup that is no good.
-    let (metadata, mut state) = decode_snapshot_file(path).map_err(RestoreError::Backup)?;
-    let contents = BackupContents::of(path, metadata, &state)?;
+    let contents = BackupContents::read(path).map_err(RestoreError::Backup)?;
 
     std::fs::create_dir_all(dir)?;
     let _lock = DirLock::acquire(dir)?;
@@ -124,7 +125,7 @@ pub fn restore_backup(
         membership: members,
     };
     let target = dir.join(SNAPSHOT_FILE);
-    PreparedSnapshot::write(&target, &restored, &state.freeze())
+    copy_with_metadata(path, &target, &restored)
         .and_then(|prepared| prepared.adopt(&target))
         .map_err(RestoreError::Write)?;
     sync_parent_dir(&target)?;
@@ -134,6 +135,7 @@ pub fn restore_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv_store::KvStore;
     use crate::kv_store::{ApplyOutcome, Command};
     use crate::persistence::Persistence;
     use crate::snapshot::save_snapshot;
@@ -208,15 +210,15 @@ mod tests {
 
         let recovered = Persistence::open(dir.node()).unwrap();
         let snapshot = recovered.snapshot.expect("the restored state");
-        assert_eq!(snapshot.metadata.membership, members);
-        assert_eq!(snapshot.metadata.last_included_index, 4 + INDEX_GAP);
+        assert_eq!(snapshot.membership, members);
+        assert_eq!(snapshot.last_included_index, 4 + INDEX_GAP);
         assert_eq!(recovered.hard_state.current_term, 7 + TERM_GAP);
         assert_eq!(recovered.hard_state.voted_for, None);
         assert!(recovered.entries.is_empty());
 
-        let mut state = snapshot.state;
-        assert_eq!(state.get("a"), Some(&b"a".to_vec()));
-        assert_eq!(state.get("b"), Some(&b"b".to_vec()));
+        let mut state = recovered.state;
+        assert_eq!(state.get("a"), Some(b"a".to_vec()));
+        assert_eq!(state.get("b"), Some(b"b".to_vec()));
         // The session came along: a write it had already done is still recognised.
         let again = state.apply_entry(5 + INDEX_GAP, &session_write(3, 1, "b"));
         assert_eq!(again, ApplyOutcome::Duplicate);
@@ -234,10 +236,10 @@ mod tests {
         old.apply_entry(6, &session_write(lost, 1, "x"));
 
         restore_backup(&dir.backup(), &dir.node(), Membership::of_ids([1])).unwrap();
-        let restored = Persistence::open(dir.node()).unwrap().snapshot.unwrap();
+        let restored = Persistence::open(dir.node()).unwrap();
         let mut state = restored.state;
         // The new cluster goes on, and many others open a session and write.
-        let mut index = restored.metadata.last_included_index;
+        let mut index = restored.snapshot.unwrap().last_included_index;
         for _ in 0..50 {
             index += 1;
             state.apply_entry(index, &Command::RegisterSession);

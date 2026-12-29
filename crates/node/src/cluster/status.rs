@@ -32,6 +32,9 @@ impl Cluster {
             keys_expiring: self.kv_store.expiring_count() as u64,
             keys_expired: self.kv_store.keys_expired(),
             follower_reads: self.follower_reads.answered,
+            data_on_disk: self.kv_store.is_on_disk(),
+            data_file_bytes: self.data_file_bytes,
+            unsaved_bytes: self.kv_store.unsaved_bytes() as u64,
         });
     }
 

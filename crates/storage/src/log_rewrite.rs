@@ -10,6 +10,7 @@ use crate::persistence::{check_continues_after, PersistenceError};
 use crate::snapshot::SteadyWriter;
 use crate::wal::{encode_record, header, WalError};
 use raft_core::LogEntry;
+use std::borrow::Borrow;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ impl LogRewrite {
     }
 
     /// Writes the new file, durably. `kept` is every entry the log holds after the ones that go.
-    pub fn write(self, kept: &[LogEntry]) -> Result<RewrittenLog, PersistenceError> {
+    pub fn write(self, kept: &[impl Borrow<LogEntry>]) -> Result<RewrittenLog, PersistenceError> {
         let file = OpenOptions::new()
             .create_new(true)
             .append(true) // it becomes the file the log is appended to
@@ -83,20 +84,24 @@ impl RewrittenLog {
 
     /// Adds entries that were appended to the log since, durably. They must continue where
     /// this file ends.
-    pub fn extend(&mut self, since: &[LogEntry]) -> Result<(), PersistenceError> {
+    pub fn extend(&mut self, since: &[impl Borrow<LogEntry>]) -> Result<(), PersistenceError> {
         if since.is_empty() {
             return Ok(());
         }
         self.write_all(&[], since)
     }
 
-    fn write_all(&mut self, start: &[u8], entries: &[LogEntry]) -> Result<(), PersistenceError> {
+    fn write_all(
+        &mut self,
+        start: &[u8],
+        entries: &[impl Borrow<LogEntry>],
+    ) -> Result<(), PersistenceError> {
         check_continues_after(self.through, entries)?;
         let file = self.file.as_mut().expect("not adopted yet");
         let mut out = BufWriter::with_capacity(WRITE_BUFFER, SteadyWriter::new(file));
         out.write_all(start)?;
         let mut record = Vec::new();
-        for entry in entries {
+        for entry in entries.iter().map(Borrow::borrow) {
             record.clear();
             encode_record(entry, &mut record)?;
             out.write_all(&record)?;
@@ -239,8 +244,13 @@ mod tests {
         let dir = TestDir::new();
         let mut p = node(&dir);
         p.truncate_from(6).unwrap();
-        let rewritten = p.begin_log_rewrite(5).unwrap().write(&[]).unwrap();
-        p.adopt_rewritten_log(rewritten, &[]).unwrap();
+        let rewritten = p
+            .begin_log_rewrite(5)
+            .unwrap()
+            .write(crate::persistence::NO_ENTRIES)
+            .unwrap();
+        p.adopt_rewritten_log(rewritten, crate::persistence::NO_ENTRIES)
+            .unwrap();
         assert!(dir.indices().is_empty());
         p.append_batch(&entries(6..=6)).unwrap();
         assert_eq!(dir.indices(), vec![6]);
@@ -267,7 +277,9 @@ mod tests {
             change(&mut p);
             assert!(!p.is_current(&rewritten));
             let before = dir.indices();
-            let refused = p.adopt_rewritten_log(rewritten, &[]).unwrap_err();
+            let refused = p
+                .adopt_rewritten_log(rewritten, crate::persistence::NO_ENTRIES)
+                .unwrap_err();
             assert!(matches!(refused, PersistenceError::StaleLogRewrite));
             assert!(!refused.leaves_log_in_doubt());
             assert_eq!(dir.indices(), before);
@@ -326,7 +338,9 @@ mod tests {
         let rewritten = p.begin_log_rewrite(4).unwrap();
         let rewritten = rewritten.write(&entries(5..=8)).unwrap();
         std::fs::remove_file(&rewritten.tmp_path).unwrap();
-        let failed = p.adopt_rewritten_log(rewritten, &[]).unwrap_err();
+        let failed = p
+            .adopt_rewritten_log(rewritten, crate::persistence::NO_ENTRIES)
+            .unwrap_err();
         assert!(!failed.leaves_log_in_doubt(), "{failed}");
         p.append_batch(&entries(9..=9)).unwrap();
         assert_eq!(dir.indices(), (1..=9).collect::<Vec<_>>());

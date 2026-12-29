@@ -52,7 +52,9 @@ seconds: 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5
 | `quorum_peer_messages_dropped_total` | counter | Outbound peer messages dropped because that peer's queue was full. |
 | `quorum_snapshots_taken_total`, `quorum_snapshots_installed_total` | counter | Snapshots written here / received from a leader. |
 | `quorum_client_sessions` | gauge | Client sessions open in this node's state machine. |
-| `quorum_keys`, `quorum_keys_expiring` | gauge | Keys in this node's state machine, and how many of them expire some day. |
+| `quorum_keys`, `quorum_keys_expiring` | gauge | Keys in this node's state machine, and how many of them expire some day. With `QUORUM_DATA=disk`: as of the last checkpoint. |
+| `quorum_data_file_bytes` | gauge | Size of the file with the keys and values (`QUORUM_DATA=disk`), as of the last checkpoint; 0 if they are in memory. |
+| `quorum_unsaved_bytes` | gauge | Written since the last checkpoint and held in memory until the next. Stays near 128 MiB if the disk cannot keep up. |
 | `quorum_keys_expired_total` | counter | Keys this process removed for having expired. |
 | `quorum_follower_reads_total` | counter | Reads this process answered while it was not the leader (`QUORUM_FOLLOWER_READS`). |
 | `quorum_client_sessions_expired_total` | counter | Client sessions this process closed for being idle (`QUORUM_SESSION_TIMEOUT_SECS`). |
@@ -60,7 +62,7 @@ seconds: 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5
 | `quorum_leader_elections_won_total` | counter | Times this node became leader. |
 | `quorum_leadership_lost_total` | counter | Times this node stopped being leader. |
 | `quorum_wal_append_duration_seconds` | histogram | Time to write log entries including the fsync. Only batches that carry entries are timed; heartbeats write nothing and are not counted. |
-| `quorum_snapshot_write_duration_seconds` | histogram | Time to write a snapshot. |
+| `quorum_snapshot_write_duration_seconds` | histogram | Time to write a snapshot, or a checkpoint with `QUORUM_DATA=disk`. |
 | `quorum_peer_match_index{peer}` | gauge | **Leader only.** Highest index known replicated on that peer. |
 | `quorum_peer_replication_lag_entries{peer}` | gauge | **Leader only.** Leader's last index minus the peer's match index. |
 | `quorum_peer_seconds_since_ack{peer}` | gauge | **Leader only.** Seconds since the peer last answered; absent if it never has. |
