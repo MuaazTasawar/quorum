@@ -1,5 +1,6 @@
 use crate::codec::{read_frame, write_frame, CodecError};
 use raft_core::{NodeId, RpcMessage};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -16,11 +17,27 @@ const DEAD_AFTER: Duration = Duration::from_secs(5);
 
 /// Connects to `addr`, with the settings of [`prepare`].
 pub(crate) async fn dial(addr: &str) -> std::io::Result<TcpStream> {
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let addresses = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(addr))
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    prepare(&stream)?;
-    Ok(stream)
+    dial_any(addresses).await
+}
+
+/// Connects to the first of the `addresses` of one host that takes the connection. Each has its
+/// own time: one that does not answer must not use up that of the next.
+async fn dial_any(addresses: impl Iterator<Item = SocketAddr>) -> std::io::Result<TcpStream> {
+    let mut failed = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+    for address in addresses {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => {
+                prepare(&stream)?;
+                return Ok(stream);
+            }
+            Ok(Err(e)) => failed = e,
+            Err(_) => failed = std::io::ErrorKind::TimedOut.into(),
+        }
+    }
+    Err(failed)
 }
 
 /// The settings of every peer connection, dialed or accepted.
@@ -154,6 +171,18 @@ mod tests {
             assert_eq!(socket.tcp_keepalive_time().unwrap(), DEAD_AFTER);
             assert!(stream.nodelay().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_host_whose_first_address_does_not_answer_is_reached_at_the_next() {
+        let listener = bind("127.0.0.1:0").await.unwrap();
+        let sound = listener.local_addr().unwrap();
+        // Reserved for documentation: nobody is there, and nobody says so.
+        let silent = "192.0.2.1:7000".parse().unwrap();
+        let stream = dial_any([silent, sound].into_iter()).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), sound);
+        assert!(dial_any([silent].into_iter()).await.is_err());
+        assert!(dial_any([].into_iter()).await.is_err());
     }
 
     #[tokio::test]

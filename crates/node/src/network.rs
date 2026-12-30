@@ -59,6 +59,8 @@ async fn replaced(watch: &mut Replaced) {
 /// never need to know a reconnect happened. The task ends when the sender is dropped: the peer
 /// was removed from the cluster, or never joined it.
 ///
+/// `hello` is what it says first on every connection: which node this is, and what it supports.
+///
 /// The queue to the peer holds at most `capacity` messages. If the peer is down or
 /// slow and the queue fills, the node drops further messages to it rather than
 /// buffering them without limit; Raft tolerates lost messages, because the leader
@@ -68,7 +70,7 @@ async fn replaced(watch: &mut Replaced) {
 /// the cluster CA for the host in `addr`, and is shown this node's. When the certificates are
 /// replaced the connection is closed and made again, so it is checked against the new trust.
 pub fn spawn_outbound(
-    self_id: NodeId,
+    hello: RpcMessage,
     peer_id: NodeId,
     addr: String,
     inbox_tx: mpsc::Sender<(NodeId, RpcMessage)>,
@@ -90,7 +92,7 @@ pub fn spawn_outbound(
                 let mut backoff = RETRY_UNREACHABLE;
                 match dial(&addr, peer_id, tls.as_deref()).await {
                     Ok(mut c) => {
-                        if c.send(&RpcMessage::Hello(self_id)).await.is_ok() {
+                        if c.send(&hello).await.is_ok() {
                             info!(peer_id, %addr, "connected to peer");
                             warned = None;
                             break (c, changes);
@@ -161,7 +163,7 @@ async fn drive_outbound(
 }
 
 /// Accept loop for inbound peer connections. Each connection must send a
-/// `Hello(NodeId)` as its first frame - that's the only way we learn who's
+/// `Hello` as its first frame - that's the only way we learn who's
 /// calling, since raw TCP carries no identity. After the handshake, every
 /// further frame from that connection is tagged with the now-known peer_id
 /// and forwarded into the shared inbox.
@@ -199,8 +201,8 @@ pub async fn run_accept_loop(
                 }
             };
 
-            let peer_id = match conn.recv().await {
-                Ok(RpcMessage::Hello(id)) => id,
+            let (peer_id, hello) = match conn.recv().await {
+                Ok(hello @ RpcMessage::Hello { node_id, .. }) => (node_id, hello),
                 _ => {
                     warn!(%peer_addr, "connection did not send Hello handshake, dropping");
                     return;
@@ -219,6 +221,8 @@ pub async fn run_accept_loop(
                 }
             }
             info!(peer_id, %peer_addr, "accepted connection from peer");
+            // It also says what the peer supports.
+            inbox_tx.send((peer_id, hello)).await.ok();
 
             loop {
                 let received = tokio::select! {
@@ -302,10 +306,18 @@ mod tests {
         })
     }
 
+    fn hello(node_id: NodeId) -> RpcMessage {
+        RpcMessage::Hello {
+            node_id,
+            supports: 5,
+            allows: 4,
+        }
+    }
+
     /// Dials node 1's accept loop with `tls`, says `Hello(claimed)`, then sends a vote request.
     async fn dial_and_send(addr: &str, tls: &PeerTls, claimed: NodeId) {
         let mut conn = Connection::connect_tls(addr, Some(1), tls).await.unwrap();
-        conn.send(&RpcMessage::Hello(claimed)).await.unwrap();
+        conn.send(&hello(claimed)).await.unwrap();
         let _ = conn.send(&vote(claimed)).await;
     }
 
@@ -326,8 +338,15 @@ mod tests {
         let nothing = tokio::time::timeout(Duration::from_millis(500), inbox_rx.recv()).await;
         assert!(nothing.is_err(), "got {nothing:?}");
 
-        // Node 2's certificate, as node 2: delivered, tagged with node 2.
+        // Node 2's certificate, as node 2: delivered, tagged with node 2, first of all what it
+        // supports.
         dial_and_send(&addr, &node_tls(&ca, 2), 2).await;
+        let (from, msg) = tokio::time::timeout(Duration::from_secs(5), inbox_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, 2);
+        assert_eq!(format!("{msg:?}"), format!("{:?}", hello(2)));
         let (from, msg) = tokio::time::timeout(Duration::from_secs(5), inbox_rx.recv())
             .await
             .unwrap()
@@ -341,7 +360,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let (inbox_tx, _inbox_rx) = mpsc::channel(16);
-        let outbox = spawn_outbound(1, 2, addr.clone(), inbox_tx.clone(), 16, None);
+        let outbox = spawn_outbound(hello(1), 2, addr.clone(), inbox_tx.clone(), 16, None);
         let (first, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("it connects")
@@ -353,7 +372,14 @@ mod tests {
 
         // Nor is one that cannot be reached dialed for ever.
         drop(listener);
-        drop(spawn_outbound(1, 2, addr.clone(), inbox_tx, 16, None));
+        drop(spawn_outbound(
+            hello(1),
+            2,
+            addr.clone(),
+            inbox_tx,
+            16,
+            None,
+        ));
         tokio::time::sleep(Duration::from_millis(700)).await;
         let listener = TcpListener::bind(&addr).await.unwrap();
         let again = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
@@ -383,7 +409,7 @@ mod tests {
         // Node 1 dials node 2.
         let ours = Arc::new(node_tls(&ca, 1));
         let (inbox_tx, _inbox_rx) = mpsc::channel(16);
-        let _outbox = spawn_outbound(1, 2, addr, inbox_tx, 16, Some(ours.clone()));
+        let _outbox = spawn_outbound(hello(1), 2, addr, inbox_tx, 16, Some(ours.clone()));
         assert!(
             tokio::time::timeout(Duration::from_secs(5), accepted.recv())
                 .await

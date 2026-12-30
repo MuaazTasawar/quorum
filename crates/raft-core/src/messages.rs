@@ -157,7 +157,17 @@ pub struct ReadIndexResponse {
 pub enum RpcMessage {
     /// Sent as the first frame on any new connection so the accepting side
     /// knows who just dialed in - raw TCP carries no identity on its own.
-    Hello(NodeId),
+    ///
+    /// The only message that may still get new fields, at its end: older builds ignore what
+    /// comes after the fields they know, and fields that an older build did not send are 0.
+    Hello {
+        node_id: NodeId,
+        /// The newest cluster version this node's build supports. (See the storage crate; to
+        /// Raft it is just a number. Builds up to Phase 60 do not send it.)
+        supports: u32,
+        /// The highest one it agrees to: lower if its operator wants to be able to go back.
+        allows: u32,
+    },
     RequestVote(RequestVoteRequest),
     RequestVoteResponse(RequestVoteResponse),
     AppendEntries(AppendEntriesRequest),
@@ -165,13 +175,12 @@ pub enum RpcMessage {
     PreVote(PreVoteRequest),
     PreVoteResponse(PreVoteResponse),
     // New variants are only ever added at the END: the position of a variant is part
-    // of the wire encoding, and every node in a cluster must run the same build.
+    // of the wire encoding. An older build cannot read a new one and closes the connection, so a
+    // new one is only sent while the cluster version says that every member knows it.
     InstallSnapshot(InstallSnapshotRequest),
     InstallSnapshotResponse(InstallSnapshotResponse),
-    /// Builds older than this one cannot read it: they close the connection, the handover
-    /// does not happen, and the cluster elects a leader the usual way.
     TimeoutNow(TimeoutNowRequest),
-    /// Nor these two. They are only sent by nodes with `QUORUM_FOLLOWER_READS` on.
+    /// These two are only sent by nodes with `QUORUM_FOLLOWER_READS` on.
     ReadIndex(ReadIndexRequest),
     ReadIndexResponse(ReadIndexResponse),
 }
@@ -184,7 +193,7 @@ impl RpcMessage {
     /// leader to redirect clients to), so it must be the node the message actually came from.
     pub fn claimed_sender(&self) -> Option<NodeId> {
         match self {
-            RpcMessage::Hello(id) => Some(*id),
+            RpcMessage::Hello { node_id, .. } => Some(*node_id),
             RpcMessage::RequestVote(req) => Some(req.candidate_id),
             RpcMessage::PreVote(req) => Some(req.candidate_id),
             RpcMessage::AppendEntries(req) => Some(req.leader_id),

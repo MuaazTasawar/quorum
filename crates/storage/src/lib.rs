@@ -2,11 +2,14 @@ pub mod allocator;
 mod backup;
 pub mod base64;
 mod checksum;
+mod cluster_version;
 #[cfg(test)]
 mod damage_tests;
 pub mod disk;
 #[cfg(test)]
 mod disk_tests;
+#[cfg(test)]
+mod format_tests;
 pub mod hard_state;
 pub mod keys;
 pub mod kv_store;
@@ -23,6 +26,7 @@ pub mod transaction;
 pub mod wal;
 
 pub use backup::{inspect_backup, restore_backup, BackupContents, RestoreError};
+pub use cluster_version::CLUSTER_VERSION;
 pub use disk::{
     Checkpoint, DiskError, DiskOptions, LastCheckpoint, Reading, Saved, CHECKPOINT_BYTES,
     DEFAULT_CACHE_BYTES, MAX_UNSAVED_BYTES,

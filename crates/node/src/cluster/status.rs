@@ -35,6 +35,9 @@ impl Cluster {
             data_on_disk: self.kv_store.is_on_disk(),
             data_file_bytes: self.data_file_bytes,
             unsaved_bytes: self.kv_store.unsaved_bytes() as u64,
+            release: env!("CARGO_PKG_VERSION"),
+            cluster_version: self.kv_store.cluster_version(),
+            supported_cluster_version: storage::CLUSTER_VERSION,
         });
     }
 
@@ -66,6 +69,10 @@ impl Cluster {
                 log_given_up: self.has_given_up_on(id),
                 outrun_total: self.outrun_total.get(&id).copied().unwrap_or(0),
                 learner: self.learners.contains_key(&id),
+                allows_cluster_version: self
+                    .announced
+                    .get(&id)
+                    .map(|announced| announced.supports.min(announced.allows)),
             })
             .collect()
     }

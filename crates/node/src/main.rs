@@ -45,6 +45,9 @@ async fn main() -> anyhow::Result<()> {
         voted_for = ?recovered.hard_state.voted_for,
         recovered_entries = recovered.entries.len(),
         data_on_disk = recovered.state.is_on_disk(),
+        cluster_version = recovered.state.cluster_version(),
+        supported_cluster_version = storage::CLUSTER_VERSION,
+        max_cluster_version = config.max_cluster_version,
         "recovered state from disk"
     );
     if recovered.discarded_wal_bytes > 0 {
@@ -87,13 +90,13 @@ async fn main() -> anyhow::Result<()> {
     // How this node dials a peer. Used now for the configured peers, and by the
     // cluster later for any member it learns about from the log.
     let connector: PeerConnector = {
-        let self_id = config.id;
+        let hello = config.hello();
         let inbox_tx = inbox_tx.clone();
         let capacity = config.limits.channel_capacity;
         let peer_tls = peer_tls.clone();
         Box::new(move |peer_id, addr| {
             network::spawn_outbound(
-                self_id,
+                hello.clone(),
                 peer_id,
                 addr.to_string(),
                 inbox_tx.clone(),

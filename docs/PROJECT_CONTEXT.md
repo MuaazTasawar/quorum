@@ -7,7 +7,7 @@ Repo: github.com/MuaazTasawar/quorum. Windows + PowerShell workflow. Rust worksp
 ## Crates
 - raft-core: pure algorithm (no I/O): roles, election, pre-vote, replication, commit rule, Membership.
 - storage: WAL (group commit, torn-tail recovery), hard state (term/vote), Persistence facade, KvStore, Command (Put/Delete/NoOp/AddNode/RemoveNode), snapshot.rs (library only).
-- transport: length-prefixed bincode frames over TCP.
+- transport: length-prefixed frames over TCP (crates/encoding; bincode until Phase 60).
 - node: server. cluster/ is the single-owner event loop (mod.rs: struct + loop; rpc, election, replication, requests, snapshot, jobs,
   membership, status, types; unit tests in cluster/tests/ by topic); network.rs; metrics_api.rs (HTTP + WS); config.rs; errors.rs.
 - client: Rust SDK (leader tracking). chaos: Windows/3-node failure-injection CLI.
@@ -663,7 +663,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - scripts/full_disk.py (CI, Linux, sudo): 3 nodes, one on a small tmpfs. It stops with an error, two go on, and with more room it
   comes back with every acknowledged write. Reads need QUORUM_FOLLOWER_READS, else only the leader's copy is checked.
 - cargo audit reported 10 vulnerabilities in the locked dependencies: updated. dependencies.yml + deny.toml check them on lock
-  changes and weekly. Ignored: RUSTSEC-2025-0141 (bincode 1 unmaintained), to go with the new storage format.
+  changes and weekly. RUSTSEC-2025-0141 (bincode 1 unmaintained) was ignored until Phase 61 replaced it.
 - rustls marks its *ring* provider deprecated (no post-quantum key exchange): one allowed use, transport::tls::crypto_provider.
 - Minimum Rust was 1.88 (the `time` crate); 1.90 since Phase 60 (redb).
 
@@ -760,6 +760,28 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   A "crashed" node's checkpoint thread shares the test process: common::open_storage waits until the file is free.
 - scripts/more_than_memory.py (Linux, sudo for cgroups). Measured: docs/benchmarks.md.
 
+## Phase 61 (done): safe upgrades, version policy, off bincode (1031 tests, 1037 on Linux)
+- crates/encoding replaces bincode 1, same bytes (fixed width LE, u64 lengths, u32 variant index). to_writer reserves
+  encoded_size first: without that it was half as fast. storage/src/formats.txt holds bytes recorded from Phase 60;
+  format_tests.rs, disk.rs and codec.rs compare with them. Never edit a line there: it is data that clusters have on disk.
+- Cluster version: storage::CLUSTER_VERSION (1; Phase 60 and before = 0), KvStore::cluster_version(), Command::RaiseVersion.
+  To add a format, command or message: raise CLUSTER_VERSION, add a line to the tables in cluster_version.rs and
+  docs/upgrading.md, use it only while cluster_version() is at least that.
+- cluster/versions.rs: every heartbeat the leader looks whether all members and learners have announced a version (Hello), agree
+  to it, and answer. last_ack is not enough for "answers": a new leader starts as if it had just heard from all; ack_seq is.
+- RpcMessage::Hello { node_id, supports, allows }: Phase 60 ignores the extra bytes; its short Hello is padded with zeros in
+  read_frame. network.rs forwards the Hello to the cluster task.
+- While the version is 0, everything is written exactly as Phase 60 did. From 1 on: snapshot format 6, data file format 2, which
+  Phase 60 refuses with a message, and it halts at the log entry. AdminRejection::TooOld (409) for a joining old node.
+- QUORUM_MAX_CLUSTER_VERSION on any one node holds the whole cluster back.
+- transport/tcp.rs: every address of a host name gets its own 2 s. Before, a first address that did not answer (localhost as ::1 on
+  some Windows machines) used up the time of the second, and the node was never reached.
+- scripts/upgrade_drill.py OLD NEW: rolling upgrade of a real older build. CI job "upgrade" builds Phase 60; move its commit on with
+  every release. tests/upgrade_test.rs and the simulations do it with one build (node 1 holds at 0 until it is restarted).
+- A new cluster logs one RaiseVersion by itself shortly after its first election: a test that compares log lengths first calls
+  TestCluster::wait_for_the_cluster_version. Copying sources to a machine with old file times makes cargo keep stale tests:
+  extract with `tar xm` or use an empty target folder.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -785,7 +807,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 57 backup and restore (done)
 58 compare-and-set, multi-key writes (done)
 59 list by prefix, key expiry (done)
-60 data larger than memory (done) | 61 safe upgrades, version policy, off bincode
+60 data larger than memory (done) | 61 safe upgrades, version policy, off bincode (done)
 62 48-hour endurance test | 63 v1.0 release
 
 ## How we work

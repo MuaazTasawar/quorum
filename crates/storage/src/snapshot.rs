@@ -1,4 +1,5 @@
 use crate::checksum::{crc32, Crc32};
+use crate::cluster_version::CLUSTER_VERSION;
 use crate::disk::DiskError;
 use crate::kv_store::{ClientSession, FrozenState, KvStore};
 use crate::listing::Stored;
@@ -18,7 +19,7 @@ pub const SNAPSHOT_FILE: &str = "snapshot.snap";
 /// unframed format) is refused outright instead of being fed to the decoder.
 const MAGIC: [u8; 4] = *b"QSNP";
 
-/// The snapshot file format this build writes and reads. A file written by a newer
+/// The newest snapshot file format this build writes and reads. A file written by a newer
 /// version is refused with a clear error instead of being misread: a node that
 /// silently misinterprets its own snapshot would corrupt every answer it gives.
 ///
@@ -33,7 +34,18 @@ const MAGIC: [u8; 4] = *b"QSNP";
 /// without any, which is what they had.
 ///
 /// Version 5 added to each value when it expires. Version 4 files are read as values that do not.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
+///
+/// Version 6 added the cluster version. It is written only once that is 1 or more, so for as long
+/// as a member may run a build that reads no more than version 5, that is what it is sent.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
+
+/// The format that a state is written in.
+fn format_version(cluster_version: u32) -> u32 {
+    match cluster_version {
+        0 => 5,
+        _ => 6,
+    }
+}
 
 /// The oldest snapshot format this build still reads.
 const OLDEST_READABLE_VERSION: u32 = 1;
@@ -86,7 +98,7 @@ pub enum SnapshotError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("encode/decode error: {0}")]
-    Codec(#[from] bincode::Error),
+    Codec(#[from] encoding::Error),
     #[error("not a snapshot file (bad magic bytes)")]
     BadMagic,
     #[error(
@@ -98,6 +110,11 @@ pub enum SnapshotError {
     Truncated { expected: u64, found: u64 },
     #[error("snapshot file is corrupt: checksum mismatch")]
     ChecksumMismatch,
+    #[error(
+        "the snapshot is of a cluster at version {found}, and this build supports versions up to \
+         {supported}: use a newer release"
+    )]
+    NewerCluster { found: u32, supported: u32 },
     #[error("snapshot file is corrupt: it holds more than format version {version} describes")]
     TrailingBytes { version: u32 },
     #[error(transparent)]
@@ -112,10 +129,10 @@ pub fn encode_snapshot(
     metadata: &SnapshotMetadata,
     state: &KvStore,
 ) -> Result<Vec<u8>, SnapshotError> {
-    let payload = bincode::serialize(&SnapshotPayloadRef { metadata, state })?;
+    let payload = encoding::to_vec(&SnapshotPayloadRef { metadata, state })?;
     let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
     encoded.extend_from_slice(&header(
-        SNAPSHOT_FORMAT_VERSION,
+        format_version(state.cluster_version()),
         payload.len() as u64,
         crc32(&payload),
     ));
@@ -167,16 +184,17 @@ impl PreparedSnapshot {
         metadata: &SnapshotMetadata,
         state: &FrozenState,
     ) -> Result<Self, SnapshotError> {
-        Self::write_state(path, metadata, state)
+        Self::write_state(path, metadata, state, state.cluster_version())
     }
 
     pub(crate) fn write_state(
         path: &Path,
         metadata: &SnapshotMetadata,
         state: &impl Serialize,
+        cluster_version: u32,
     ) -> Result<Self, SnapshotError> {
-        Self::write_payload(path, SNAPSHOT_FORMAT_VERSION, |out| {
-            Ok(bincode::serialize_into(
+        Self::write_payload(path, format_version(cluster_version), |out| {
+            Ok(encoding::to_writer(
                 out,
                 &SnapshotPayloadRef { metadata, state },
             )?)
@@ -394,19 +412,13 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(SnapshotMetadata, KvStore), Snap
     decode_payload(version, payload, payload.len() as u64)
 }
 
-/// Reads one value from a payload of `len` bytes. Like `bincode::deserialize_from`, except that a
-/// length inside the payload that goes beyond its end is an error before any memory is reserved
+/// Reads one value from a payload of `len` bytes. A length inside the payload that goes beyond its end is an error before any memory is reserved
 /// for it: the checksum proves that the sender wrote those bytes, not that they make sense.
 pub(crate) fn read_value<T: serde::de::DeserializeOwned>(
     reader: impl std::io::Read,
     len: u64,
-) -> Result<T, bincode::Error> {
-    use bincode::Options;
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(len)
-        .deserialize_from(reader)
+) -> Result<T, encoding::Error> {
+    encoding::from_reader(reader, len)
 }
 
 /// The part of a state that is not keys and values.
@@ -414,6 +426,18 @@ pub(crate) struct DecodedState {
     pub metadata: SnapshotMetadata,
     pub sessions: BTreeMap<u64, Arc<ClientSession>>,
     pub clock_ms: u64,
+    pub cluster_version: u32,
+}
+
+/// Refuses the state of a cluster that has moved on to a version this build does not support.
+pub(crate) fn supported(cluster_version: u32) -> Result<u32, SnapshotError> {
+    if cluster_version > CLUSTER_VERSION {
+        return Err(SnapshotError::NewerCluster {
+            found: cluster_version,
+            supported: CLUSTER_VERSION,
+        });
+    }
+    Ok(cluster_version)
 }
 
 /// Decodes a payload of the given format version from `reader` into memory. It must already have
@@ -429,14 +453,19 @@ pub(crate) fn decode_payload(
         Ok(())
     })?;
     let data = data.into_iter().collect();
-    let store = KvStore::from_parts(data, decoded.sessions, decoded.clock_ms);
+    let store = KvStore::from_parts(
+        data,
+        decoded.sessions,
+        decoded.clock_ms,
+        decoded.cluster_version,
+    );
     Ok((decoded.metadata, store))
 }
 
 /// The same, but hands over the keys one by one, in key order, instead of holding them all.
 ///
 /// The payload is read a piece at a time: the metadata, the number of keys, each key with its
-/// value, the sessions, the clock. The encoding has nothing between two pieces, so this is the
+/// value, the sessions, the clock, the cluster version. The encoding has nothing between two pieces, so this is the
 /// same as reading the whole of it at once.
 pub(crate) fn read_state(
     version: u32,
@@ -497,6 +526,11 @@ pub(crate) fn read_state(
     } else {
         0
     };
+    let cluster_version = if version >= 6 {
+        supported(read_value(&mut *reader, len)?)?
+    } else {
+        0
+    };
     // The checksum does not cover the header. A damaged version number that names another
     // readable format shows here: each format has fields that the one before it lacks.
     if reader.read(&mut [0u8; 1])? != 0 {
@@ -506,6 +540,7 @@ pub(crate) fn read_state(
         metadata,
         sessions,
         clock_ms,
+        cluster_version,
     })
 }
 
@@ -517,7 +552,7 @@ const DATA_FILE_VERSION: u32 = 1000;
 /// A snapshot file that says: the state is in the database file `name`, beside this one.
 pub(crate) fn name_data_file(path: &Path, name: &str) -> Result<PreparedSnapshot, SnapshotError> {
     PreparedSnapshot::write_payload(path, DATA_FILE_VERSION, |out| {
-        Ok(bincode::serialize_into(out, name)?)
+        Ok(encoding::to_writer(out, name)?)
     })
 }
 
@@ -543,7 +578,7 @@ pub(crate) fn data_file_name(path: &Path) -> Result<Option<String>, SnapshotErro
     {
         return Err(SnapshotError::ChecksumMismatch);
     }
-    Ok(Some(bincode::deserialize(payload)?))
+    Ok(Some(encoding::from_slice(payload)?))
 }
 
 /// Reads just the position and membership out of snapshot file bytes, after the same
@@ -552,7 +587,7 @@ pub(crate) fn data_file_name(path: &Path) -> Result<Option<String>, SnapshotErro
 pub fn peek_snapshot_metadata(bytes: &[u8]) -> Result<SnapshotMetadata, SnapshotError> {
     // The metadata is the first thing in the payload; the state follows it.
     // Every version starts the payload with the metadata.
-    Ok(bincode::deserialize(verified_payload(bytes)?.1)?)
+    Ok(encoding::from_slice(verified_payload(bytes)?.1)?)
 }
 
 /// Loads the most recent snapshot, if one exists. Called at startup, before WAL
@@ -749,7 +784,7 @@ mod tests {
         assert_eq!(&bytes[..4], b"QSNP");
         assert_eq!(
             u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            SNAPSHOT_FORMAT_VERSION
+            format_version(0)
         );
     }
 
@@ -825,7 +860,7 @@ mod tests {
             data: HashMap<String, Vec<u8>>,
         }
         let data = HashMap::from([("alpha".to_string(), b"1".to_vec())]);
-        let payload = bincode::serialize(&V1 {
+        let payload = encoding::to_vec(&V1 {
             metadata: &metadata(5, 2),
             data,
         })
@@ -853,7 +888,7 @@ mod tests {
             data: HashMap<String, Vec<u8>>,
             sessions: BTreeMap<u64, (u64, BTreeSet<u64>, u64)>,
         }
-        let payload = bincode::serialize(&V2 {
+        let payload = encoding::to_vec(&V2 {
             metadata: &metadata(9, 3),
             data: HashMap::from([("alpha".to_string(), b"1".to_vec())]),
             sessions: BTreeMap::from([(4, (2, BTreeSet::from([2, 3]), 8))]),
@@ -904,7 +939,7 @@ mod tests {
             sessions: BTreeMap<u64, SessionV3>,
             clock_ms: u64,
         }
-        let payload = bincode::serialize(&V3 {
+        let payload = encoding::to_vec(&V3 {
             metadata: &metadata(9, 3),
             data: HashMap::from([("alpha".to_string(), b"1".to_vec())]),
             sessions: BTreeMap::from([
@@ -950,7 +985,7 @@ mod tests {
             clock_ms: u64,
         }
         let refused = BTreeMap::from([(4, 1)]);
-        let payload = bincode::serialize(&V4 {
+        let payload = encoding::to_vec(&V4 {
             metadata: &metadata(9, 3),
             data: HashMap::from([
                 ("alpha".to_string(), b"1".to_vec()),

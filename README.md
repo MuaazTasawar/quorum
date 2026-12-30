@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.90%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-1005_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-1031_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -73,7 +73,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **1005 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **1031 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -100,6 +100,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 | `InstallSnapshot` RPC | ✅ | Streamed in chunks (sliding window) from and to files, checksummed, resumed after a restart |
 | Keys and values on the disk | ✅ | `QUORUM_DATA=disk`, for more data than fits in memory; per node, may be changed at a restart |
 | Backup and restore | ✅ | `GET /admin/backup`, `node check-backup`, `node restore`; [guide](docs/backup.md) |
+| Upgrades without downtime | ✅ | Old and new builds side by side; new formats only once every node knows them; [guide](docs/upgrading.md) |
 | Binary-safe values | ✅ | Raw `application/octet-stream` or JSON with `value_b64` |
 | API authentication | ✅ | Bearer tokens, read < write < admin, fails closed |
 | TLS for the HTTP API | ✅ | rustls, TLS 1.2 / 1.3 |
@@ -178,6 +179,9 @@ quorum/
 ├── LICENSE
 │
 ├── crates/
+│   ├── encoding/               # How values become bytes, on disk and between nodes
+│   │   └── src/{lib.rs, ser.rs, de.rs}
+│   │
 │   ├── raft-core/              # The algorithm. No I/O, no async, no network.
 │   │   └── src/
 │   │       ├── state.rs        #   Role, PersistentState, VolatileState, LeaderState
@@ -202,6 +206,8 @@ quorum/
 │   │       ├── disk.rs         #   the same in a file (redb), with the newest writes on top of it
 │   │       ├── ordered_file.rs #   what the database writes, sorted, joined and synced in steps
 │   │       ├── stored_log.rs   #   log entries kept only for another node, in files instead of memory
+│   │       ├── cluster_version.rs #  what the nodes of a cluster may write for each other
+│   │       ├── formats.txt     #   recorded bytes of every format, and format_tests.rs that compares
 │   │       ├── allocator.rs    #   freed memory goes back to the system
 │   │       ├── disk_tests.rs   #   a store on the disk against one in memory, crashes, damage
 │   │       ├── listing.rs      #   one page of the keys with a prefix
@@ -212,7 +218,7 @@ quorum/
 │   │
 │   ├── transport/              # Moves bytes. Knows nothing about Raft logic.
 │   │   └── src/
-│   │       ├── codec.rs        #   [u32 LE length][bincode] framing, 64 MiB cap
+│   │       ├── codec.rs        #   [u32 LE length][message] framing, 64 MiB cap
 │   │       ├── tcp.rs          #   Connection (connect / accept / send / recv)
 │   │       └── tls.rs          #   mutual TLS for peer connections (PeerTls)
 │   │
@@ -232,6 +238,7 @@ quorum/
 │   │   │   │   ├── backup.rs   #     backups: when one may be taken, writing it
 │   │   │   │   ├── jobs.rs     #     slow snapshot and log work, run on a blocking thread
 │   │   │   │   ├── membership.rs   # membership changes, learners, peer links
+│   │   │   │   ├── versions.rs #     raises the cluster version once every node is upgraded
 │   │   │   │   ├── status.rs   #     the published ClusterSnapshot
 │   │   │   │   └── tests/      #     unit tests, one file per topic
 │   │   │   ├── commands.rs     #   `node check-backup` and `node restore`
@@ -261,6 +268,7 @@ quorum/
 │
 ├── docs/
 │   ├── backup.md               # taking, checking and restoring backups
+│   ├── upgrading.md            # one node at a time, which builds work together, going back
 │   ├── observability.md        # metric catalog, scrape config, alert rules
 │   └── security.md             # tokens, TLS, what is not protected yet
 │
@@ -269,6 +277,7 @@ quorum/
     ├── aws_machines.py         # creates five nodes on real machines on AWS, and deletes them again
     ├── machines_trial.py       # measures such a cluster, breaks its machines, checks every write
     ├── backup_drill.py         # backup under load, everything deleted, restore, every write checked
+    ├── upgrade_drill.py        # an older build upgraded node by node under load and crashes, and back
     ├── full_disk.py            # one node runs out of disk: nothing acknowledged is lost (Linux)
     ├── more_than_memory.py     # more data than memory, nodes killed, a lost one replaced, a restore (Linux)
     └── measure_freezes.py      # how long nodes stop answering under write load, for any builds
@@ -628,10 +637,15 @@ All state lives under `QUORUM_STORAGE_DIR`, owned by the `Persistence` facade in
 ```text
  header (once):  "QWAL" │ version: u32 = 2
  ┌─────────────┬──────────────────┬─────────────────┬─────────────────────────────────────────────┐
- │ length: u32 │ CRC-32 of length │ CRC-32 of entry │ bincode( LogEntry { term, index, command } ) │  ... repeated
+ │ length: u32 │ CRC-32 of length │ CRC-32 of entry │         LogEntry { term, index, command }    │  ... repeated
  └─────────────┴──────────────────┴─────────────────┴─────────────────────────────────────────────┘
  all integers little-endian
 ```
+
+Entries, snapshots and messages are written with the small [`encoding`](crates/encoding/src/lib.rs) crate: fields in order,
+numbers little-endian at their full width, lengths as `u64`, enum variants as a `u32` index. These are the bytes the
+`bincode` 1 library wrote before; [recorded ones](crates/storage/src/formats.txt) are compared in the tests.
+
 
 - **Group commit:** a batch of up to `QUORUM_MAX_BATCH` entries is written and made durable with **one** `fsync`.
 - **Checksums:** every record carries a CRC-32 of its entry, and its length has a CRC-32 of its own. A damaged length could otherwise pass for a crash: pointing past the end of the file, it would look like an unfinished write, and recovery would cut off every record after it.
@@ -676,13 +690,14 @@ last.
 ### Snapshot file format
 
 ```text
- "QSNP" magic │ format version (5) │ payload length │ CRC-32 │ bincode { metadata { last_included_index,
-                                                                         last_included_term, membership }, state }
+ "QSNP" magic │ format version (5 or 6) │ payload length │ CRC-32 │ metadata { last_included_index,
+                                                                         last_included_term, membership }, state
 ```
 
 `state` is the key-value data, since version 2 the client session table, since version 3 the state machine's clock and
-each session's time of last use, since version 4 each session's refused transactions, and since version 5 when each
-key expires. Version 1 files still load (as no
+each session's time of last use, since version 4 each session's refused transactions, since version 5 when each
+key expires, and since version 6 the [cluster version](docs/upgrading.md#the-cluster-version). Version 6 is only written
+once the cluster version is 1 or more, so that until then older builds can read it. Version 1 files still load (as no
 sessions), version 2 files as sessions with no time yet, version 3 files as sessions with nothing refused, and version 4
 files as keys that do not expire.
 An unknown version, bad magic, truncation, a checksum mismatch or bytes left over after the state (a damaged version number) is an error, never "no snapshot". The snapshot is saved durably **first**, and only then is the WAL trimmed; an interrupted compaction is finished on the next start.
@@ -695,14 +710,14 @@ An unknown version, bad magic, truncation, a checksum mismatch or bytes left ove
 
 ```text
  ┌──────────────────┬──────────────────────────────┐
- │ length: u32 (LE) │ bincode( RpcMessage )         │
+ │ length: u32 (LE) │ RpcMessage                   │
  └──────────────────┴──────────────────────────────┘
    max 64 MiB: larger claimed lengths return FrameTooLarge immediately
 ```
 
 ### Connection topology
 
-Each node **dials every peer** and **accepts every peer's dial**, so there are two TCP connections between any two nodes, one per direction. A node sends everything for a peer, requests and responses alike, over its own outbound connection; inbound connections are read-only. The first frame on a connection must be `Hello(NodeId)`. Dialers reconnect every 500 ms, so nodes can start in any order; one attempt lasts at most 2 s. `TCP_NODELAY` is set on both sides. A connection on which nothing has been confirmed for 5 s is given up and made again (Linux; elsewhere the system decides, on Windows after about 20 s): otherwise a node cut off for a minute would stay out of reach for much longer than the cut.
+Each node **dials every peer** and **accepts every peer's dial**, so there are two TCP connections between any two nodes, one per direction. A node sends everything for a peer, requests and responses alike, over its own outbound connection; inbound connections are read-only. The first frame on a connection must be `Hello`: the node's id, and which [cluster versions](docs/upgrading.md#the-cluster-version) it supports and agrees to. Dialers reconnect every 500 ms, so nodes can start in any order; one attempt lasts at most 2 s. `TCP_NODELAY` is set on both sides. A connection on which nothing has been confirmed for 5 s is given up and made again (Linux; elsewhere the system decides, on Windows after about 20 s): otherwise a node cut off for a minute would stay out of reach for much longer than the cut.
 
 With the `QUORUM_PEER_TLS_*` settings every one of these connections is **mutual TLS** (ALPN `quorum-raft/1`): the dialer verifies the peer's certificate against the cluster CA, the host it dialed and the node id it expects, the acceptor requires a certificate from the same CA, and only then is `Hello` read, which must name the node the certificate is for. A message naming another node as its sender is dropped. See [docs/security.md](docs/security.md#mutual-tls-for-the-peer-raft-port).
 
@@ -956,6 +971,7 @@ Nodes are configured purely through environment variables, so a `docker-compose`
 | `QUORUM_DATA` | `memory` | `disk` keeps the keys and values in a file, for more data than fits in memory. May differ from node to node and change at a restart |
 | `QUORUM_DISK_CACHE_BYTES` | `268435456` | With `QUORUM_DATA=disk`: the most memory used to hold parts of that file (at least 8 MiB) |
 | `QUORUM_CHECK_DATA` | `false` | With `QUORUM_DATA=disk`: `true` = compare the whole file with its checksums at startup |
+| `QUORUM_MAX_CLUSTER_VERSION` | *(newest)* | Keeps the whole cluster at this version, so that after an upgrade every node can still go back; see [docs/upgrading.md](docs/upgrading.md) |
 | `QUORUM_MAX_LAG_BYTES` | `67108864` | Most log a leader keeps for a member that has stopped answering, or that answers but is too slow (then at least the size of the snapshot), before trimming it anyway (`0` = no limit) |
 | `QUORUM_SNAPSHOT_CHUNK_BYTES` | `65536` | Size of each InstallSnapshot chunk |
 | `QUORUM_SESSION_TIMEOUT_SECS` | `0` (off) | Close client sessions unused for this long (60 s to 30 days); every node must run this version first |
@@ -991,7 +1007,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **1005 tests** (6 more on Linux, 4 on macOS). `QUORUM_TEST_DATA=disk cargo test -p node --tests` runs the cluster tests with every node's data on the disk. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **1031 tests** (6 more on Linux, 4 on macOS). `QUORUM_TEST_DATA=disk cargo test -p node --tests` runs the cluster tests with every node's data on the disk. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1054,7 +1070,7 @@ docker compose ps
 - **`restart: "no"`** is deliberate: a killed node stays down so you can watch the survivors elect a new leader. `docker compose start nodeN` brings it back, and its named volume means it rejoins with its log intact.
 - `docker compose stop` ends each node in about a second: on SIGTERM (or Ctrl-C) a node answers the requests it was working on and exits. A write cut off this way is a `503` with `outcome_unknown: true`.
 - **A stopped leader hands over first:** it picks the follower holding the most of the log, takes no new writes (they are answered "not the leader" with that follower as `leader_hint`), waits until that follower holds everything and its own waiting writes are answered, then tells it to campaign at once (`TimeoutNow`, Raft dissertation §3.10). Writes paused for 0.2-0.8 s instead of 1.8-2.6 s on the Compose cluster, and no write was left with an unknown outcome. If no follower takes over within an election timeout, the node stops anyway.
-- **Upgrading without downtime:** replace one node at a time, the leader last, and wait until each has caught up (`last_applied` in `/health`) before the next. Done from the Phase 39 image to this version while writing, without losing a write. Set `QUORUM_SESSION_TIMEOUT_SECS` only once every node is upgraded. Nodes older than Phase 47 cannot read the handover message; a leader handing over to one just waits out its election timeout and stops, as before.
+- **Upgrading without downtime:** replace one node at a time, the leader last, and wait until each has caught up (`last_applied` in `/health`) before the next. Old and new builds work side by side meanwhile, and can go back until the last one is upgraded: [docs/upgrading.md](docs/upgrading.md).
 - `docker compose down -v` removes the containers **and** the data volumes.
 - **Peer mutual TLS:** `cargo run -p certgen -- cluster --nodes 5 --out certs`, then `docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build`. Each node gets the CA certificate and its own certificate and key (never the CA key).
   Run end to end: the nodes log `mutual TLS is on for the Raft peer port`, and kill, pause and partition behave as
@@ -1419,15 +1435,13 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 
 - **Peer TLS is opt-in, and trust is the whole CA.** Without the `QUORUM_PEER_TLS_*` settings anyone who can reach `QUORUM_LISTEN_ADDR` can speak Raft to the node. With them, a certificate from the cluster CA is accepted as the node it names; whoever holds the CA key can make one for any node.
 - **De-duplication needs a session.** Writes sent without `Quorum-Client-Id` / `Quorum-Seq` (plain HTTP, or the SDK before `open_session`) are not recognised when retried. Without `QUORUM_SESSION_TIMEOUT_SECS` an idle session stays until 50,000 newer ones push it out; with it, a client idle for longer than the limit finds its session closed and must open a new one.
-- **The current snapshot format (5) is not read by older builds**: upgrade every node before snapshots are sent between them.
+- **No way back after an upgrade is complete**, except from a backup. `QUORUM_MAX_CLUSTER_VERSION` puts that moment off; see [docs/upgrading.md](docs/upgrading.md). Builds before Phase 60 do not take part in this: go to that one first.
 - **Transactions compare values, not versions**, and several keys are read at one instant only if they fit in one page of a listing.
 - **Expiry follows the leader's clock.** A leader whose clock is ahead removes keys that much too early.
 - **Data in memory must fit there twice** (`QUORUM_DATA=memory`): a node installing a snapshot holds the old and the new state for a moment. With `QUORUM_DATA=disk` the disk must have room for that instead, and for one more copy on a leader that sends a snapshot or takes a backup.
 - **The data file never shrinks.** Room that deleted keys leave is used again, but not given back to the system.
-- **Snapshots over 1 GiB are refused by older builds**: with that much data, upgrade every node first. The limit is 256 GiB now.
 - **Adding a node takes as long as copying the data.** The request stays open until then; ending it ends the attempt, and the next one starts from the beginning if the snapshot has been replaced by a newer one meanwhile.
 - **A member on a slow link needs matching timing.** Heartbeats queue behind the log entries sent to it: if one message of `QUORUM_MAX_APPEND_BYTES` takes longer than the election timeout to arrive, the member starts elections. Lower the message size or raise `QUORUM_ELECTION_TIMEOUT_MS`.
-- **The WAL cannot be downgraded**: a file rewritten in version 2 is not read by builds older than Phase 38.
 - **Election timing must stay above the slowest `fsync`** on the machine; see [Troubleshooting](#troubleshooting).
 - **Local partitions are partial.** On one host, iptables cannot tell which process opened a connection and Windows Firewall ignores loopback; the Docker backend is the real partition. macOS local partitions and Windows pause are not supported.
 
@@ -1473,6 +1487,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] The log trimmed without stopping the node
 - [x] Tried on five machines in three data centres: power loss, a lost data centre, network cuts, rolling restarts
 - [x] Backup of a running cluster and restore into a new one
+- [x] Upgrades node by node, with old and new builds agreeing on what they may write
 - [x] Compare-and-set and transactions over several keys
 - [x] Keys listed by prefix, and keys that expire
 - [x] Keys and values on the disk, for more data than fits in memory
@@ -1505,13 +1520,13 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 
 | | |
 |---|---|
-| Workspace crates | **8** (`raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
-| Rust | ~16.5k lines of source (including unit tests) + ~6.4k lines of integration tests |
-| Tests | **1005** |
+| Workspace crates | **9** (`encoding`, `raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
+| Rust | ~40k lines of source (including unit tests) + ~12k lines of integration tests |
+| Tests | **1031** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |
-| Serialization | `bincode` (wire + disk), `serde_json` (HTTP) |
+| Serialization | own `encoding` crate (wire + disk), `serde_json` (HTTP) |
 
 ---
 

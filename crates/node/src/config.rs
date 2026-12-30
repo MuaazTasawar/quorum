@@ -146,9 +146,21 @@ pub struct NodeConfig {
     pub snapshot_retain: u64,
     /// Whether the keys and values are kept in memory or on the disk.
     pub data: DataMode,
+    /// The highest cluster version this node agrees to. While it is lower than what the build
+    /// supports, every node can go back to the build it had.
+    pub max_cluster_version: u32,
 }
 
 impl NodeConfig {
+    /// What this node says first on every connection it makes.
+    pub fn hello(&self) -> raft_core::RpcMessage {
+        raft_core::RpcMessage::Hello {
+            node_id: self.id,
+            supports: storage::CLUSTER_VERSION,
+            allows: self.max_cluster_version,
+        }
+    }
+
     /// The membership this node starts from, before any configuration entry in
     /// its log is applied: the configured peers plus this node itself, or, for a
     /// joining node, the peers alone. The log is the source of truth from there on;
@@ -198,6 +210,8 @@ impl NodeConfig {
     ///                                     to hold parts of that file)
     ///   QUORUM_CHECK_DATA=false          (optional; with QUORUM_DATA=disk: read the whole file
     ///                                     at startup and compare it with its checksums)
+    ///   QUORUM_MAX_CLUSTER_VERSION       (optional; keeps the cluster at this version, so that
+    ///                                     after an upgrade every node can still go back)
     pub fn from_env() -> anyhow::Result<Self> {
         let id: NodeId = std::env::var("QUORUM_NODE_ID")
             .map_err(|_| anyhow::anyhow!("QUORUM_NODE_ID not set"))?
@@ -274,6 +288,9 @@ impl NodeConfig {
                 std::env::var("QUORUM_DATA").ok().as_deref(),
                 std::env::var("QUORUM_DISK_CACHE_BYTES").ok().as_deref(),
                 std::env::var("QUORUM_CHECK_DATA").ok().as_deref(),
+            )?,
+            max_cluster_version: parse_max_cluster_version(
+                std::env::var("QUORUM_MAX_CLUSTER_VERSION").ok().as_deref(),
             )?,
         })
     }
@@ -472,6 +489,19 @@ pub fn parse_session_timeout(raw: Option<&str>) -> anyhow::Result<Option<Duratio
         );
     }
     Ok(Some(Duration::from_secs(secs)))
+}
+
+/// Parses `QUORUM_MAX_CLUSTER_VERSION`, defaulting to the newest this build supports. More than
+/// that means the same.
+pub fn parse_max_cluster_version(raw: Option<&str>) -> anyhow::Result<u32> {
+    let newest = storage::CLUSTER_VERSION;
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(newest);
+    };
+    let max: u32 = raw.parse().map_err(|_| {
+        anyhow::anyhow!("QUORUM_MAX_CLUSTER_VERSION must be a whole number, got {raw:?}")
+    })?;
+    Ok(max.min(newest))
 }
 
 /// Parses `QUORUM_CATCH_UP_TIMEOUT_MS`, defaulting to [`DEFAULT_CATCH_UP_TIMEOUT`].
@@ -1082,6 +1112,18 @@ mod tests {
     }
 
     #[test]
+    fn the_cluster_version_is_the_newest_unless_it_is_held_back() {
+        let newest = storage::CLUSTER_VERSION;
+        assert_eq!(parse_max_cluster_version(None).unwrap(), newest);
+        assert_eq!(parse_max_cluster_version(Some("")).unwrap(), newest);
+        assert_eq!(parse_max_cluster_version(Some(" 0 ")).unwrap(), 0);
+        // Left over from a newer build that this node went back from.
+        assert_eq!(parse_max_cluster_version(Some("99")).unwrap(), newest);
+        assert!(parse_max_cluster_version(Some("-1")).is_err());
+        assert!(parse_max_cluster_version(Some("latest")).is_err());
+    }
+
+    #[test]
     fn catch_up_timeout_defaults_parses_and_rejects_nonsense() {
         assert_eq!(
             parse_catch_up_timeout(None).unwrap(),
@@ -1111,6 +1153,7 @@ mod tests {
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES as usize,
             snapshot_retain: DEFAULT_SNAPSHOT_RETAIN,
             data: DataMode::Memory,
+            max_cluster_version: 0,
         }
     }
 

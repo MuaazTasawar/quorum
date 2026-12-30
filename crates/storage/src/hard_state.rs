@@ -9,7 +9,7 @@ pub enum HardStateError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("hard-state file is unreadable or corrupt: {0}")]
-    Codec(#[from] bincode::Error),
+    Codec(#[from] encoding::Error),
     #[error(
         "the hard-state file is damaged: the node cannot know its term or whom it voted for. \
          Replace this node (remove it from the cluster and add a new one)"
@@ -45,7 +45,7 @@ pub fn load_hard_state(path: &Path) -> Result<PersistentState, HardStateError> {
 }
 
 pub(crate) fn encode(state: &PersistentState) -> Result<Vec<u8>, HardStateError> {
-    let mut bytes = bincode::serialize(state)?;
+    let mut bytes = encoding::to_vec(state)?;
     let crc = crc32(&bytes);
     bytes.extend_from_slice(CHECKED);
     bytes.extend_from_slice(&crc.to_le_bytes());
@@ -53,8 +53,8 @@ pub(crate) fn encode(state: &PersistentState) -> Result<Vec<u8>, HardStateError>
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<PersistentState, HardStateError> {
-    let state: PersistentState = bincode::deserialize(bytes)?;
-    let (encoded, rest) = bytes.split_at(bincode::serialized_size(&state)? as usize);
+    let state: PersistentState = encoding::from_slice(bytes)?;
+    let (encoded, rest) = bytes.split_at(encoding::encoded_size(&state)? as usize);
     let mut checked = CHECKED.to_vec();
     checked.extend_from_slice(&crc32(encoded).to_le_bytes());
     if rest.is_empty() || rest == checked {
@@ -179,14 +179,14 @@ mod tests {
     fn a_file_from_before_the_checksum_is_read_and_older_builds_read_the_new_one() {
         let dir = TestDir::new();
         for state in [state(7, Some(3)), state(9, None)] {
-            fs::write(dir.file(), bincode::serialize(&state).unwrap()).unwrap();
+            fs::write(dir.file(), encoding::to_vec(&state).unwrap()).unwrap();
             let loaded = load_hard_state(&dir.file()).unwrap();
             assert_eq!(loaded.current_term, state.current_term);
             assert_eq!(loaded.voted_for, state.voted_for);
 
             save_hard_state(&dir.file(), &state).unwrap();
             let bytes = fs::read(dir.file()).unwrap();
-            let as_before: PersistentState = bincode::deserialize(&bytes).unwrap();
+            let as_before: PersistentState = encoding::from_slice(&bytes).unwrap();
             assert_eq!(as_before.current_term, state.current_term);
             assert_eq!(as_before.voted_for, state.voted_for);
         }

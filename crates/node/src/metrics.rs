@@ -213,6 +213,17 @@ pub fn render(
         1,
     );
 
+    e.gauge(
+        "quorum_cluster_version",
+        "What the nodes may write for each other. Raised once every member supports the next version.",
+        snapshot.cluster_version,
+    );
+    e.gauge(
+        "quorum_supported_cluster_version",
+        "The newest cluster version this node's build supports. Higher than quorum_cluster_version: an upgrade is not finished.",
+        snapshot.supported_cluster_version,
+    );
+
     let role = snapshot.role.to_ascii_lowercase();
     e.family(
         "quorum_role",
@@ -758,6 +769,7 @@ mod tests {
                     log_given_up: true,
                     outrun_total: 0,
                     learner: false,
+                    allows_cluster_version: Some(1),
                 },
                 PeerSnapshot {
                     id: 4,
@@ -768,6 +780,7 @@ mod tests {
                     log_given_up: false,
                     outrun_total: 3,
                     learner: true,
+                    allows_cluster_version: None,
                 },
             ],
             ..ClusterSnapshot::default()

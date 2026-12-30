@@ -307,6 +307,7 @@ async fn a_leader_that_cannot_commit_refuses_writes_beyond_its_limit() {
 #[tokio::test]
 async fn a_node_that_died_mid_write_restarts_and_catches_up() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
+    cluster.wait_for_the_cluster_version(ELECTION_WAIT).await;
     let leader = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower = cluster
         .live_ids()

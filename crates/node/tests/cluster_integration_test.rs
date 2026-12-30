@@ -73,6 +73,7 @@ async fn cluster_survives_leader_crash_with_zero_data_loss() {
 #[tokio::test]
 async fn restarted_node_recovers_its_term_and_log_from_disk() {
     let mut cluster = TestCluster::start(&[1, 2, 3]);
+    cluster.wait_for_the_cluster_version(ELECTION_WAIT).await;
     let leader_id = cluster.wait_for_leader(ELECTION_WAIT).await;
     let follower_id = cluster
         .live_ids()

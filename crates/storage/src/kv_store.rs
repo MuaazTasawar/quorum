@@ -101,6 +101,11 @@ pub enum Command {
     ExpireKeys {
         now_ms: u64,
     },
+    /// Every member supports this cluster version: from here on what it allows may be used (see
+    /// `CLUSTER_VERSION`). Written only then, so no node that cannot read it ever has to.
+    RaiseVersion {
+        version: u32,
+    },
 }
 
 /// What applying one log entry did.
@@ -145,7 +150,7 @@ pub struct ClientSession {
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     #[error("failed to encode command: {0}")]
-    Encode(#[from] bincode::Error),
+    Encode(#[from] encoding::Error),
 }
 
 impl Command {
@@ -167,16 +172,17 @@ impl Command {
             | Command::Timed { .. }
             | Command::Transaction(_)
             | Command::ExpiringTransaction { .. }
-            | Command::ExpireKeys { .. } => None,
+            | Command::ExpireKeys { .. }
+            | Command::RaiseVersion { .. } => None,
         }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, CommandError> {
-        Ok(bincode::serialize(self)?)
+        Ok(encoding::to_vec(self)?)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CommandError> {
-        Ok(bincode::deserialize(bytes)?)
+        Ok(encoding::from_slice(bytes)?)
     }
 }
 
@@ -197,8 +203,8 @@ impl Command {
 /// changes meanwhile is kept aside, and [`thaw`](Self::thaw) folds it back in. So what a
 /// snapshot costs the node is proportional to what is written while it is taken, not to the
 /// size of the state.
-#[derive(Debug, Default, Deserialize)]
-#[serde(from = "StateOwned")]
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(Deserialize), serde(from = "StateOwned"))]
 pub struct KvStore {
     data: Data,
     /// Each behind its own `Arc`, so freezing copies pointers; at most `MAX_SESSIONS` of them.
@@ -206,6 +212,8 @@ pub struct KvStore {
     /// The latest time any `Timed` entry carried (milliseconds since the Unix epoch), 0 before
     /// the first. Part of the state: it decides which sessions are idle.
     clock_ms: u64,
+    /// What the members of the cluster may write for each other; see `CLUSTER_VERSION`.
+    cluster_version: u32,
     /// Sessions closed for being idle since this process started. Not part of the state.
     sessions_expired: u64,
     /// Keys removed for having expired since this process started. Not part of the state.
@@ -244,6 +252,20 @@ pub struct FrozenState {
     data: FrozenKeys,
     sessions: BTreeMap<u64, Arc<ClientSession>>,
     clock_ms: u64,
+    #[serde(skip_serializing_if = "not_raised")]
+    cluster_version: u32,
+}
+
+impl FrozenState {
+    pub(crate) fn cluster_version(&self) -> u32 {
+        self.cluster_version
+    }
+}
+
+/// A state encodes its cluster version only if there is one: until then it is the same, byte for
+/// byte, as from the builds that did not know of it, which must be able to read it.
+pub(crate) fn not_raised(cluster_version: &u32) -> bool {
+    *cluster_version == 0
 }
 
 #[derive(Debug)]
@@ -261,7 +283,9 @@ impl Serialize for FrozenKeys {
     }
 }
 
-/// What a store is decoded from: the same fields, in the same order, as `FrozenState`.
+/// What a test decodes a store from: the same fields, in the same order, as `FrozenState` before
+/// the cluster version is raised. (Snapshots are read piece by piece: see `read_state`.)
+#[cfg(test)]
 #[derive(Deserialize)]
 struct StateOwned {
     data: BTreeMap<String, Stored>,
@@ -269,9 +293,10 @@ struct StateOwned {
     clock_ms: u64,
 }
 
+#[cfg(test)]
 impl From<StateOwned> for KvStore {
     fn from(state: StateOwned) -> Self {
-        Self::from_parts(state.data, state.sessions, state.clock_ms)
+        Self::from_parts(state.data, state.sessions, state.clock_ms, 0)
     }
 }
 
@@ -282,13 +307,17 @@ impl Serialize for KvStore {
             data: &'a D,
             sessions: &'a BTreeMap<u64, Arc<ClientSession>>,
             clock_ms: u64,
+            #[serde(skip_serializing_if = "not_raised")]
+            cluster_version: u32,
         }
         let (sessions, clock_ms) = (&self.sessions, self.clock_ms);
+        let cluster_version = self.cluster_version;
         match &self.data {
             Data::Memory(data) => State {
                 data: &data.whole(),
                 sessions,
                 clock_ms,
+                cluster_version,
             }
             .serialize(serializer),
             Data::Disk(data) => data
@@ -297,6 +326,7 @@ impl Serialize for KvStore {
                         data,
                         sessions,
                         clock_ms,
+                        cluster_version,
                     }
                     .serialize(serializer)
                 })
@@ -310,17 +340,19 @@ impl KvStore {
         Self::default()
     }
 
-    /// A store in memory. `sessions` is empty and `clock_ms` is 0 in a snapshot written before
-    /// there were any.
+    /// A store in memory. `sessions` is empty, and `clock_ms` and `cluster_version` are 0, in a
+    /// snapshot written before there were any.
     pub(crate) fn from_parts(
         data: BTreeMap<String, Stored>,
         sessions: BTreeMap<u64, Arc<ClientSession>>,
         clock_ms: u64,
+        cluster_version: u32,
     ) -> Self {
         Self {
             data: Data::Memory(MemoryData::new(data)),
             sessions,
             clock_ms,
+            cluster_version,
             ..Self::default()
         }
     }
@@ -329,11 +361,13 @@ impl KvStore {
         data: DiskData,
         sessions: BTreeMap<u64, Arc<ClientSession>>,
         clock_ms: u64,
+        cluster_version: u32,
     ) -> Self {
         Self {
             data: Data::Disk(Box::new(data)),
             sessions,
             clock_ms,
+            cluster_version,
             ..Self::default()
         }
     }
@@ -376,6 +410,7 @@ impl KvStore {
             data,
             sessions: self.sessions.clone(),
             clock_ms: self.clock_ms,
+            cluster_version: self.cluster_version,
         }
     }
 
@@ -404,6 +439,7 @@ impl KvStore {
             file: data.file().clone(),
             sessions: self.sessions.clone(),
             clock_ms: self.clock_ms,
+            cluster_version: self.cluster_version,
         })
     }
 
@@ -518,6 +554,10 @@ impl KvStore {
             } => self.apply_transaction(transaction, expires_at_ms),
             Command::ExpireKeys { now_ms } => {
                 self.expire_keys(*now_ms);
+                ApplyOutcome::Applied(None)
+            }
+            Command::RaiseVersion { version } => {
+                self.cluster_version = self.cluster_version.max(*version);
                 ApplyOutcome::Applied(None)
             }
             // Membership is not key-value state; the node reads it from the log.
@@ -676,6 +716,11 @@ impl KvStore {
         outcome
     }
 
+    #[cfg(test)]
+    pub(crate) fn sessions(&self) -> BTreeMap<u64, Arc<ClientSession>> {
+        self.sessions.clone()
+    }
+
     /// How many client sessions are open.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
@@ -684,6 +729,11 @@ impl KvStore {
     /// Sessions closed for being idle since this process started.
     pub fn sessions_expired(&self) -> u64 {
         self.sessions_expired
+    }
+
+    /// What the members of the cluster may write for each other; see `CLUSTER_VERSION`.
+    pub fn cluster_version(&self) -> u32 {
+        self.cluster_version
     }
 
     /// The latest time a `Timed` entry carried, in milliseconds since the Unix epoch (0 if none).
@@ -1041,7 +1091,7 @@ mod tests {
     }
 
     /// Existing logs on disk must still decode: the original variants keep their
-    /// positions in the encoding. (bincode writes the variant index first.)
+    /// positions in the encoding. (The encoding has the variant index first.)
     #[test]
     fn the_original_command_encodings_are_unchanged() {
         assert_eq!(
@@ -1093,7 +1143,7 @@ mod tests {
 
     /// What a frozen state holds, read back the way a snapshot is.
     fn decoded(frozen: &FrozenState) -> KvStore {
-        bincode::deserialize(&bincode::serialize(frozen).unwrap()).unwrap()
+        encoding::from_slice(&encoding::to_vec(frozen).unwrap()).unwrap()
     }
 
     #[test]
@@ -1128,7 +1178,7 @@ mod tests {
         assert_eq!(then.get("added"), None);
 
         // Encoding the store itself mid-freeze includes everything.
-        check(&bincode::deserialize(&bincode::serialize(&store).unwrap()).unwrap());
+        check(&encoding::from_slice(&encoding::to_vec(&store).unwrap()).unwrap());
 
         drop(frozen);
         store.thaw();

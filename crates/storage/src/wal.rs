@@ -29,7 +29,7 @@ pub enum WalError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("encode/decode error: {0}")]
-    Codec(#[from] bincode::Error),
+    Codec(#[from] encoding::Error),
     #[error("corrupt WAL: unexpected end of file mid-record")]
     Truncated,
     #[error(
@@ -118,7 +118,7 @@ pub struct Wal {
 const FRAME_LEN: usize = 12;
 
 /// On-disk record framing (version 2), all little-endian:
-/// `[u32 length][u32 CRC-32 of the length][u32 CRC-32 of the entry][bincode LogEntry]`.
+/// `[u32 length][u32 CRC-32 of the length][u32 CRC-32 of the entry][LogEntry, encoded]`.
 ///
 /// The length lets a reader find where each record ends without delimiters that could
 /// collide with binary data. The entry's checksum catches a record that is complete but
@@ -128,7 +128,7 @@ const FRAME_LEN: usize = 12;
 /// recovery would cut off every record after it, acknowledged ones included. With its own
 /// check, a length that runs past the end really is the last, unfinished write.
 pub(crate) fn encode_record(entry: &LogEntry, out: &mut Vec<u8>) -> Result<(), WalError> {
-    let encoded = bincode::serialize(entry)?;
+    let encoded = encoding::to_vec(entry)?;
     let len = (encoded.len() as u32).to_le_bytes();
     out.extend_from_slice(&len);
     out.extend_from_slice(&crc32(&len).to_le_bytes());
@@ -256,7 +256,7 @@ fn parse_checksummed(
                 after_index,
             });
         }
-        let entry: LogEntry = bincode::deserialize(&payload)?;
+        let entry: LogEntry = encoding::from_slice(&payload)?;
         after_index = Some(entry.index);
         if entry.index > after {
             entries.push(entry);
@@ -286,7 +286,7 @@ pub(crate) fn read_record(bytes: &[u8], offset: u64) -> Result<(LogEntry, usize)
     let end = FRAME_LEN + read_u32(bytes) as usize;
     match bytes.get(FRAME_LEN..end) {
         Some(payload) if crc32(payload) == read_u32(&bytes[8..]) => {
-            Ok((bincode::deserialize(payload)?, end))
+            Ok((encoding::from_slice(payload)?, end))
         }
         _ => Err(damaged),
     }
@@ -314,7 +314,7 @@ fn parse_legacy(bytes: &[u8]) -> Result<Parsed, WalError> {
         if remaining.len() - 4 < len {
             break; // the payload runs past the end of the file
         }
-        entries.push(bincode::deserialize(&remaining[4..4 + len])?);
+        entries.push(encoding::from_slice(&remaining[4..4 + len])?);
         offset += 4 + len;
     }
     Ok(Parsed {
@@ -623,7 +623,7 @@ mod tests {
     fn legacy_file(entries: &[LogEntry]) -> Vec<u8> {
         let mut out = Vec::new();
         for entry in entries {
-            let encoded = bincode::serialize(entry).unwrap();
+            let encoded = encoding::to_vec(entry).unwrap();
             out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
             out.extend_from_slice(&encoded);
         }

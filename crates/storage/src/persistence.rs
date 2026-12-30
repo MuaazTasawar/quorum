@@ -490,7 +490,7 @@ fn open_state(
                 (Some(metadata), state)
             } else {
                 let import = Import::new(dir, options)?;
-                (None, import.finish(None, Default::default(), 0)?)
+                (None, import.finish(None)?)
             };
             // Before its name is written down: one that is named must not be deleted any more.
             state.keep_file();
@@ -679,7 +679,7 @@ mod tests {
         // Version 1 of the WAL: [length][entry] records and no header.
         let mut legacy = Vec::new();
         for i in 1..=3 {
-            let encoded = bincode::serialize(&entry(2, i, "old")).unwrap();
+            let encoded = encoding::to_vec(&entry(2, i, "old")).unwrap();
             legacy.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
             legacy.extend_from_slice(&encoded);
         }

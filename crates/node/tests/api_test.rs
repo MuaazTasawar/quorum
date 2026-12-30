@@ -98,6 +98,7 @@ struct Fixture {
 
 async fn fixture(max_value_bytes: usize) -> Fixture {
     let cluster = TestCluster::start(&[1, 2, 3]);
+    cluster.wait_for_the_cluster_version(SETTLE).await;
     let leader_id = cluster.wait_for_leader(SETTLE).await;
     let follower_id = cluster
         .live_ids()

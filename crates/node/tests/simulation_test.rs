@@ -539,6 +539,8 @@ async fn nemesis(seed: u64, cluster: Shared, ids: Vec<NodeId>, end: Instant) -> 
                     let id = crashed.remove(rng.gen_range(0..crashed.len()));
                     let on_disk = rng.gen_bool(0.5);
                     c.set_on_disk(id, on_disk);
+                    // As if it had been upgraded: once every node was, the cluster moves on.
+                    c.set_max_cluster_version(id, storage::CLUSTER_VERSION);
                     c.restart(id).await;
                     let data = if on_disk { "on the disk" } else { "in memory" };
                     stamp(&mut log, format!("restart node {id} with its data {data}"));

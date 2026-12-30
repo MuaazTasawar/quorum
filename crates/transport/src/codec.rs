@@ -6,7 +6,7 @@ pub enum CodecError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("encode/decode error: {0}")]
-    Bincode(#[from] bincode::Error),
+    Encoding(#[from] encoding::Error),
     #[error("frame exceeds max size ({0} bytes) - possible corrupt stream or malicious peer")]
     FrameTooLarge(u32),
 }
@@ -16,7 +16,7 @@ pub enum CodecError {
 /// unbounded allocation - this turns that into a clean error instead of an OOM.
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024; // 64 MiB, generous for log-entry batches
 
-/// Writes one `RpcMessage` to the stream as [4-byte LE length][bincode payload],
+/// Writes one `RpcMessage` to the stream as [4-byte LE length][encoded message],
 /// the same framing scheme as the WAL on-disk format (storage::wal) - same
 /// reasoning applies: a fixed-width length prefix lets the reader know exactly
 /// how many bytes to pull for one message without needing a delimiter.
@@ -24,7 +24,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &RpcMessage,
 ) -> Result<(), CodecError> {
-    let encoded = bincode::serialize(msg)?;
+    let encoded = encoding::to_vec(msg)?;
     let len = encoded.len() as u32;
     writer.write_all(&len.to_le_bytes()).await?;
     writer.write_all(&encoded).await?;
@@ -53,9 +53,19 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
 
     let mut payload = vec![0u8; len as usize];
     reader.read_exact(&mut payload).await?;
-    let msg = bincode::deserialize(&payload)?;
+    // What an older build did not say yet is 0.
+    let is_hello = payload.starts_with(&[0; 4]) && payload.len() >= OLDEST_HELLO_LEN;
+    if is_hello && payload.len() < HELLO_LEN {
+        payload.resize(HELLO_LEN, 0);
+    }
+    let msg = encoding::from_slice(&payload)?;
     Ok(Some(msg))
 }
+
+/// The number of the message, and the sender's node id.
+const OLDEST_HELLO_LEN: usize = 4 + 4;
+/// And the cluster versions it supports and allows.
+const HELLO_LEN: usize = OLDEST_HELLO_LEN + 4 + 4;
 
 #[cfg(test)]
 mod tests {
@@ -92,37 +102,6 @@ mod tests {
             }
             let _ = read_frame(&mut Cursor::new(&sound[..at])).await;
         }
-    }
-
-    /// The position of a variant is its number on the wire. Nodes of the previous build must
-    /// still read every message they know, so new variants only ever go at the end.
-    #[test]
-    fn every_message_keeps_its_number_on_the_wire() {
-        use raft_core::TimeoutNowRequest;
-        let number = |msg: &RpcMessage| {
-            let bytes = bincode::serialize(msg).unwrap();
-            u32::from_le_bytes(bytes[..4].try_into().unwrap())
-        };
-        assert_eq!(number(&RpcMessage::Hello(1)), 0);
-        let vote = RequestVoteRequest {
-            term: 1,
-            candidate_id: 1,
-            last_log_index: 0,
-            last_log_term: 0,
-        };
-        assert_eq!(number(&RpcMessage::RequestVote(vote)), 1);
-        let timeout_now = RpcMessage::TimeoutNow(TimeoutNowRequest {
-            term: 7,
-            leader_id: 3,
-        });
-        assert_eq!(number(&timeout_now), 9, "after InstallSnapshotResponse (8)");
-        let question = raft_core::ReadIndexRequest { id: 1 };
-        assert_eq!(number(&RpcMessage::ReadIndex(question)), 10);
-        let answer = raft_core::ReadIndexResponse {
-            id: 1,
-            read_index: None,
-        };
-        assert_eq!(number(&RpcMessage::ReadIndexResponse(answer)), 11);
     }
 
     #[tokio::test]
@@ -188,47 +167,6 @@ mod tests {
         }
     }
 
-    /// Every node in a cluster must agree on the encoding, and new messages are only
-    /// ever added at the end of the enum. Pin the positions of the ones that exist.
-    #[test]
-    fn the_message_variants_keep_their_positions_in_the_encoding() {
-        use raft_core::{InstallSnapshotRequest, PreVoteResponse, RequestVoteResponse};
-        let first_u32 = |msg: &RpcMessage| {
-            let bytes = bincode::serialize(msg).unwrap();
-            u32::from_le_bytes(bytes[..4].try_into().unwrap())
-        };
-        assert_eq!(first_u32(&RpcMessage::Hello(1)), 0);
-        assert_eq!(
-            first_u32(&RpcMessage::RequestVoteResponse(RequestVoteResponse {
-                term: 1,
-                vote_granted: true
-            })),
-            2
-        );
-        assert_eq!(
-            first_u32(&RpcMessage::PreVoteResponse(PreVoteResponse {
-                term: 1,
-                vote_granted: true,
-                request_term: 1
-            })),
-            6
-        );
-        assert_eq!(
-            first_u32(&RpcMessage::InstallSnapshot(InstallSnapshotRequest {
-                term: 1,
-                leader_id: 1,
-                last_included_index: 1,
-                last_included_term: 1,
-                offset: 0,
-                total_len: 0,
-                data: vec![],
-                done: true,
-                seq: 0
-            })),
-            7
-        );
-    }
-
     #[tokio::test]
     async fn round_trips_a_message_through_the_codec() {
         let msg = RpcMessage::RequestVote(RequestVoteRequest {
@@ -268,5 +206,144 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let result = read_frame(&mut cursor).await;
         assert!(matches!(result, Err(CodecError::FrameTooLarge(_))));
+    }
+
+    /// One message of every kind that Phase 60 had, in the order of their numbers, but for `Hello`.
+    fn messages() -> Vec<RpcMessage> {
+        use raft_core::*;
+        let entry = LogEntry {
+            term: 2,
+            index: 6,
+            command: vec![2, 0, 0, 0],
+        };
+        vec![
+            RpcMessage::RequestVote(RequestVoteRequest {
+                term: 7,
+                candidate_id: 3,
+                last_log_index: 42,
+                last_log_term: 6,
+            }),
+            RpcMessage::RequestVoteResponse(RequestVoteResponse {
+                term: 7,
+                vote_granted: true,
+            }),
+            RpcMessage::AppendEntries(AppendEntriesRequest {
+                term: 7,
+                leader_id: 3,
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![entry],
+                leader_commit: 4,
+                seq: 99,
+            }),
+            RpcMessage::AppendEntriesResponse(AppendEntriesResponse {
+                term: 7,
+                success: false,
+                conflict_index: Some(3),
+                match_index: 0,
+                seq: 99,
+            }),
+            RpcMessage::PreVote(PreVoteRequest {
+                term: 8,
+                candidate_id: 3,
+                last_log_index: 42,
+                last_log_term: 6,
+            }),
+            RpcMessage::PreVoteResponse(PreVoteResponse {
+                term: 7,
+                vote_granted: false,
+                request_term: 8,
+            }),
+            RpcMessage::InstallSnapshot(InstallSnapshotRequest {
+                term: 7,
+                leader_id: 3,
+                last_included_index: 40,
+                last_included_term: 6,
+                offset: 100,
+                total_len: 103,
+                data: vec![1, 2, 3],
+                done: true,
+                seq: 99,
+            }),
+            RpcMessage::InstallSnapshotResponse(InstallSnapshotResponse {
+                term: 7,
+                next_offset: 103,
+                installed: true,
+                last_included_index: 40,
+                seq: 99,
+            }),
+            RpcMessage::TimeoutNow(TimeoutNowRequest {
+                term: 7,
+                leader_id: 3,
+            }),
+            RpcMessage::ReadIndex(ReadIndexRequest { id: 5 }),
+            RpcMessage::ReadIndexResponse(ReadIndexResponse {
+                id: 5,
+                read_index: Some(41),
+            }),
+        ]
+    }
+
+    /// Byte for byte what Phase 60 sent, so that a cluster can be upgraded from it one node at a
+    /// time.
+    #[tokio::test]
+    async fn messages_are_sent_as_before() {
+        let before = [
+            "20000000010000000700000000000000030000002a000000000000000600000000000000",
+            "0d00000002000000070000000000000001",
+            "54000000030000000700000000000000030000000500000000000000010000000000000001000000000000000200000000000000060000000000000004000000000000000200000004000000000000006300000000000000",
+            "260000000400000007000000000000000001030000000000000000000000000000006300000000000000",
+            "20000000050000000800000000000000030000002a000000000000000600000000000000",
+            "15000000060000000700000000000000000800000000000000",
+            "440000000700000007000000000000000300000028000000000000000600000000000000640000000000000067000000000000000300000000000000010203016300000000000000",
+            "2500000008000000070000000000000067000000000000000128000000000000006300000000000000",
+            "1000000009000000070000000000000003000000",
+            "0c0000000a0000000500000000000000",
+            "150000000b0000000500000000000000012900000000000000",
+        ];
+        for (number, (msg, before)) in (1u32..).zip(messages().iter().zip(before)) {
+            let mut sent = Vec::new();
+            write_frame(&mut sent, msg).await.unwrap();
+            let hex: String = sent.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, before, "{msg:?}");
+            assert_eq!(sent[4..8], number.to_le_bytes());
+            let read = read_frame(&mut Cursor::new(sent)).await.unwrap().unwrap();
+            assert_eq!(format!("{read:?}"), format!("{msg:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_node_says_hello_without_a_version_and_a_newer_one_may_say_more() {
+        // As Phase 60 sends it: length, message 0, node 3.
+        let old = [8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0];
+        let read = read_frame(&mut Cursor::new(old)).await.unwrap().unwrap();
+        assert!(matches!(
+            read,
+            RpcMessage::Hello {
+                node_id: 3,
+                supports: 0,
+                allows: 0
+            }
+        ));
+
+        let hello = RpcMessage::Hello {
+            node_id: 3,
+            supports: 7,
+            allows: 6,
+        };
+        let mut sent = Vec::new();
+        write_frame(&mut sent, &hello).await.unwrap();
+        // It starts the same: that is all an older node reads.
+        assert_eq!(sent[4..12], old[4..]);
+        assert_eq!(sent.len(), 4 + HELLO_LEN);
+        // From a build after this one, with something more to say.
+        sent[0] += 4;
+        sent.extend_from_slice(&[9; 4]);
+        let read = read_frame(&mut Cursor::new(sent)).await.unwrap().unwrap();
+        assert_eq!(format!("{read:?}"), format!("{hello:?}"));
+
+        // Too short even for a node id: damaged, not node 0.
+        let cut = [6, 0, 0, 0, 0, 0, 0, 0, 3, 0];
+        assert!(read_frame(&mut Cursor::new(cut)).await.is_err());
     }
 }

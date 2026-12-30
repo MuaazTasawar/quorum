@@ -858,7 +858,13 @@ mod tests {
         let mut plain = Connection::connect(&format!("127.0.0.1:{port}"), None)
             .await
             .unwrap();
-        let _ = plain.send(&RpcMessage::Hello(9)).await;
+        let _ = plain
+            .send(&RpcMessage::Hello {
+                node_id: 9,
+                supports: 0,
+                allows: 0,
+            })
+            .await;
         let _ = plain.send(&vote(1)).await;
         assert!(server.await.unwrap().is_err());
     }

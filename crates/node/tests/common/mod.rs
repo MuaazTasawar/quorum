@@ -67,6 +67,8 @@ pub struct Network {
     /// Nodes that data reaches slowly, and how many bytes a second get through to them.
     slow: Mutex<HashMap<NodeId, u64>>,
     inboxes: Mutex<HashMap<NodeId, Inbox>>,
+    /// What each node says when it connects to another.
+    hellos: Mutex<HashMap<NodeId, RpcMessage>>,
 }
 
 impl Network {
@@ -108,6 +110,7 @@ fn spawn_link(
 ) -> mpsc::Sender<RpcMessage> {
     let (tx, mut rx) = mpsc::channel::<RpcMessage>(capacity);
     tokio::spawn(async move {
+        let mut connected_to: Option<Inbox> = None;
         while let Some(msg) = rx.recv().await {
             if network.is_blocked(from, to) {
                 continue;
@@ -116,6 +119,14 @@ fn spawn_link(
                 tokio::time::sleep(time).await;
             }
             if let Some(inbox) = network.inbox(to) {
+                // A node that was started again has to be connected to again.
+                if !connected_to.is_some_and(|before| before.same_channel(&inbox)) {
+                    let hello = network.hellos.lock().unwrap().get(&from).cloned();
+                    if let Some(hello) = hello {
+                        let _ = inbox.send((from, hello)).await;
+                    }
+                }
+                connected_to = Some(inbox.clone());
                 // Like a real socket, waiting for room pushes back on the sender.
                 let _ = inbox.send((from, msg)).await;
             }
@@ -161,6 +172,8 @@ pub struct TestCluster {
     joiners: HashSet<NodeId>,
     /// Nodes that keep their keys and values on the disk.
     on_disk: HashSet<NodeId>,
+    /// Nodes that do not agree to a higher cluster version than this.
+    max_cluster_version: HashMap<NodeId, u32>,
     catch_up_timeout: Duration,
     /// Snapshot after this many applied entries (0 = never) and keep this many
     /// entries behind it. Applies to nodes launched afterwards.
@@ -221,6 +234,18 @@ impl TestCluster {
             retain,
             DEFAULT_SNAPSHOT_CHUNK_BYTES as usize,
         )
+    }
+
+    /// Like `start_with_snapshots`, as if every node still ran a build from before there was a
+    /// cluster version, until `set_max_cluster_version` and a restart.
+    pub fn start_before_an_upgrade(ids: &[NodeId], threshold: u64) -> Self {
+        let mut cluster = Self::start_with_snapshots(&[], threshold, 0);
+        cluster.ids = ids.to_vec();
+        for &id in ids {
+            cluster.set_max_cluster_version(id, 0);
+            cluster.launch(id);
+        }
+        cluster
     }
 
     /// Like `start_with_snapshot_chunks`, with explicit limits.
@@ -328,6 +353,13 @@ impl TestCluster {
                 .copied()
                 .filter(|id| job_time.is_some() && id % 2 == 0)
                 .collect(),
+            // ... and on its way to the newest version.
+            max_cluster_version: ids
+                .iter()
+                .filter(|_| job_time.is_some())
+                .take(1)
+                .map(|&id| (id, 0))
+                .collect(),
             catch_up_timeout: DEFAULT_CATCH_UP_TIMEOUT,
             snapshot_threshold,
             snapshot_retain,
@@ -403,7 +435,14 @@ impl TestCluster {
             snapshot_chunk_bytes: self.snapshot_chunk_bytes,
             snapshot_retain: self.snapshot_retain,
             data,
+            max_cluster_version: self
+                .max_cluster_version
+                .get(&id)
+                .copied()
+                .unwrap_or(storage::CLUSTER_VERSION),
         };
+        let hello = config.hello();
+        self.network.hellos.lock().unwrap().insert(id, hello);
 
         // How this node dials a member it learns about from the log (a node that
         // was added after it started): a link into the simulated network.
@@ -449,6 +488,11 @@ impl TestCluster {
         } else {
             self.on_disk.remove(&id);
         }
+    }
+
+    /// The highest cluster version a node agrees to, from the next time it is launched.
+    pub fn set_max_cluster_version(&mut self, id: NodeId, version: u32) {
+        self.max_cluster_version.insert(id, version);
     }
 
     /// How long a node being added gets to catch up before the leader abandons it.
@@ -629,6 +673,16 @@ impl TestCluster {
     pub async fn wait_for_leader(&self, timeout: Duration) -> NodeId {
         let live = self.live_ids();
         self.wait_for_leader_among(&live, timeout).await
+    }
+
+    /// Waits until every node has raised the cluster version. A new cluster logs that entry by
+    /// itself shortly after it elects a leader, so a test that compares log lengths waits first.
+    pub async fn wait_for_the_cluster_version(&self, timeout: Duration) {
+        self.wait_until(timeout, "every node to raise the cluster version", |c| {
+            let mut ids = c.live_ids().into_iter();
+            ids.all(|id| c.snapshot(id).cluster_version == storage::CLUSTER_VERSION)
+        })
+        .await;
     }
 
     // ---- client operations --------------------------------------------------

@@ -105,8 +105,8 @@ pub fn import_snapshot_file(
 ) -> Result<(SnapshotMetadata, KvStore), SnapshotError> {
     let mut import = Import::new(dir, options)?;
     let state = read_snapshot_file(path, |key, stored| Ok(import.put(key, stored)?))?;
-    let metadata = state.metadata;
-    let store = import.finish(Some(metadata.clone()), state.sessions, state.clock_ms)?;
+    let metadata = state.metadata.clone();
+    let store = import.finish(Some(state))?;
     Ok((metadata, store))
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn copy_with_metadata(
     let mut reader = payload_reader(&mut file, payload_len)?;
     let _: SnapshotMetadata = read_value(&mut reader, payload_len)?;
     PreparedSnapshot::write_payload(path, version, |mut out| {
-        bincode::serialize_into(&mut out, metadata)?;
+        encoding::to_writer(&mut out, metadata)?;
         std::io::copy(&mut reader, &mut out)?;
         Ok(())
     })

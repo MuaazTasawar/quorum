@@ -61,6 +61,39 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  upgrade:
+    name: Upgrade from the version before
+    runs-on: ubuntu-latest
+    env:
+      # Phase 60, the last build without a cluster version. Move on with every release.
+      OLD: 82d950eac1ef27dd9e3502336f44ced8b5884468
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the older version
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.OLD }}
+          path: old
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            old
+
+      - name: Build both
+        run: |
+          cargo build --release --locked -p node
+          cd old && cargo build --release --locked -p node -p bench
+
+      - name: Upgrade node by node, under load and with crashes
+        run: >
+          python3 scripts/upgrade_drill.py old/target/release/node target/release/node
+          --old-bench old/target/release/bench --pause 3
+
   docker:
     name: Docker image builds
     runs-on: ubuntu-latest

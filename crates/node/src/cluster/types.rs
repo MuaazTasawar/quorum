@@ -142,6 +142,8 @@ pub enum AdminRejection {
     /// The joining node did not catch up with the log in time, or the caller gave
     /// up waiting. It was not added.
     CatchUpFailed,
+    /// The joining node runs an older build, which does not support the cluster version.
+    TooOld,
 }
 
 impl std::fmt::Display for AdminRejection {
@@ -159,6 +161,9 @@ impl std::fmt::Display for AdminRejection {
             AdminRejection::BadAddress => "a node to add needs a non-empty address (host:port)",
             AdminRejection::CatchUpFailed => {
                 "the new node did not catch up with the log in time and was not added"
+            }
+            AdminRejection::TooOld => {
+                "the new node runs an older version of Quorum, which this cluster has left behind"
             }
         })
     }
@@ -224,6 +229,13 @@ pub struct ClusterSnapshot {
     pub data_file_bytes: u64,
     /// What was written since the last checkpoint and is only in memory and in the log.
     pub unsaved_bytes: u64,
+    /// The release this node runs.
+    pub release: &'static str,
+    /// The cluster version: what the nodes may write for each other. Raised once every member
+    /// supports the next one.
+    pub cluster_version: u32,
+    /// The newest one this node's build supports.
+    pub supported_cluster_version: u32,
 }
 
 /// How far one other node has got, from the leader's point of view.
@@ -246,6 +258,8 @@ pub struct PeerSnapshot {
     pub outrun_total: u64,
     /// True if it is being brought up to date and is not yet a voting member.
     pub learner: bool,
+    /// The newest cluster version it said it supports and allows; `None` if it has not said yet.
+    pub allows_cluster_version: Option<u32>,
 }
 
 pub struct ClusterHandle {

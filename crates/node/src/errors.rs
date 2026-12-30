@@ -144,7 +144,8 @@ impl AppError {
                 | AdminRejection::AlreadyMember
                 | AdminRejection::NotMember
                 | AdminRejection::LastMember
-                | AdminRejection::CatchUpFailed => StatusCode::CONFLICT,
+                | AdminRejection::CatchUpFailed
+                | AdminRejection::TooOld => StatusCode::CONFLICT,
             },
         }
     }

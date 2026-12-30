@@ -17,10 +17,11 @@
 //! file, and becomes the node's own when the name there is replaced.
 
 use crate::checksum::Crc32;
-use crate::kv_store::{ClientSession, KvStore};
+use crate::cluster_version::CLUSTER_VERSION;
+use crate::kv_store::{not_raised, ClientSession, KvStore};
 use crate::listing::{self, Entry, Listing, Page, Stored};
 use crate::ordered_file::OrderedFile;
-use crate::snapshot::{SnapshotError, SnapshotMetadata};
+use crate::snapshot::{DecodedState, SnapshotError, SnapshotMetadata};
 use redb::{
     Database, Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, TableDefinition,
@@ -44,7 +45,12 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const STATE: &str = "state";
 /// In `META`: the version of all of this, so that a later one can change it.
 const FORMAT: &str = "format";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+/// Like version 2, but without a [`VERSION`]. This is what is written until the cluster version is
+/// raised: a node must be able to go back to the build it had before.
+const FORMAT_WITHOUT_VERSION: u32 = 1;
+/// In `META`: the cluster version, with a checksum before it.
+const VERSION: &str = "cluster version";
 
 const VALUE_HEADER: usize = 4 + 8;
 
@@ -95,8 +101,13 @@ pub enum DiskError {
     Damaged(String),
     #[error("the data file has format version {0}, which this build does not know; it was probably written by a newer release")]
     UnsupportedVersion(u32),
+    #[error(
+        "the data file is of a cluster at version {found}, and this build supports versions up to \
+         {supported}: start this node with a newer release"
+    )]
+    NewerCluster { found: u32, supported: u32 },
     #[error("encode/decode error in the data file: {0}")]
-    Codec(#[from] bincode::Error),
+    Codec(#[from] encoding::Error),
 }
 
 /// Every error of the database becomes the same one.
@@ -127,6 +138,9 @@ struct Checkpointed {
     clock_ms: u64,
     /// The size of all keys and values in a snapshot file.
     data_bytes: u64,
+    /// Beside the rest rather than in it: see [`VERSION`].
+    #[serde(skip)]
+    cluster_version: u32,
 }
 
 /// How many keys there are and how large they are, as of the last checkpoint.
@@ -195,9 +209,7 @@ impl DataFile {
         {
             txn.open_table(DATA)?;
             txn.open_table(EXPIRING)?;
-            let mut meta = txn.open_table(META)?;
-            meta.insert(FORMAT, FORMAT_VERSION.to_le_bytes().as_slice())?;
-            meta.insert(STATE, encode_state(&Checkpointed::default())?.as_slice())?;
+            write_state(&mut txn.open_table(META)?, &Checkpointed::default())?;
         }
         txn.commit()?;
         crate::hard_state::sync_parent_dir(&file.path)?;
@@ -281,13 +293,46 @@ fn decode_value(key: &str, encoded: &[u8]) -> Result<Stored, DiskError> {
 }
 
 fn encode_state(state: &Checkpointed) -> Result<Vec<u8>, DiskError> {
-    let encoded = bincode::serialize(state)?;
+    let encoded = encoding::to_vec(state)?;
     Ok([&checksum(STATE, &encoded)[..], &encoded].concat())
+}
+
+/// Writes the state beside the data, in the format that goes with its cluster version.
+fn write_state(
+    meta: &mut redb::Table<&'static str, &'static [u8]>,
+    state: &Checkpointed,
+) -> Result<(), DiskError> {
+    let format = if not_raised(&state.cluster_version) {
+        FORMAT_WITHOUT_VERSION
+    } else {
+        let version = state.cluster_version.to_le_bytes();
+        let checked = [checksum(VERSION, &version), version].concat();
+        meta.insert(VERSION, checked.as_slice())?;
+        FORMAT_VERSION
+    };
+    meta.insert(FORMAT, format.to_le_bytes().as_slice())?;
+    meta.insert(STATE, encode_state(state)?.as_slice())?;
+    Ok(())
+}
+
+fn decode_version(encoded: &[u8]) -> Result<u32, DiskError> {
+    let intact = encoded.len() == 8 && encoded[..4] == checksum(VERSION, &encoded[4..]);
+    if !intact {
+        return Err(DiskError::Damaged("the cluster version".into()));
+    }
+    let found = u32::from_le_bytes(encoded[4..].try_into().expect("4 bytes"));
+    if found > CLUSTER_VERSION {
+        return Err(DiskError::NewerCluster {
+            found,
+            supported: CLUSTER_VERSION,
+        });
+    }
+    Ok(found)
 }
 
 fn decode_state(encoded: &[u8]) -> Result<Checkpointed, DiskError> {
     match encoded.split_at_checked(4) {
-        Some((crc, rest)) if crc == checksum(STATE, rest) => Ok(bincode::deserialize(rest)?),
+        Some((crc, rest)) if crc == checksum(STATE, rest) => Ok(encoding::from_slice(rest)?),
         _ => Err(DiskError::Damaged("the state beside the data".into())),
     }
 }
@@ -326,11 +371,15 @@ impl View {
         let damaged = || DiskError::Damaged("it lacks its state".into());
         let format = meta.get(FORMAT)?.ok_or_else(damaged)?;
         let format = u32::from_le_bytes(format.value().try_into().map_err(|_| damaged())?);
-        if format != FORMAT_VERSION {
-            return Err(DiskError::UnsupportedVersion(format));
-        }
+        let cluster_version = match format {
+            FORMAT_WITHOUT_VERSION => 0,
+            FORMAT_VERSION => decode_version(meta.get(VERSION)?.ok_or_else(damaged)?.value())?,
+            _ => return Err(DiskError::UnsupportedVersion(format)),
+        };
         let state = meta.get(STATE)?.ok_or_else(damaged)?;
-        decode_state(state.value())
+        let mut state = decode_state(state.value())?;
+        state.cluster_version = cluster_version;
+        Ok(state)
     }
 
     fn get(&self, key: &str) -> Result<Option<Stored>, DiskError> {
@@ -748,6 +797,7 @@ pub struct Checkpoint {
     pub(crate) data: FrozenData,
     pub(crate) sessions: BTreeMap<u64, Arc<ClientSession>>,
     pub(crate) clock_ms: u64,
+    pub(crate) cluster_version: u32,
 }
 
 /// A checkpoint is on the disk.
@@ -790,8 +840,8 @@ impl Checkpoint {
             state.metadata = Some(metadata.clone());
             state.sessions = self.sessions.clone();
             state.clock_ms = self.clock_ms;
-            let mut meta = txn.open_table(META)?;
-            meta.insert(STATE, encode_state(&state)?.as_slice())?;
+            state.cluster_version = self.cluster_version;
+            write_state(&mut txn.open_table(META)?, &state)?;
             Totals {
                 keys: table.len()?,
                 expiring: expiring.len()?,
@@ -816,6 +866,8 @@ struct CheckpointState<'a> {
     data: Everything<'a>,
     sessions: BTreeMap<u64, Arc<ClientSession>>,
     clock_ms: u64,
+    #[serde(skip_serializing_if = "not_raised")]
+    cluster_version: u32,
 }
 
 impl LastCheckpoint {
@@ -836,8 +888,14 @@ impl LastCheckpoint {
             },
             sessions: state.sessions,
             clock_ms: state.clock_ms,
+            cluster_version: state.cluster_version,
         };
-        crate::snapshot::PreparedSnapshot::write_state(path, &metadata, &state)
+        crate::snapshot::PreparedSnapshot::write_state(
+            path,
+            &metadata,
+            &state,
+            state.cluster_version,
+        )
     }
 }
 
@@ -888,22 +946,19 @@ impl Import {
 
     /// Everything has been put: makes it durable and opens it as a store. The file is deleted
     /// with the store unless that is told to [keep it](KvStore::keep_file).
-    pub(crate) fn finish(
-        mut self,
-        metadata: Option<SnapshotMetadata>,
-        sessions: BTreeMap<u64, Arc<ClientSession>>,
-        clock_ms: u64,
-    ) -> Result<KvStore, DiskError> {
+    /// `rest` is the state beside the data; `None` for an empty one, before any entry.
+    pub(crate) fn finish(mut self, rest: Option<DecodedState>) -> Result<KvStore, DiskError> {
         let txn = self.file.begin_write(Durability::Immediate)?;
         self.write_batch(&txn)?;
-        let state = Checkpointed {
-            metadata,
-            sessions,
-            clock_ms,
-            data_bytes: self.data_bytes,
-        };
-        txn.open_table(META)?
-            .insert(STATE, encode_state(&state)?.as_slice())?;
+        let mut state = rest.map_or_else(Checkpointed::default, |rest| Checkpointed {
+            metadata: Some(rest.metadata),
+            sessions: rest.sessions,
+            clock_ms: rest.clock_ms,
+            data_bytes: 0,
+            cluster_version: rest.cluster_version,
+        });
+        state.data_bytes = self.data_bytes;
+        write_state(&mut txn.open_table(META)?, &state)?;
         txn.commit()?;
         Ok(open_store(self.file)?.1)
     }
@@ -911,7 +966,7 @@ impl Import {
 
 fn open_store(file: DataFile) -> Result<(Option<SnapshotMetadata>, KvStore), DiskError> {
     let (data, state) = DiskData::new(file)?;
-    let store = KvStore::on_disk(data, state.sessions, state.clock_ms);
+    let store = KvStore::on_disk(data, state.sessions, state.clock_ms, state.cluster_version);
     Ok((state.metadata, store))
 }
 
@@ -938,6 +993,38 @@ pub(crate) fn load_into_memory(
         let (key, stored) = entry?;
         data.insert(key.into_owned(), stored.into_owned());
     }
-    let store = KvStore::from_parts(data, state.sessions, state.clock_ms);
+    let store = KvStore::from_parts(data, state.sessions, state.clock_ms, state.cluster_version);
     Ok((state.metadata, store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format_tests::{assert_as_recorded, metadata, state};
+
+    /// What `formats.txt` says about the rest of what is on the disk holds for the data file too.
+    #[test]
+    fn the_data_file_is_as_before() {
+        let sessions = state().sessions();
+        let state = Checkpointed {
+            metadata: Some(metadata()),
+            sessions,
+            clock_ms: 1_700_000_000_000,
+            data_bytes: 77,
+            cluster_version: 0,
+        };
+        let encoded = encode_state(&state).unwrap();
+        assert_as_recorded("checkpoint", &encoded);
+        assert_eq!(
+            encode_state(&decode_state(&encoded).unwrap()).unwrap(),
+            encoded
+        );
+        let stored = Stored {
+            value: b"value".to_vec(),
+            expires_at_ms: 1_700_000_005_000,
+        };
+        let encoded = encode_value("key", &stored);
+        assert_as_recorded("value", &encoded);
+        assert_eq!(decode_value("key", &encoded).unwrap(), stored);
+    }
 }

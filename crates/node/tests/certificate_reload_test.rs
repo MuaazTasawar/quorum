@@ -274,7 +274,13 @@ async fn open(
     else {
         return None;
     };
-    conn.send(&raft_core::RpcMessage::Hello(9)).await.ok()?;
+    conn.send(&raft_core::RpcMessage::Hello {
+        node_id: 9,
+        supports: 0,
+        allows: 0,
+    })
+    .await
+    .ok()?;
     tokio::time::timeout(Duration::from_secs(2), conn.recv())
         .await
         .is_err()

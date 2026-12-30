@@ -92,7 +92,11 @@ impl Cluster {
 
     pub(super) fn dispatch_rpc(&mut self, from: NodeId, msg: RpcMessage) {
         match msg {
-            RpcMessage::Hello(_) => {} // handshake only matters at connect time
+            RpcMessage::Hello {
+                node_id: _,
+                supports,
+                allows,
+            } => self.node_announced(from, versions::Announced { supports, allows }),
 
             RpcMessage::TimeoutNow(req) => self.take_over(req),
 

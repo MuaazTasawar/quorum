@@ -1,6 +1,7 @@
 ﻿/target
 crates/*/target
 .venv/
+__pycache__/
 *.pdb
 
 # Added in Phase 12: runtime data, secrets, editor files

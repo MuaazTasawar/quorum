@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/encoding",
     "crates/raft-core",
     "crates/storage",
     "crates/transport",
@@ -14,7 +15,6 @@ members = [
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive", "rc"] }
-bincode = "1"
 redb = "5"
 thiserror = "1"
 anyhow = "1"

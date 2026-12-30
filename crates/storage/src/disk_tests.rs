@@ -494,3 +494,77 @@ fn damage_to_the_name_of_the_file_is_reported_and_older_builds_refuse_it() {
     std::fs::write(dir.snapshot(), sound).unwrap();
     assert!(new_store(&dir).get("k").is_some());
 }
+
+/// The format of a data file, as builds up to Phase 60 look at it: they read 1 and refuse others.
+fn format_of(dir: &TestDir) -> u32 {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+    let mut files = std::fs::read_dir(&dir.0).unwrap().flatten();
+    let file = files.find(|f| f.path().extension().is_some_and(|e| e == "redb"));
+    let db = redb::Database::open(file.unwrap().path()).unwrap();
+    let meta: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+    let meta = db.begin_read().unwrap().open_table(meta).unwrap();
+    let format = meta.get("format").unwrap().unwrap();
+    u32::from_le_bytes(format.value().try_into().unwrap())
+}
+
+/// Applies the entry at `index` and brings the data file up to it.
+fn apply_and_save(state: &mut KvStore, index: u64, command: &Command) {
+    state.apply_entry(index, command);
+    let metadata = SnapshotMetadata {
+        last_included_index: index,
+        last_included_term: 1,
+        membership: Membership::new([(1, "a:1".to_string())]),
+    };
+    let saved = state.begin_checkpoint().unwrap().write(&metadata).unwrap();
+    drop(state.checkpointed(&saved));
+}
+
+#[test]
+fn the_cluster_version_is_kept_and_only_then_is_the_format_a_new_one() {
+    let dir = TestDir::new();
+    let mut state = Persistence::open_with(&dir.0, DISK).unwrap().state;
+    let put = Command::Put {
+        key: "k".into(),
+        value: b"v".to_vec(),
+    };
+    apply_and_save(&mut state, 1, &put);
+    drop(state);
+    assert_eq!(format_of(&dir), 1, "a node can still go back");
+
+    let mut state = Persistence::open_with(&dir.0, DISK).unwrap().state;
+    assert_eq!(state.cluster_version(), 0);
+    apply_and_save(&mut state, 2, &Command::RaiseVersion { version: 1 });
+    // Sent to another node, it is in the snapshot.
+    let other = TestDir::new();
+    let sent = state
+        .last_checkpoint()
+        .unwrap()
+        .write_snapshot(&other.snapshot());
+    let sent = sent.unwrap();
+    let (_, received) = decode_snapshot_file(sent.path()).unwrap();
+    assert_eq!(received.cluster_version(), 1);
+    let imported = import_snapshot_file(sent.path(), &other.0, DiskOptions::default());
+    assert_eq!(imported.unwrap().1.cluster_version(), 1);
+    drop(state);
+    assert_eq!(format_of(&dir), 2);
+
+    // It moves to memory and back with the data.
+    for mode in [DISK, DataMode::Memory, DISK] {
+        let state = Persistence::open_with(&dir.0, mode).unwrap().state;
+        assert_eq!(state.cluster_version(), 1);
+        assert_eq!(state.get("k"), Some(b"v".to_vec()));
+    }
+
+    // A later release raised it further: this build must not touch the file.
+    let mut state = Persistence::open_with(&dir.0, DISK).unwrap().state;
+    let version = crate::CLUSTER_VERSION + 1;
+    apply_and_save(&mut state, 3, &Command::RaiseVersion { version });
+    drop(state);
+    for mode in [DISK, DataMode::Memory] {
+        let error = Persistence::open_with(&dir.0, mode).err().unwrap();
+        assert!(
+            error.to_string().contains("with a newer release"),
+            "{error}"
+        );
+    }
+}

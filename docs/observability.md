@@ -55,6 +55,7 @@ seconds: 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5
 | `quorum_keys`, `quorum_keys_expiring` | gauge | Keys in this node's state machine, and how many of them expire some day. With `QUORUM_DATA=disk`: as of the last checkpoint. |
 | `quorum_data_file_bytes` | gauge | Size of the file with the keys and values (`QUORUM_DATA=disk`), as of the last checkpoint; 0 if they are in memory. |
 | `quorum_unsaved_bytes` | gauge | Written since the last checkpoint and held in memory until the next. Stays near 128 MiB if the disk cannot keep up. |
+| `quorum_cluster_version`, `quorum_supported_cluster_version` | gauge | What the nodes may write for each other, and the newest this build supports. The first is lower: an upgrade is not finished, or held back; see [upgrading.md](upgrading.md). |
 | `quorum_keys_expired_total` | counter | Keys this process removed for having expired. |
 | `quorum_follower_reads_total` | counter | Reads this process answered while it was not the leader (`QUORUM_FOLLOWER_READS`). |
 | `quorum_client_sessions_expired_total` | counter | Client sessions this process closed for being idle (`QUORUM_SESSION_TIMEOUT_SECS`). |
@@ -153,6 +154,12 @@ groups:
         for: 5m
         labels: {severity: warn}
         annotations: {summary: "More than 5% of key requests are failing with 5xx"}
+
+      - alert: QuorumUpgradeNotFinished
+        expr: quorum_cluster_version < quorum_supported_cluster_version
+        for: 1d
+        labels: {severity: warn}
+        annotations: {summary: "{{ $labels.instance }} supports a newer cluster version that is not in use: a member has an old build or holds it back"}
 
       - alert: QuorumCertificateExpiringSoon
         expr: quorum_tls_certificate_expiry_timestamp_seconds - time() < 30 * 86400

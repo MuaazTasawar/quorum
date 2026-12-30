@@ -38,7 +38,7 @@ impl Cluster {
             self.tick_snapshot_sends();
             self.give_up_on_silent_peers();
             self.find_outrun_peers();
-            let logged = self.log_expired_keys();
+            let logged = self.log_expired_keys() | self.log_higher_version();
             self.broadcast_append_entries();
             if logged {
                 // A cluster of one gets no answer that would trigger this.
@@ -132,6 +132,7 @@ impl Cluster {
             };
             let result = match Command::decode(&entry.command) {
                 Ok(command) => {
+                    versions::halt_if_unsupported(&command, next_index);
                     let removed = match command.config_change() {
                         Some(ConfigChange::Remove { id }) => Some(id),
                         _ => None,

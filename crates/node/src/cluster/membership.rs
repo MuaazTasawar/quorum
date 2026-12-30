@@ -120,6 +120,15 @@ impl Cluster {
                 mut deadline,
                 mut progress,
             } => {
+                if self.is_too_old(id) {
+                    warn!(
+                        id,
+                        "the new node runs a version that this cluster has left behind"
+                    );
+                    self.drop_learner(id);
+                    let _ = respond_to.send(AdminResult::Rejected(AdminRejection::TooOld));
+                    return;
+                }
                 let now_at = self.learner_progress(id);
                 if now_at > progress || self.learner_is_busy(id) {
                     deadline = Instant::now() + self.config.catch_up_timeout;

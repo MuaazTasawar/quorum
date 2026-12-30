@@ -14,6 +14,7 @@
 //! | `snapshot` | snapshots, log compaction, InstallSnapshot |
 //! | `membership` | membership changes, learners, peer connections |
 //! | `status` | the published `ClusterSnapshot` |
+//! | `versions` | the cluster version: what may be used while nodes are upgraded |
 
 use raft_core::{
     accept_leader_term, advance_commit_index, apply_snapshot_installed, build_append_entries,
@@ -46,6 +47,7 @@ mod rpc;
 mod snapshot;
 mod status;
 mod types;
+mod versions;
 
 #[cfg(test)]
 mod tests;
@@ -296,6 +298,10 @@ pub struct Cluster {
     noop_index: u64,
     /// Leader only: the entry last logged to remove expired keys.
     expiring: Option<expiry::Expiring>,
+    /// What every node that connected to this one said it supports.
+    announced: HashMap<NodeId, versions::Announced>,
+    /// Leader only: the entry last logged to raise the cluster version.
+    raising: Option<u64>,
     snapshot_tx: watch::Sender<ClusterSnapshot>,
     /// Set once the node has been asked to stop while leading.
     handover: Option<Handover>,
@@ -437,6 +443,8 @@ impl Cluster {
             heartbeat_seq: 0,
             noop_index: 0,
             expiring: None,
+            announced: HashMap::new(),
+            raising: None,
             snapshot_tx,
             handover: None,
         };

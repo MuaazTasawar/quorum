@@ -149,7 +149,7 @@ fn a_snapshot_with_absurd_lengths_and_a_matching_checksum_is_an_error_not_a_cras
     for length in [1u64 << 40, 1 << 62, u64::MAX] {
         for version in 1..=SNAPSHOT_FORMAT_VERSION {
             let one_key = [1u64.to_le_bytes(), length.to_le_bytes()].concat();
-            let after_metadata = [bincode::serialize(&metadata()).unwrap(), one_key].concat();
+            let after_metadata = [encoding::to_vec(&metadata()).unwrap(), one_key].concat();
             // Positions, then a membership of one with an address of that length.
             let in_metadata = [
                 6u64.to_le_bytes().to_vec(),

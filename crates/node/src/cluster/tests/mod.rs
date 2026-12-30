@@ -26,6 +26,7 @@ mod log_trimming;
 mod membership;
 mod reads;
 mod snapshots;
+mod versions;
 
 thread_local! {
     /// Where the nodes this test starts from now on keep their data.
@@ -156,6 +157,7 @@ fn make_cluster_with_handle(
         snapshot_chunk_bytes: crate::config::DEFAULT_SNAPSHOT_CHUNK_BYTES as usize,
         snapshot_retain: 0,
         data,
+        max_cluster_version: storage::CLUSTER_VERSION,
     };
     let mut outboxes = HashMap::new();
     let mut outputs = HashMap::new();
