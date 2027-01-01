@@ -3,6 +3,7 @@ pub mod backup_stream;
 pub mod cluster;
 pub mod commands;
 pub mod config;
+pub mod connections;
 pub mod errors;
 pub mod metrics;
 pub mod metrics_api;

@@ -20,6 +20,8 @@ futures-core = { version = "0.3", default-features = false }
 # TLS for the HTTP API. `ring` is the crypto backend on purpose: the default (aws-lc-rs) needs CMake
 # and NASM on Windows, ring does not.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The settings of a client's connection that tokio has no call for.
+socket2 = { version = "0.6", features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]

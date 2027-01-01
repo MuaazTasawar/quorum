@@ -227,6 +227,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             None => {
+                let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+                    node::connections::prepare(tcp);
+                });
                 axum::serve(listener, router)
                     .with_graceful_shutdown(stopped)
                     .await

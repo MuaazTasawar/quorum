@@ -1023,6 +1023,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "storage",
  "thiserror 1.0.69",
  "tokio",

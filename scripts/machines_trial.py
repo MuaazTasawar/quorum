@@ -218,7 +218,8 @@ class Load:
         return len(keys)
 
 
-def install(cluster):
+def install(cluster, role="write", more=lambda i: {}):
+    """`role` is that of the API token; `more` gives a node further settings."""
     nodes = list(cluster.nodes.values())
     say("building")
     cargo = os.path.expanduser("~/.cargo/bin/cargo")
@@ -233,7 +234,7 @@ def install(cluster):
         for n in nodes:
             node = ["node", "--id", str(n.id), "--ca-dir", str(certs), "--ip", n.ip]
             subprocess.run([certgen, *node], check=True, capture_output=True)
-        (WORK / "tokens").write_text(f"write {secrets.token_hex(32)}\n")
+        (WORK / "tokens").write_text(f"{role} {secrets.token_hex(32)}\n")
     cluster.token = (WORK / "tokens").read_text().split()[1]
     cluster.context = ssl.create_default_context(cafile=certs / "ca.pem")
 
@@ -250,6 +251,7 @@ def install(cluster):
             "PEER_TLS_CA_FILE": "/etc/quorum/ca.pem",
             "PEER_TLS_CERT_FILE": "/etc/quorum/node.pem",
             "PEER_TLS_KEY_FILE": "/etc/quorum/node.key",
+            **more(n.id),
         }
         n.ssh("sudo systemctl stop quorum 2>/dev/null; sudo mkdir -p /etc/quorum", check=False)
         n.ssh("sudo rm -rf /var/lib/quorum")

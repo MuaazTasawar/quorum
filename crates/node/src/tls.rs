@@ -195,6 +195,7 @@ async fn accept_loop(
             tracing::debug!(%peer, "too many TLS handshakes in progress; dropping the connection");
             continue;
         };
+        crate::connections::prepare(&tcp);
         let acceptor = TlsAcceptor::from(tls.current());
         let ready = ready.clone();
         tokio::spawn(async move {
@@ -361,5 +362,34 @@ mod tests {
         let e = error_of(&cert, &cert);
         assert!(!e.contains(&body[..40]), "{e}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn every_connection_is_prepared() {
+        let pki = pki("prepared");
+        let dir = dir("prepared");
+        let cert = write(&dir, "cert.pem", &pki.cert_pem);
+        let key = write(&dir, "key.pem", &pki.key_pem);
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let config = load_server_config(&cert, &key).unwrap();
+        let mut listener = TlsListener::new(tcp, config, DEFAULT_HANDSHAKE_TIMEOUT).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = CertificateDer::from_pem_slice(pki.ca_pem.as_bytes()).unwrap();
+        roots.add(ca).unwrap();
+        let provider = transport::tls::crypto_provider();
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let client = connector.connect("localhost".try_into().unwrap(), tcp);
+        let _client = tokio::spawn(client);
+        let (stream, _) = axum::serve::Listener::accept(&mut listener).await;
+        crate::connections::assert_prepared(stream.get_ref().0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

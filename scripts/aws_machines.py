@@ -11,6 +11,7 @@ Needs the AWS CLI, signed in, and ssh.
 
     python scripts/aws_machines.py up --profile quorum
     python scripts/aws_machines.py run        # sends the source, starts the trial in the background
+    python scripts/aws_machines.py run --endure 48   # days of load and faults instead (about $30)
     python scripts/aws_machines.py results    # what the trial has printed so far
     python scripts/aws_machines.py allow      # after this computer's internet address changed
     python scripts/aws_machines.py down
@@ -228,11 +229,14 @@ def run(options):
     ).stdout  # fmt: skip
     tar = ["tar", "-czf", "-", "--null", "-T", "-"]
     archive = subprocess.run(tar, cwd=ROOT, input=files, capture_output=True, check=True).stdout
-    ssh(driver, "mkdir -p quorum && tar xz -C quorum", archive)
+    ssh(driver, "mkdir -p quorum && tar xzm -C quorum", archive)  # m: or cargo keeps old builds
     keep = ("name", "zone", "private")
     listed = json.dumps([{k: n[k] for k in keep} for n in nodes]).encode()
     ssh(driver, "cat > nodes.json", listed)
     trial = "python3 -u quorum/scripts/machines_trial.py nodes.json " + " ".join(options.tests)
+    if options.rehearse or options.endure:
+        how = "--rehearse" if options.rehearse else f"--hours {options.endure}"
+        trial = f"python3 -u quorum/scripts/endurance.py nodes.json {how}"
     # The console keeps the results for a while after the machine is gone.
     keep_running = f"{trial} > trial.txt 2>&1; sudo tee /dev/console < trial.txt > /dev/null"
     ssh(driver, "rm -f done; nohup sh -c '" + keep_running + "; touch done' > /dev/null 2>&1 < /dev/null &")
@@ -283,6 +287,8 @@ def main():
     p.set_defaults(action=up)
     p = commands.add_parser("run")
     p.add_argument("tests", nargs="*", help="only these tests (default: all)")
+    p.add_argument("--endure", type=float, metavar="HOURS", help="scripts/endurance.py instead")
+    p.add_argument("--rehearse", action="store_true", help="the same, everything once")
     p.set_defaults(action=run)
     commands.add_parser("results").set_defaults(action=results)
     commands.add_parser("allow").set_defaults(action=lambda _: allow(load()))

@@ -196,6 +196,60 @@ compared on the same machines:
 $0.60 an hour, and the machines delete themselves after `--hours`. Traffic between data centres costs extra; the nodes
 sent a few gigabytes per run.
 
+## Results: 48 hours under faults
+
+The same kind of cluster (five c7i-flex.large in three data centres, HTTPS, tokens, mutual TLS, three nodes with their
+data on the disk and two with it in memory) from 30 December 2026 to 1 January 2027. 16 writers in client sessions wrote
+about 100 values of 500 bytes a second to 100,000 keys, 8 readers compared every answer with what had been written, 4 more
+clients moved amounts between 20 accounts in transactions, and one wrote keys that expire. Every 2 to 7 minutes something
+was broken. Once an hour every key was read from every node, and every three hours a backup was taken and checked.
+
+**Nothing was lost or wrong**: 16,828,364 writes, 24 million compared reads, 1.2 million transactions, 49 full checks of
+all five nodes, 16 backups.
+
+| Fault | Times | No write acknowledged for: median, longest | Caught up after, at most |
+|---|---:|---:|---:|
+| A machine loses power | 90 | 0.2 s, 4.6 s | 0.1 s |
+| A process is killed | 91 | 0.2 s, 2.0 s | 0.2 s |
+| A node is restarted | 45 | 0.2 s, 0.7 s | 0.3 s |
+| A node is cut off for a minute | 80 | 4.1 s, 4.3 s | 1.4 s |
+| A whole data centre is cut off | 42 | 0.2 s, 4.3 s | 1.6 s |
+| A node is frozen for 20 s | 48 | 4.1 s, 4.3 s | 0.4 s |
+| A node's network is slow and loses packets | 36 | 0.2 s, 0.2 s | 0.1 s |
+| Three of the five lose power | 20 | 41.5 s, 43.2 s | 2.0 s |
+
+"Caught up" counts from the moment the node is back. Losing three of five nodes must stop the writes: they were off for
+about 32 s of those 41 s.
+
+| | Hours 4 to 10 | Hours 42 to 48 |
+|---|---:|---:|
+| Writes, 64 clients | 5,037 /s | 5,049 /s |
+| Linearizable reads, 64 clients | 12,746 /s | 12,747 /s |
+| Write p50, p99 at the steady load | 11.1, 15.1 ms | 11.2, 14.8 ms |
+| Read p50, p99 at the steady load | 5.0, 17.8 ms | 5.0, 17.9 ms |
+| Data directory, per node | 55 to 116 MB | 56 to 116 MB |
+| Memory of the two nodes never restarted | 104, 140 MB | 125, 141 MB |
+| Open files of the two nodes never restarted | 48, 48 | **66, 77** |
+
+- The last line was a leak, and it is fixed. At the end the two nodes held 37 and 41 connections of a client that had
+  exited. A client whose network fails while it closes a connection cannot tell the node, and the node waited for ever.
+  The fix was made after the 48 hours and tried on the same machines; the long run was not repeated with it.
+- A leader that had just been elected while other nodes were away used up to 507 MB for a short time, for messages that
+  waited for them. It did not grow over the two days.
+
+A client with 10 open connections to each of two nodes was cut off and killed:
+
+| Connections still held | At once | After 2 min 20 s | After 2 min 45 s | After 4 min |
+|---|---:|---:|---:|---:|
+| The build of the 48 hours | 47 | 47 | 47 | 47 |
+| With the fix | 10 | 4 | **0** | 0 |
+
+The 47 include the 37 left over from the long run. A client that was there but silent for 260 s kept its connections.
+
+`python scripts/aws_machines.py up --hours 51`, then `run --endure 48`, repeats it; `run --rehearse` shows every fault once
+in about 15 minutes. The machines cost about $0.60 an hour, and the nodes sent over 100 GB, part of it between data
+centres, which costs extra.
+
 ## Results: trimming the log
 
 A node that trims its log rewrites the file: everything that is kept, 1000 entries by default. Before, it did so on the

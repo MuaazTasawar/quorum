@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.90%2B-orange?logo=rust)
 ![Async](https://img.shields.io/badge/runtime-tokio-blueviolet)
-![Tests](https://img.shields.io/badge/tests-1031_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-1033_passing-brightgreen)
 ![Consensus](https://img.shields.io/badge/consensus-from_scratch-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -73,7 +73,7 @@ Most "distributed systems" portfolio projects wrap a REST API around an existing
 - **Honest request lifecycle**: bounded queues with `503 Retry-After` under overload, per-request deadlines, and an `outcome_unknown` flag so a client never mistakes "maybe applied" for "failed".
 - **Production edges**: API tokens with read/write/admin roles, TLS for the HTTP API and mutual TLS between nodes (rustls), Prometheus `/metrics`, a live `/dashboard`, structured JSON logs.
 - **Smart client SDK**: leader discovery, redirect following, retry with exponential backoff and jitter, binary-safe values, and refusal to replay writes whose outcome is unknown.
-- **1031 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
+- **1033 tests** across unit, integration, real-process and scripted-server layers, with mutation checks run against each new mechanism.
 
 ---
 
@@ -276,6 +276,7 @@ quorum/
     ├── demo.ps1                # the leader-crash demo, end to end
     ├── aws_machines.py         # creates five nodes on real machines on AWS, and deletes them again
     ├── machines_trial.py       # measures such a cluster, breaks its machines, checks every write
+    ├── endurance.py            # the same cluster for days: a fault every few minutes, every key checked each hour
     ├── backup_drill.py         # backup under load, everything deleted, restore, every write checked
     ├── upgrade_drill.py        # an older build upgraded node by node under load and crashes, and back
     ├── full_disk.py            # one node runs out of disk: nothing acknowledged is lost (Linux)
@@ -1007,7 +1008,7 @@ Until a node has taken its first snapshot, its `QUORUM_PEERS` must not change be
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **1031 tests** (6 more on Linux, 4 on macOS). `QUORUM_TEST_DATA=disk cargo test -p node --tests` runs the cluster tests with every node's data on the disk. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
+Expect **1033 tests** (6 more on Linux, 4 on macOS). `QUORUM_TEST_DATA=disk cargo test -p node --tests` runs the cluster tests with every node's data on the disk. [`.cargo/config.toml`](.cargo/config.toml) runs two test binaries' tests at a time because every cluster test runs real nodes with real timers; `RUST_TEST_THREADS=8 cargo test` overrides it on a fast machine.
 
 ### Run a single node
 
@@ -1377,7 +1378,9 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds with `--locke
 
 **3. Machines that vanish instead of refusing.** On one computer a killed node's connections are closed at once. The first run on [five real machines](docs/benchmarks.md#results-five-machines-in-three-data-centres) showed what happens when they are not: after the leader's machine lost its power the cluster had a new leader in 2 s, but users of the client library waited 7 to 10 s, and a node cut off for a minute needed 38 to 40 s more to hear from the others. Now 2.0 to 2.2 s and about 1 s.
 
-**4. Smaller ones caught by verification**: the dashboard reported a lone stale leader as healthy; heartbeats were being timed as WAL appends, hiding slow `fsync`s in the latency quantiles; leader contact had to be stamped *after* durable writes or a slow disk defeated pre-vote; and on Windows, handing a non-certificate to the platform TLS library crashed the process, so the SDK now validates PEM in pure Rust first.
+**4. Clients that vanish.** In [48 hours under faults](docs/benchmarks.md#results-48-hours-under-faults) nothing was lost, but the two nodes that were never restarted slowly collected open files: when the network failed while a client closed its connection, the node never heard of it and kept the connection for ever. Nodes now check on a quiet client after a minute and let go of one that is gone 90 seconds later. The same run's rehearsal showed that the first request on every new HTTPS connection waited about 40 ms for no reason; now 1 to 2 ms.
+
+**5. Smaller ones caught by verification**: the dashboard reported a lone stale leader as healthy; heartbeats were being timed as WAL appends, hiding slow `fsync`s in the latency quantiles; leader contact had to be stamped *after* durable writes or a slow disk defeated pre-vote; and on Windows, handing a non-certificate to the platform TLS library crashed the process, so the SDK now validates PEM in pure Rust first.
 
 ---
 
@@ -1420,6 +1423,8 @@ On five machines in three data centres, with HTTPS, tokens and mutual TLS:
 | Writes, 256 clients | 16,000-17,000 /s | 14.5-15.5 ms | 23-24 ms |
 | Linearizable reads, 64 clients | 17,700-29,600 /s | 2.1-3.6 ms | 3.1-4.6 ms |
 | The leader's machine, or its whole data centre, loses power | writes resume in **2.0-2.3 s**, nothing acknowledged is lost | | |
+
+Five such machines also ran for [48 hours under 452 faults](docs/benchmarks.md#results-48-hours-under-faults): every one of 16.8 million writes was right on every node, and the last hours were as fast as the first.
 
 The 5-node Docker Compose cluster under Docker Desktop is about 100 times slower on the same laptop (2.8 to 129 writes/s,
 182 reads/s): flushes through the WSL2 virtual disk take 38-118 ms and port forwarding adds 30-320 ms per request,
@@ -1486,6 +1491,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 - [x] Reads share heartbeat rounds
 - [x] The log trimmed without stopping the node
 - [x] Tried on five machines in three data centres: power loss, a lost data centre, network cuts, rolling restarts
+- [x] 48 hours on those machines with a fault every few minutes, every key checked each hour
 - [x] Backup of a running cluster and restore into a new one
 - [x] Upgrades node by node, with old and new builds agreeing on what they may write
 - [x] Compare-and-set and transactions over several keys
@@ -1522,7 +1528,7 @@ cargo run --release -p bench -- --nodes 1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.
 |---|---|
 | Workspace crates | **9** (`encoding`, `raft-core`, `storage`, `transport`, `node`, `client`, `chaos`, `certgen`, `bench`) |
 | Rust | ~40k lines of source (including unit tests) + ~12k lines of integration tests |
-| Tests | **1031** |
+| Tests | **1033** |
 | Consensus | Implemented from the paper and dissertation, no consensus library |
 | Runtime | Tokio, single-owner event loop per node |
 | API | Axum 0.8: REST + WebSocket, rustls |

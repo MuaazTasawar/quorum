@@ -782,6 +782,16 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
   TestCluster::wait_for_the_cluster_version. Copying sources to a machine with old file times makes cargo keep stale tests:
   extract with `tar xm` or use an empty target folder.
 
+## Phase 62 (done): 48 hours under faults (1033 tests, 1039 on Linux)
+- scripts/endurance.py, through `aws_machines.py run --endure H` or `--rehearse`. Passed: 452 faults, 16.8 M writes right on
+  every node. Numbers in docs/benchmarks.md. It stops at the first wrong answer and leaves the nodes as they are.
+- Nodes 4 and 5 are never restarted: only they can show a leak. Compare medians of the quiet minutes, not single samples.
+- Found: crates/node/src/connections.rs, the settings of every client connection (HTTPS in tls.rs, plain HTTP in main.rs).
+  No delay (the first answer on an HTTPS connection took 40 ms more) and keepalive after 60 s, every 10 s (a client that
+  vanished kept its connection for ever). Peer connections have their own, stricter settings in transport/tcp.rs.
+- The 48 hours ran without the keepalive fix; it was tried afterwards on the same machines, beside the old build.
+- /var/log grows with every power loss on Ubuntu (journald starts new files after a crash): not the node.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -808,7 +818,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 58 compare-and-set, multi-key writes (done)
 59 list by prefix, key expiry (done)
 60 data larger than memory (done) | 61 safe upgrades, version policy, off bincode (done)
-62 48-hour endurance test | 63 v1.0 release
+62 48-hour endurance test (done) | 63 v1.0 release
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files
