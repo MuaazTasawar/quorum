@@ -19,7 +19,7 @@ acknowledged is lost.
 
 [Quick start](#quick-start) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Performance](#how-fast) · [API](docs/api.md) · [Operations](docs/operations.md) · [Documentation](#documentation)
 
-[![Five nodes take writes. The leader is killed, node 2 takes over, and the key written before is still there](docs/media/quorum-demo.gif)](docs/media/quorum-demo.mp4)
+[![Five nodes take writes. The leader is killed, node 2 takes over, and the key written before is still there](docs/media/quorum-demo.gif)](https://cdn.jsdelivr.net/gh/MuaazTasawar/quorum@v1.0.0/docs/media/quorum-demo.mp4)
 
 <sub>Click the picture for the full run (1:34, captions, no sound).</sub>
 
@@ -74,7 +74,7 @@ Everything with its details, and **what it does not do**: [docs/features.md](doc
 ## Screenshots
 
 All pictures and the video show one real run: five nodes on one Windows PC, a debug build, recorded as it happened.
-[Watch the whole of it](docs/media/quorum-demo.mp4): start, write, kill the leader, bring it back.
+[Watch the whole of it](https://cdn.jsdelivr.net/gh/MuaazTasawar/quorum@v1.0.0/docs/media/quorum-demo.mp4): start, write, kill the leader, bring it back.
 
 <div align="center">
 

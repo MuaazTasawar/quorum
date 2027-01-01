@@ -809,6 +809,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - README in the style of the owner's other projects: centred header, badges, GIF that links to the video, contents, pictures
   in docs/media. They are one real run on 1 January 2027 (five local nodes, debug build); its figures in the README (11,225
   writes, 2.3 s) are what the pictures show, so change both together.
+  The video is linked through jsDelivr at the v1.0.0 tag: GitHub's own file page does not play videos from a repository.
 
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
