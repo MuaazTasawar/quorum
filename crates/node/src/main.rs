@@ -1,3 +1,4 @@
+use anyhow::Context;
 use node::{
     cluster::{Cluster, PeerConnector},
     config::{
@@ -111,7 +112,14 @@ async fn main() -> anyhow::Result<()> {
         peer_outboxes.insert(peer_id, connector(peer_id, addr));
     }
 
-    let listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
+    let listener = tokio::net::TcpListener::bind(&config.listen_addr)
+        .await
+        .with_context(|| {
+            format!(
+                "QUORUM_LISTEN_ADDR: cannot listen on {}",
+                config.listen_addr
+            )
+        })?;
     tokio::spawn(network::run_accept_loop(listener, inbox_tx, peer_tls));
 
     let metrics_addr = config.metrics_addr.clone();
@@ -197,18 +205,15 @@ async fn main() -> anyhow::Result<()> {
         .with_auth(auth)
         .with_certificates(certificates);
     let router = metrics_api::router(app_state);
+    // A node that cannot be reached by its clients must not look as if it ran.
+    let listener = tokio::net::TcpListener::bind(&metrics_addr)
+        .await
+        .with_context(|| format!("QUORUM_METRICS_ADDR: cannot listen on {metrics_addr}"))?;
     let (stop_api, api_stops) = tokio::sync::oneshot::channel::<()>();
     let api = tokio::spawn(async move {
         // Also when the sender is dropped, however the node comes to its end.
         let stopped = async move {
             let _ = api_stops.await;
-        };
-        let listener = match tokio::net::TcpListener::bind(&metrics_addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(error = %e, "failed to bind metrics API listener");
-                return;
-            }
         };
         tracing::info!(%metrics_addr, "metrics API listening");
         let served = match tls {

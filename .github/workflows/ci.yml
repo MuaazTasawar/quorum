@@ -52,6 +52,9 @@ jobs:
       - name: Dashboard logic tests
         run: node crates/node/tests/dashboard_logic.js
 
+      - name: Links in the documents
+        run: python3 scripts/check_links.py
+
       # Hard gates. Run `cargo fmt --all` before committing. If a new stable toolchain
       # adds a lint that breaks CI on code that has not changed, fix the lint (or add
       # `continue-on-error: true` back to the Clippy step while you do).

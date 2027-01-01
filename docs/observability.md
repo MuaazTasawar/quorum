@@ -16,7 +16,7 @@ With TLS on (`QUORUM_TLS_CERT_FILE` / `QUORUM_TLS_KEY_FILE`) everything here is 
 
 `/health` and `/metrics` send `Access-Control-Allow-Origin: *` so a dashboard served by one node can read
 the others. Nothing that reads or changes data (`/kv`, `/admin`, `/ws`) is ever opened up this way, and neither is
-`/dashboard` itself. There is no authentication yet (Phase 25): put the port behind your network boundary.
+`/dashboard` itself. Set [API tokens](security.md#api-authentication), or keep the port inside your network.
 
 Metrics are per node and per process: counters start again at 0 when a node restarts, which Prometheus'
 `rate()` and `increase()` handle. Scrape every node and let Prometheus add the `instance` label.
@@ -221,8 +221,8 @@ Things to know:
   the leader: it will step down on hearing the newer term.
 - The page loads nothing from outside itself and is served with a restrictive Content-Security-Policy (no framing,
   no external loads, no forms). Node addresses typed into `?nodes=` are validated as plain `host[:port]` before use.
-- Because the browser fetches `http://` addresses, a dashboard opened over `https://` would be blocked as mixed
-  content. TLS arrives in Phase 25.
+- The page asks the other nodes the way it was opened itself: over HTTPS if its own address begins with `https://`. So
+  either all nodes have TLS on or none, and the browser must trust the certificate of each.
 
 ## Testing
 

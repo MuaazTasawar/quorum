@@ -104,6 +104,23 @@ fn exit_with_message(mut child: Child, what: &str) -> (ExitStatus, String) {
     panic!("{what} was accepted: the node kept running");
 }
 
+#[test]
+fn a_port_that_is_taken_stops_the_node_and_is_named() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    for setting in ["QUORUM_METRICS_ADDR", "QUORUM_LISTEN_ADDR"] {
+        let dir = scratch_dir("port");
+        let child = spawn_node_with(&dir, &[(setting, &address)]);
+        let (status, message) = exit_with_message(child, "a port in use");
+        assert!(!status.success());
+        assert!(
+            message.contains(setting) && message.contains(&address),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 // ---- election timeout ------------------------------------------------------------
 
 #[test]

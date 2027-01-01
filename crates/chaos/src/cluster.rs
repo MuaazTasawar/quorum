@@ -54,7 +54,7 @@ pub struct ClusterSpec {
 const MAX_PRESET_NODES: u32 = 50;
 
 impl ClusterSpec {
-    /// `local:N`: nodes 1..N on this machine with the README's layout, API on `800i` and
+    /// `local:N`: nodes 1..N on this machine as in docs/local-clusters.md, API on `800i` and
     /// Raft on `700i`.
     pub fn local(count: u32) -> Self {
         Self {

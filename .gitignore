@@ -1,4 +1,5 @@
 ﻿/target
+/dist/
 crates/*/target
 .venv/
 __pycache__/

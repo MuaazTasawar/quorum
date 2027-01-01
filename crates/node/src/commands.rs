@@ -7,13 +7,17 @@ use storage::{inspect_backup, restore_backup, BackupContents};
 
 const USAGE: &str = "\
 Usage:
-  node                       Run a node. All settings come from QUORUM_... environment variables.
-  node check-backup <FILE>   Check a backup from GET /admin/backup and say what is in it.
-  node restore <FILE>        Fill this node's empty storage directory from a backup. Uses the same
-                             environment variables as running the node. Do this for every node of
-                             the new cluster, with the same file, before starting any of them.
-  node --version
-  node --help";
+  quorum-node                      Run a node. All settings come from QUORUM_... environment
+                                   variables.
+  quorum-node check-backup <FILE>  Check a backup from GET /admin/backup and say what is in it.
+  quorum-node restore <FILE>       Fill this node's empty storage directory from a backup. Uses the
+                                   same environment variables as running the node. Do this for every
+                                   node of the new cluster, with the same file, before starting any
+                                   of them.
+  quorum-node --version
+  quorum-node --help
+
+Built from source, the program is target/release/node.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -49,7 +53,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Option<
 pub fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Help => println!("{USAGE}"),
-        Command::Version => println!("quorum node {}", env!("CARGO_PKG_VERSION")),
+        Command::Version => println!("quorum-node {}", env!("CARGO_PKG_VERSION")),
         Command::CheckBackup(path) => {
             let contents = inspect_backup(&path)
                 .map_err(|e| anyhow::anyhow!("{}: not a usable backup: {e}", path.display()))?;

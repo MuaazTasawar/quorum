@@ -496,7 +496,7 @@ disk flush, and shows no difference beyond the noise.
 ```bash
 cargo build --release -p node -p bench -p chaos
 
-# Start three nodes (see the README's "Run a 3-node cluster locally"), then:
+# Start three nodes (docs/local-clusters.md, "Run a 3-node cluster locally"), then:
 export QUORUM_NODES=1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003
 target/release/bench --workload write --concurrency 16 --duration 20s
 target/release/bench --workload read --concurrency 16 --duration 20s

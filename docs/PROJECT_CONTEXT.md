@@ -792,6 +792,20 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - The 48 hours ran without the keepalive fix; it was tried afterwards on the same machines, beside the old build.
 - /var/log grows with every power loss on Ubuntu (journald starts new files after a crash): not the node.
 
+## Phase 63 (done): release 1.0.0 (1034 tests, 1040 on Linux)
+- One version for all crates: [workspace.package] in Cargo.toml. .github/workflows/release.yml builds five packages, runs
+  scripts/try_package.py on each system, and publishes only for a tag vX.Y.Z that equals that version and has a section in
+  CHANGELOG.md. On main it runs without publishing when one of its own files or Cargo.toml changes.
+- To release: version in Cargo.toml, `cargo update -w`, CHANGELOG.md, commit, wait for the Release run on main, then the tag.
+  Afterwards move OLD in ci.yml (job upgrade) to the released commit.
+- Linux is built inside an ubuntu:22.04 container (glibc 2.35), not on a runner of that name: those end in April 2027.
+  Windows is linked with the C runtime. The crate's program stays `node`; packages and the Docker image call it quorum-node.
+- scripts/package.py writes the licences of all compiled-in packages into the package. All were permissive at 1.0.0.
+- README is short now; its sections moved unchanged into docs/ (design, api, configuration, client, testing, features,
+  local-clusters), new: docs/operations.md. scripts/check_links.py runs in CI.
+- Fixed: a node whose API port was taken logged an error and ran on without an API. It stops now and names the setting.
+- On Windows a connection to `localhost` first tries IPv6 for about 2 s when only 127.0.0.1 listens: use 127.0.0.1 in scripts.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)
@@ -818,7 +832,7 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 58 compare-and-set, multi-key writes (done)
 59 list by prefix, key expiry (done)
 60 data larger than memory (done) | 61 safe upgrades, version policy, off bincode (done)
-62 48-hour endurance test (done) | 63 v1.0 release
+62 48-hour endurance test (done) | 63 v1.0 release (done)
 
 ## How we work
 - Each phase is implemented and verified in a Linux build environment (Rust 1.91), then delivered as PowerShell that writes files

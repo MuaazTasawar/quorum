@@ -269,7 +269,7 @@ an expired intermediate certificate is refused too.
   date in `/metrics`, but only an alert rule on it warns anyone (see [observability.md](observability.md#alert-rules)), and
   the CA certificate's own end is not reported. Clients of the HTTP API are not authenticated by certificate (that is what the tokens are
   for).
-- **Chaos partitions on one host are partial** (see the README's Chaos Testing CLI section); the chaos CLI's `status` speaks HTTPS (`--https`, `--ca`) and sends an API token (`--token` / `QUORUM_TOKEN`).
+- **Chaos partitions on one host are partial** (see [testing.md](testing.md#chaos-testing-cli)); the chaos CLI's `status` speaks HTTPS (`--https`, `--ca`) and sends an API token (`--token` / `QUORUM_TOKEN`).
 - **A compromised member is still a member.** Its certificate cannot pass for another node, but with it a thief can take
   that node's place: vote and acknowledge as it, and read the log. Revoke it by removing that node from the cluster and
   replacing the CA (see below).

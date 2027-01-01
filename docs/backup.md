@@ -6,6 +6,9 @@ Replication protects against losing machines. It does not protect against losing
 A backup is one file with everything in the cluster: all keys and values, and the client sessions. It is taken while the
 cluster is running, and **holds every write that was acknowledged before the backup was asked for**.
 
+`quorum-node` is the program from the [download](https://github.com/MuaazTasawar/quorum/releases). Built from source it is
+`target/release/node`.
+
 ## Taking a backup
 
 `GET /admin/backup` on the leader (with API tokens on, it needs the `admin` role):
@@ -25,7 +28,7 @@ set -eu
 for node in node1 node2 node3; do
   if curl --fail --silent -H "Authorization: Bearer $QUORUM_TOKEN" -o /backups/new.part "http://$node:8000/admin/backup"
   then
-    node check-backup /backups/new.part
+    quorum-node check-backup /backups/new.part
     mv /backups/new.part "/backups/quorum-$(date -u +%Y%m%dT%H%M%SZ).snap"
     ls -1t /backups/quorum-*.snap | tail -n +15 | xargs -r rm --
     exit 0
@@ -48,7 +51,7 @@ What to know:
 - **A backup holds all the data, unencrypted.** Keep it as safe as the nodes, and download it over HTTPS.
 - `Quorum-Backup-Index` in the response is the position in the log the backup reaches.
 
-`node check-backup FILE` reads all of a file the way a restore does and says what is in it: keys, sessions, position. It
+`quorum-node check-backup FILE` reads all of a file the way a restore does and says what is in it: keys, sessions, position. It
 ends with an error if anything is wrong. It needs little memory and no running node.
 
 ## Restoring
@@ -62,7 +65,7 @@ keys you need.
    file:
 
    ```bash
-   node restore quorum.snap
+   quorum-node restore quorum.snap
    ```
 
 3. When all of them are done, start them as usual.

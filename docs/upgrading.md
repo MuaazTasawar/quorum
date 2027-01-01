@@ -30,7 +30,7 @@ that is part of the replicated data, like a key.
 | Cluster version | Builds | What it allows |
 |---|---|---|
 | 0 | up to Phase 60 | everything those builds have in common |
-| 1 | from Phase 61 | the cluster version itself, kept in snapshots (format 6) and data files (format 2) |
+| 1 | from Phase 61, and every release from 1.0.0 | the cluster version itself, kept in snapshots (format 6) and data files (format 2) |
 
 ## Which builds work together
 

@@ -12,6 +12,14 @@ members = [
     "crates/bench",
 ]
 
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/MuaazTasawar/quorum"
+publish = false
+
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive", "rc"] }
