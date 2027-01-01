@@ -806,6 +806,10 @@ later topic files are pub(super) in membership.rs / snapshots.rs. No behaviour c
 - Fixed: a node whose API port was taken logged an error and ran on without an API. It stops now and names the setting.
 - On Windows a connection to `localhost` first tries IPv6 for about 2 s when only 127.0.0.1 listens: use 127.0.0.1 in scripts.
 
+- README in the style of the owner's other projects: centred header, badges, GIF that links to the video, contents, pictures
+  in docs/media. They are one real run on 1 January 2027 (five local nodes, debug build); its figures in the README (11,225
+  writes, 2.3 s) are what the pictures show, so change both together.
+
 ## Remaining plan
 26 small fixes: README brought up to date with the code, Docker volumes, scripts/demo.ps1, LICENSE, empty placeholder removed
 27 split node/src/cluster.rs into submodules (no behaviour change) | 28 mutual TLS on the peer port (was 25c, done)

@@ -157,6 +157,7 @@ quorum/
 │   ├── features.md             # every feature, the known limits, the roadmap
 │   ├── testing.md              # test layers, the simulation, the chaos tool, bugs found
 │   ├── benchmarks.md           # all measurements
+│   ├── media/                  # the screenshots and the video of the README
 │   ├── local-clusters.md       # clusters on one computer, the demo
 │   ├── backup.md               # taking, checking and restoring backups
 │   ├── upgrading.md            # one node at a time, which builds work together, going back

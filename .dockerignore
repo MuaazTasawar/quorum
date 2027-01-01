@@ -5,3 +5,4 @@ data
 .gitignore
 *.md
 certs
+docs/media

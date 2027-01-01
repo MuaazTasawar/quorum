@@ -9,6 +9,8 @@ import pathlib
 import re
 import sys
 
+# [text](link), and the pictures written as HTML.
+LINK = r"\]\(([^)\s]+)\)|(?:src|href)=\"([^\"]+)\""
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
@@ -42,7 +44,8 @@ def main():
     links = 0
     for page in pages:
         for number, line in lines(page):
-            for link in re.findall(r"\]\(([^)\s]+)\)", re.sub(r"`[^`]*`", "", line)):
+            for link in re.findall(LINK, re.sub(r"`[^`]*`", "", line)):
+                link = "".join(link)
                 if re.match(r"[a-z]+:", link):
                     continue
                 links += 1
